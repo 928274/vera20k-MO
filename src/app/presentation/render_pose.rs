@@ -61,9 +61,37 @@ fn fly_bank_direction(
         .and_then(|facing| facing.rotation_direction_at(binary_frame))
 }
 
+/// VERA20K-only: cancel the part of the height lift the presentation has not
+/// caught up with yet, so a unit rising onto a ramp cell is drawn a few pixels
+/// lower for the next handful of frames instead of snapping up at once.
+///
+/// Buildings and aircraft keep their exact native lift: the former have no
+/// exact coordinate and the latter change height by their own smooth movement.
+fn smoothed_ground_z_screen_y(entity: &GameEntity, frame: u32, drawn_y: f32) -> f32 {
+    if entity.category() != crate::map::entities::EntityCategory::Unit {
+        return drawn_y;
+    }
+    let Some(exact_z) = entity.position.exact_z_leptons() else {
+        return drawn_y;
+    };
+    let visual_z = crate::render::locomotor_visual::drawn_z_leptons(
+        entity.stable_id(),
+        frame,
+        exact_z,
+    );
+    if visual_z == exact_z {
+        return drawn_y;
+    }
+    let lift = crate::util::native_x87::adjust_for_z_standard;
+    drawn_y + (lift(exact_z) - lift(visual_z)) as f32
+}
+
 impl RenderPose {
     pub(crate) fn read(entity: &GameEntity, frame: u32) -> Self {
         let (x, y) = crate::render::locomotor_visual::screen_position(entity);
+        // VERA20K-only visual smoothing of a ground-surface step. The
+        // simulation's exact Z stays authoritative; see `drawn_z_leptons`.
+        let y = smoothed_ground_z_screen_y(entity, frame, y);
         let body = body_draw_facing(entity, frame);
         Self {
             screen: [x, y],
