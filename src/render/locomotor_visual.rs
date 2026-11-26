@@ -456,9 +456,24 @@ struct DrawnZ {
     z: i32,
 }
 
-thread_local! {
-    static DRAWN_Z: std::cell::RefCell<std::collections::HashMap<u64, DrawnZ>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+/// `EntityStore::par_map` captures ObjectRecords on rayon's work-stealing
+/// pool: the worker that takes a given entity changes from frame to frame. A
+/// thread-local cache therefore loses the entity's drawn Z almost every frame
+/// and snaps straight to `exact_z`, which is exactly the jump this smoothing
+/// exists to remove. Keep one shared, sharded map so the convergence follows
+/// the entity, not the worker.
+const SLOPE_Z_SHARDS: usize = 64;
+static DRAWN_Z: std::sync::OnceLock<
+    Vec<std::sync::Mutex<std::collections::HashMap<u64, DrawnZ>>>,
+> = std::sync::OnceLock::new();
+
+fn drawn_z_shards(
+) -> &'static [std::sync::Mutex<std::collections::HashMap<u64, DrawnZ>>] {
+    DRAWN_Z.get_or_init(|| {
+        (0..SLOPE_Z_SHARDS)
+            .map(|_| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .collect()
+    })
 }
 
 /// Presentation-only Z for an object's height lift.
@@ -479,8 +494,10 @@ pub fn drawn_z_leptons(stable_id: u64, frame: u32, exact_z: i32) -> i32 {
         return exact_z;
     }
     let diag = *SLOPE_Z_DIAG.get_or_init(|| std::env::var_os("VERA20K_SLOPE_DIAG").is_some());
-    DRAWN_Z.with(|cell| {
-        let mut map = cell.borrow_mut();
+    let shards = drawn_z_shards();
+    let shard = &shards[(stable_id as usize) % SLOPE_Z_SHARDS];
+    let mut map = shard.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    {
         if map.len() > 4096 {
             map.retain(|_, last| frame.wrapping_sub(last.frame) < 120);
         }
@@ -510,7 +527,7 @@ pub fn drawn_z_leptons(stable_id: u64, frame: u32, exact_z: i32) -> i32 {
         }
         map.insert(stable_id, DrawnZ { frame, z: drawn });
         drawn
-    })
+    }
 }
 
 #[cfg(test)]
@@ -552,5 +569,36 @@ mod slope_z_tests {
             assert_eq!(drawn_z_leptons(id, 11, 952), once);
         }
         assert!(drawn_z_leptons(id, 12, 952) > once);
+    }
+
+    /// `PresentationFrame::capture` runs ObjectRecord::capture on rayon's
+    /// work-stealing pool, so the same unit can be captured by a different
+    /// worker on consecutive frames. A thread-local drawn-Z cache would lose
+    /// the convergence each time and snap to the exact surface height, which
+    /// is the hull jump this smoothing removes.
+    #[test]
+    fn drawn_height_converges_when_each_capture_runs_on_another_worker() {
+        let id = 0x5A17_0004u64;
+        let base = 936;
+        let stepped = base + 52;
+        assert_eq!(drawn_z_leptons(id, 0, base), base);
+        let first = std::thread::scope(|scope| {
+            scope
+                .spawn(|| drawn_z_leptons(id, 1, stepped))
+                .join()
+                .unwrap()
+        });
+        assert_eq!(
+            first,
+            base + SLOPE_Z_MAX_STEP_LEPTONS,
+            "a fresh worker must not restart the convergence"
+        );
+        let second = std::thread::scope(|scope| {
+            scope
+                .spawn(|| drawn_z_leptons(id, 2, stepped))
+                .join()
+                .unwrap()
+        });
+        assert_eq!(second, base + 2 * SLOPE_Z_MAX_STEP_LEPTONS);
     }
 }
