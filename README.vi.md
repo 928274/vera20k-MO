@@ -1,7 +1,7 @@
 <img src="docs/images/new-conscirpt-hero-image.png" alt="Ảnh bìa VERA20K" width="100%">
 
 <p align="center" dir="ltr">
-  <strong>Tiếng Việt</strong> · <a href="README.sv.md" lang="sv">Svenska</a> · <a href="README.zh-CN.md" lang="zh-CN">简体中文</a> · <a href="README.de.md" lang="de">Deutsch</a> · <a href="README.ar.md" lang="ar" dir="rtl">العربية</a> · <a href="README.es.md" lang="es">Español</a> · <a href="README.ja.md" lang="ja">日本語</a> · <a href="README.ru.md" lang="ru">Русский</a> · <a href="README.th.md" lang="th">ไทย</a> · <a href="README.tr.md" lang="tr">Türkçe</a> · <a href="README.md" lang="en">English</a>
+  <strong>Tiếng Việt</strong> · <a href="README.sv.md" lang="sv">Svenska</a> · <a href="README.zh-CN.md" lang="zh-CN">简体中文</a> · <a href="README.zh-TW.md" lang="zh-TW">繁體中文</a> · <a href="README.de.md" lang="de">Deutsch</a> · <a href="README.ar.md" lang="ar" dir="rtl">العربية</a> · <a href="README.es.md" lang="es">Español</a> · <a href="README.ja.md" lang="ja">日本語</a> · <a href="README.ru.md" lang="ru">Русский</a> · <a href="README.th.md" lang="th">ไทย</a> · <a href="README.tr.md" lang="tr">Türkçe</a> · <a href="README.md" lang="en">English</a>
 </p>
 <p align="center" dir="ltr">
   <a href="https://github.com/YuriPlanet/vera20k/actions/workflows/linux.yml?query=branch%3Amain" title="Lần chạy gần nhất của bài kiểm thử thư viện trên Linux (chạy thủ công)"><img src="https://github.com/YuriPlanet/vera20k/actions/workflows/linux.yml/badge.svg?branch=main" alt="Kiểm thử thư viện trên Linux" height="23" align="middle"></a>
@@ -15,7 +15,8 @@
 
 VERA20K là một engine mới cho Red Alert 2: Yuri's Revenge. Nó chơi giống bản gốc, với cùng đơn vị,
 bản đồ và hình ảnh, và chạy trên Windows, macOS và Linux. Nó được làm cho những trận đánh lớn hơn,
-với tối đa 30 người chơi và 20.000 đơn vị trên một bản đồ.
+với tối đa 20.000 đơn vị trên một bản đồ. Chế độ Skirmish ngoại tuyến có tối đa 120 ô người chơi,
+còn các trận qua mạng LAN hoặc Internet có tối đa 30 ô.
 
 VERA20K do game thủ làm ra, dành cho game thủ, và game thủ có tiếng nói cuối cùng về hướng đi của
 dự án.
@@ -33,7 +34,7 @@ Gặp khó khăn? Xem [trang trợ giúp](https://vera20k.org/help) (tiếng Anh
 ## Mục tiêu dự án
 
 1. Giữ nguyên lối chơi, hình ảnh và không khí của Red Alert 2: Yuri's Revenge gốc.
-2. Hỗ trợ những trận đánh lớn hơn: tối đa **30 người chơi** và **20.000 đơn vị** trên bản đồ 500×500.
+2. Hỗ trợ những trận đánh lớn hơn trên bản đồ 500×500 với tối đa **20.000 đơn vị**, **120 ô người chơi** trong chế độ Skirmish ngoại tuyến và **30 ô** khi chơi qua mạng LAN hoặc Internet.
 3. Đưa vào các tính năng RTS quen thuộc và cả một số tính năng chưa từng có.
 4. Client chơi mạng tích hợp sẵn
 
@@ -42,7 +43,7 @@ Gặp khó khăn? Xem [trang trợ giúp](https://vera20k.org/help) (tiếng Anh
 Người đóng góp có thể nhận phụ trách các phần của engine, với nhiều tự do để thực hiện những thay
 đổi giúp VERA20K tiến lên.
 
-Những người bảo trì sẽ hỗ trợ review, tích hợp và merge. Bạn vẫn được ghi công đầy đủ cho đóng góp
+Những người bảo trì sẽ hỗ trợ xem xét, tích hợp và sát nhập. Bạn vẫn được ghi công đầy đủ cho đóng góp
 của mình.
 
 Thảo luận diễn ra trên [Discord](https://discord.gg/kmjRUn5m5F) và trong nhóm QQ (1097193563).
@@ -51,7 +52,7 @@ Thảo luận diễn ra trên [Discord](https://discord.gg/kmjRUn5m5F) và trong
 
 Engine có ba phần chính:
 
-- **Mô phỏng (Simulation):** Nắm giữ trạng thái và logic của lối chơi.
+- **Mô phỏng (Simulation):** Nắm giữ trạng thái và nguyên lý của lối chơi.
 - **Kết xuất (Rendering):** Dùng GPU để vẽ địa hình, đơn vị và công trình bằng đồ họa của trò chơi gốc.
 - **Ứng dụng (Application):** Xử lý đầu vào, menu, âm thanh và tích hợp nền tảng, kết nối các hệ
   thống với nhau.
@@ -92,8 +93,18 @@ Mặc định, VERA20K dùng luật chơi của bản Yuri's Revenge gốc. Tron
 âm thanh, đồ họa và cách điều khiển hoặc bật các tính năng của VERA. Trò chơi lưu các tùy chọn
 trong `VERA.INI`. Các tùy chọn riêng của VERA nằm trong mục `[VERA]`.
 
+Bạn có thể thêm mod, bản đồ, nhạc của riêng mình và nhiều thứ khác. Chúng được đặt trong thư mục
+VERA20K: thư mục cài đặt trên Windows, `~/Library/Application Support/VERA20k` trên macOS và
+`~/.local/share/VERA20k` trên Linux.
+
+- **Mod:** trong **Options → Mods**, **Add Mod** cài một mod bạn đã tải về, còn **New Mod** bắt đầu một mod của riêng bạn. Mỗi mod có thư mục riêng trong `Mods`.
+- **Bản đồ:** đặt tệp `.map`, `.mpr` hoặc `.yrm` vào `Maps` để chơi trong Skirmish. Bản đồ bạn tải về khi chơi trực tuyến cũng được lưu ở đó.
+- **Nhạc:** đặt tệp WAV hoặc AUD vào `musics` và thêm tệp `music.ini` vào đó với `enable=yes` trong mục `[Music]`. Nhạc của bạn sẽ phát trong trận cùng với nhạc của trò chơi; với `ExclusiveMode=yes`, chỉ nhạc của bạn được phát.
+- **Đồ họa HD:** [gói đồ họa HD](docs/hd-art.md) được cài và chọn giống như một mod. Sau đó bật **HD art** trong **Options**.
+- **Ngôn ngữ:** tệp `vera20k.<language>.ini` thêm một ngôn ngữ hoặc thay đổi chữ trong trò chơi. Xem [hướng dẫn dịch](src/i18n/README.md).
+
 Thiết lập phòng chờ, mod và bản đồ có thể thay đổi luật chơi của từng trận. Mod và bản đồ có thể
-dùng tệp INI để bật các tính năng của [Ares](docs/ares.md) và [Phobos](docs/phobos.md) mà VERA20K
+dùng tệp INI để bật các tính năng của [Ares](docs/ares.md), [Phobos](docs/phobos.md) và [Kratos](docs/kratos.md) mà VERA20K
 hỗ trợ. Mod cũng có thể bật Ares bằng cách kèm theo tệp `ares.mix`. Một số tính năng của Phobos
 vẫn cần phiên bản VERA20K được biên dịch với `--features phobos`.
 
@@ -118,7 +129,9 @@ nhiều dự án khác.
 
 Copyright © 2026 Halvor Nikolai Rusten và những người đóng góp cho VERA20K.
 Được cấp phép theo [GPLv3](LICENSE-GPL) kèm [các điều khoản bổ sung](LEGAL.md#additional-terms).
-Kho mã này không chứa tệp nào của trò chơi. Command & Conquer và Red Alert là thương hiệu của
+VERA20K đã được phép phân phối kèm các ô địa hình tuyết và băng từ Tiberian Sun: Firestorm.
+Các ô này vẫn thuộc sở hữu của Electronic Arts. Người chơi phải dùng tệp trò chơi từ bản
+Red Alert 2: Yuri's Revenge của mình. Command & Conquer và Red Alert là thương hiệu của
 Electronic Arts Inc., còn ảnh chụp màn hình và biểu tượng ứng dụng, ngôi sao đỏ của Red Alert 2,
 thể hiện hình ảnh trò chơi thuộc sở hữu của Electronic Arts. VERA20K không liên kết với Electronic
 Arts và không được Electronic Arts chứng thực.

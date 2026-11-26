@@ -254,10 +254,36 @@ pub(crate) fn build_tile_atlas(
             needed.len() - before,
         );
     }
+    // The Firestorm ice chain cracks, breaks and regrows any of its three
+    // families' tiles (docs/ts-ice.md).
+    if !grid.ice_tiles.is_empty() {
+        let before = needed.len();
+        for &tile_id in &grid.ice_tiles {
+            if let Err(error) =
+                theater::inject_template_tiles(&mut needed, tile_id, lookup, asset_manager)
+            {
+                log::debug!("Ice tile_id {tile_id} not pre-loaded: {error}");
+            }
+        }
+        log::info!(
+            "Atlas pre-load: injected {} ice TileKeys",
+            needed.len() - before,
+        );
+    }
     log::info!("Map uses {} unique tile keys", needed.len());
 
     let images: HashMap<TileKey, TileImage> =
         theater::load_tile_images(asset_manager, lookup, palette, &needed);
+    // VERA's HD art terrain collection: every tile of the theater, not only
+    // the map's, for the offline upscaler (`render::hd_terrain`).
+    if std::env::var_os("VERA20K_HD_DUMP_TERRAIN").is_some() {
+        let mut all: HashSet<TileKey> = HashSet::new();
+        for tile_id in 0..lookup.len().min(usize::from(u16::MAX)) {
+            let _ = theater::inject_template_tiles(&mut all, tile_id as u16, lookup, asset_manager);
+        }
+        let every = theater::load_tile_images(asset_manager, lookup, palette, &all);
+        crate::render::hd_terrain::dump_tiles(every.values());
+    }
     if images.is_empty() {
         log::warn!("No tile images loaded — falling back to single tile");
         return None;
@@ -516,7 +542,7 @@ pub(crate) fn prepare_presentation_manifest(
             rules,
             art,
             house_colors,
-            &coverage.extra_buildings,
+            &coverage.extra_types,
             &coverage.anim_remap_keys,
             &coverage.cell_drawer_type_ids,
             &coverage.frozen_keys,
@@ -635,6 +661,7 @@ pub(crate) fn finish_presentation_assets(
             crate::app::match_runtime::state::scenario_local_owner(simulation),
             rules.ares(),
         ),
+        match_layout_ini.as_ref(),
     )?;
     // `Game_LoadUI_LoadSideData` (0x1002F4A0) hands the local side's
     // `GraphicalText.Image=` / `.Palette=` to the overlay slot writer at

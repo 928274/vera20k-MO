@@ -113,6 +113,12 @@ pub(crate) fn factory_ai(
         abandon_stopped_factory(sim, rules, building, owner, effects);
         return;
     }
+    // VERA: a Wasm module that claimed `Production` starts the house's
+    // production itself, through orders (RFC 0001 6i,
+    // `sim::ext_modules::claims`).
+    if sim.module_claims(owner, vera20k_wasm_ext::DOMAIN_PRODUCTION) {
+        return;
+    }
     start_factory(sim, rules, building, owner, factory_rtti, effects);
 }
 
@@ -165,20 +171,12 @@ fn exit_finished_object(
     }
     match exit {
         BuildingExit::Placed => {
-            // Phobos `BuildingClass_KickOutUnit_BuildingType_Phobos 0x44531F`
-            // clears the building slot after the placed structure exits.
-            // Unit, Infantry and Aircraft clear in Exit_Object's prelude.
-            if product_type.category == ObjectCategory::Building && rules.parallel_ai_queues_act() {
-                let slot = crate::sim::ai_base_building::AiFactorySlot::for_product(
-                    product_type.category,
-                    product_type.naval,
-                );
-                if let Some(house) = sim.houses.get_mut(&owner) {
-                    house
-                        .ai_production_mut()
-                        .clear_parallel_factory(slot, building);
-                }
-            }
+            // Ares' and Phobos' `BuildingClass_KickOutUnit_BuildingType`
+            // (0x44531F, Ares `10024D80`) never run: the building arm sets
+            // the house's choice to -1 at its start (0x444F3F), so the compare
+            // at 0x44531B never reaches them. A placed structure keeps the
+            // building slot; abandonment and removal free it. Unit, Infantry
+            // and Aircraft clear in Exit_Object's prelude.
             //4501A4 reads after exit. A consumed wall is still retained at
             //its constructor Location until the frame's shared725C70 drain.
             let object = BuiltObject::capture(sim, product);
@@ -190,6 +188,9 @@ fn exit_finished_object(
                 owner,
                 object,
             );
+            // Wasm module `Birth` (RFC 0001 appendix 4.3), the factory as
+            // producer.
+            sim.raise_module_birth(rules, effects, product, Some(building));
             // CompletedProduction lets the placed object go; the delete
             // finds none to abandon.
             sim.production
@@ -272,8 +273,8 @@ fn start_factory(
         .get(building)
         .and_then(|entity| sim.entity_object_type(entity, rules))
         .is_some_and(|ty| ty.naval);
-    // Phobos `BuildingClass_Update_Factory_Phobos 0x4502F4` runs before the
-    // money gate, so its claimed slot survives a start that stops here.
+    // The `0x4502F4` hooks run before the money gate, so a claimed slot
+    // survives a start that stops here.
     if !parallel_start_allowed(sim, rules, building, owner, factory_rtti, factory_naval) {
         return;
     }
@@ -289,23 +290,18 @@ fn start_factory(
     // #359 C335A0 reads AIBuildLimit; legacy ext173 C2D15A/C2CF67 uses
     // BuildLimit when EnableAIBuildLimitation is set. Both constraints apply
     // when a ruleset explicitly combines the compatibility keys.
-    if crate::rules::NPATCH_ENABLED
+    if rules.npatch()
         && (ai_build_limit_blocks(sim, rules, owner, object, object.aibuild_limit)
             || rules.general.enable_ai_build_limitation
                 && ai_build_limit_blocks(sim, rules, owner, object, object.build_limit))
     {
-        clear_aibuild_limit_choice(sim, owner, object);
+        clear_aibuild_limit_choice(sim, owner, object, rules.npatch());
         return;
     }
     // NPSE 2.0 Factory_AI C2F07C..C2F11F reserves the fetched type's
-    // class before naval admission, allocation and construction. Ares 3.0
-    // `AllowParallelAIQueues=no` is the same serial mode reached from a stock
-    // key, so it shares this five-class reservation. It is deliberately NOT
-    // gated on `npatch`: Ares reads the key in every build, and Phobos'
-    // `ForbidParallelAIQueues` narrowings are short-circuited by `=no` in
-    // `parallel_start_allowed`. The House owner retains failed-start/expired
-    // reservations until a native release.
-    if (rules.general.disable_parallel_ai_queues || rules.ares_serial_ai_queues())
+    // class before naval admission, allocation and construction. The House
+    // owner retains failed-start/expired reservations until a native release.
+    if rules.general.disable_parallel_ai_queues
         && !sim.houses.get_mut(&owner).is_some_and(|house| {
             house
                 .ai_production_mut()
@@ -315,6 +311,12 @@ fn start_factory(
         return;
     }
     if object.category == ObjectCategory::Vehicle && object.naval != factory_naval {
+        return;
+    }
+    // VERA: a Wasm module `ProductionQueued` decision may refuse the start
+    // before the FactoryClass constructor (RFC 0001 6f,
+    // `sim::ext_modules::decide`).
+    if !sim.module_allows_production(rules, owner, object) {
         return;
     }
     let type_id = sim.interner.intern(&object.id);
@@ -341,12 +343,19 @@ fn start_factory(
     }
 }
 
-/// Phobos `BuildingClass_Update_Factory_Phobos @ 0x4502F4`: with Ares'
-/// `AllowParallelAIQueues=` on, the first factory building of a category
-/// claims the house's slot; a second one is refused while the category or the
-/// type in current production forbids parallel queues. The type check reads
-/// the same native `Producing*TypeIndex` choice fields that
-/// [`ai_base_building::suggest_new_object`] consumes.
+/// The `0x4502F4` hooks: the first factory building of a category claims
+/// the house's slot, and a second one may be refused, which skips to the
+/// function's exit `0x4503CA`.
+/// - Ares `BuildingClass_Update_Factory` (Ares.dll `10024E00`), with
+///   `AllowParallelAIQueues=no`: refused whenever another building holds the
+///   slot, so the house produces one per category at a time.
+/// - Phobos `BuildingClass_Update_Factory_Phobos`, with the gate on: refused
+///   while the category or the type in current production forbids parallel
+///   queues. The type check reads the same native `Producing*TypeIndex`
+///   choice fields that [`ai_base_building::suggest_new_object`] consumes.
+///
+/// Ares raises an error for a `Factory=` of no category
+/// ([`AiFactorySlot::for_producer`] `None`); VERA lets that factory start.
 fn parallel_start_allowed(
     sim: &mut Simulation,
     rules: &RuleSet,
@@ -357,7 +366,8 @@ fn parallel_start_allowed(
 ) -> bool {
     use crate::sim::ai_base_building::AiFactorySlot;
     use crate::sim::ai_unit_choice::UnitChoiceKind;
-    if !rules.parallel_ai_queues_act() {
+    let serial = rules.serial_ai_queues_act();
+    if !serial && !rules.parallel_ai_queues_act() {
         return true;
     }
     let switches = rules.parallel_ai_queues();
@@ -379,6 +389,9 @@ fn parallel_start_allowed(
     if current == building {
         return true;
     }
+    if serial {
+        return false;
+    }
     let category = match slot {
         AiFactorySlot::Building => ObjectCategory::Building,
         AiFactorySlot::Infantry => ObjectCategory::Infantry,
@@ -397,7 +410,8 @@ fn parallel_start_allowed(
         AiFactorySlot::Infantry => choice_product(sim, rules, owner, UnitChoiceKind::Infantry),
         AiFactorySlot::Aircraft => choice_product(sim, rules, owner, UnitChoiceKind::Aircraft),
         AiFactorySlot::Vehicle | AiFactorySlot::Navy => {
-            let Some(kind) = UnitChoiceKind::of(ObjectCategory::Vehicle, naval) else {
+            let Some(kind) = UnitChoiceKind::of(ObjectCategory::Vehicle, naval, rules.npatch())
+            else {
                 return true;
             };
             choice_product(sim, rules, owner, kind)
@@ -469,11 +483,16 @@ fn ai_build_limit_blocks(
 /// its plan node stays unsatisfied, so `choose_building` returns the same
 /// type: that is the manual's warning (`AI克隆生产`) that a building at its
 /// limit leaves the computer unable to build anything, not a recovery.
-fn clear_aibuild_limit_choice(sim: &mut Simulation, owner: InternedId, object: &ObjectType) {
+fn clear_aibuild_limit_choice(
+    sim: &mut Simulation,
+    owner: InternedId,
+    object: &ObjectType,
+    npatch: bool,
+) {
     let Some(house) = sim.houses.get_mut(&owner) else {
         return;
     };
-    match UnitChoiceKind::of(object.category, object.naval) {
+    match UnitChoiceKind::of(object.category, object.naval, npatch) {
         Some(kind) => house.ai_unit_choices_mut().clear(kind),
         None => house.ai_production_mut().clear_building_choice(),
     }

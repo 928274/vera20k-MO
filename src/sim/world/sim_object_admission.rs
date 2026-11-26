@@ -15,6 +15,16 @@ use super::ObjectKind;
 use super::ObjectSubstrate;
 use super::Simulation;
 
+/// How many Logic slots ahead of the turn it runs the live object walk asks
+/// the processor for an object's record (`util::prefetch`; sim-scale, results
+/// unchanged). In sim-bench's 20,000-unit battle on an Apple M4 a turn takes
+/// one to two microseconds and main memory answers in about a tenth of one,
+/// so one slot would do for turns that all run; four leaves room for the
+/// sleepers and effects between them, and holds 9 KB of a 128 KB first-level
+/// cache. Two builds started together took 2.7% less simulation-thread time
+/// with it than without; distances of 2, 8 and 16 measured within noise of 4.
+const WARM_AHEAD: usize = 4;
+
 impl Simulation {
     /// CreateBullet46B050 without Fire: consumes one native constructor ID,
     /// retains the independent construction fields and joins Object expiry
@@ -172,6 +182,7 @@ impl Simulation {
                 .is_some_and(|kind| kind.inviso);
             let placement = projectile.initial_target_position;
             self.admit_projectile(stable_id, projectile);
+            self.unlimbo_alpha_shape(stable_id, ObjectKind::Projectile, rules);
             Self::construct_bullet_scheme(
                 &self.interner,
                 &self.substrate,
@@ -425,7 +436,14 @@ impl Simulation {
     ) -> Result<(), E> {
         let mut i = 0;
         while i < self.substrate.logic.len() {
-            let id = self.substrate.logic.as_slice()[i];
+            let logic = self.substrate.logic.as_slice();
+            let id = logic[i];
+            // VERA-only (sim-scale, results unchanged): the records of a
+            // large battle do not fit the cache, so ask for the one a few
+            // slots on now and its turn finds it loaded (`util::prefetch`).
+            if let Some(&ahead) = logic.get(i + WARM_AHEAD) {
+                self.substrate.entities.warm(ahead);
+            }
             #[cfg(any(test, feature = "test-support"))]
             let _draw_context = crate::sim::rng::observe_logic_object(id);
             body(self, id)?;
@@ -561,7 +579,9 @@ impl Simulation {
         for spawn in spawns {
             let stable_id = spawn.object.stable_id();
             self.substrate.voxel_anims.insert(spawn.object);
-            self.reveal_voxel_anim(stable_id);
+            if self.reveal_voxel_anim(stable_id) {
+                self.unlimbo_alpha_shape(stable_id, ObjectKind::VoxelAnim, rules);
+            }
             // The constructor's tail (`0x00749864..0x007498BD`) builds the
             // type's AttachedSystem at the input location, aimed at the cell
             // there (Map565730), owned by the anim, with zero target coords

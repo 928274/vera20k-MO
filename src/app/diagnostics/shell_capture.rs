@@ -5,6 +5,7 @@
 //! shell in a second renderer. It waits for the production main-menu dispatcher
 //! to reach one ordinary steady frame, then records the final swapchain bytes.
 
+use crate::app::shell_route::ShellRoute;
 use crate::util::time::{Duration, Instant};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -15,13 +16,40 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use crate::app::AppState;
+use crate::app::PlatformState;
+use crate::app::audio_runtime::AppAudioRuntime;
+use crate::app::diagnostics::state::DiagnosticsState;
 use crate::app::frontend::main_menu_shell_render::Ra2tsDialogOwner;
-use crate::app::frontend::shell_transition::{MainMenuEntryPresentToken, ShellSlideKind};
+use crate::app::frontend::shell_transition::ShellFrameWave;
+use crate::app::frontend::shell_transition::ShellSlideKind;
+use crate::app::frontend::state::FrontendState;
+use crate::app::input::state::MatchInputState;
+use crate::app::match_audio::MatchAudioState;
+use crate::app::match_diagnostics::MatchDiagnosticsState;
+use crate::app::match_runtime::session::MatchSession;
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::match_runtime::state::MatchState;
+use crate::app::persistence::PersistenceState;
+use crate::app::persistence::SaveRepository;
+use crate::app::presentation::state::MatchPresentationState;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::scenario_catalog::ScenarioCatalog;
+use crate::app::shell_network_setup::NetworkSetupProtocol;
+use crate::app::shell_wol::WolVisit;
+use crate::audio::sfx::SfxPlayer;
+use crate::net::live_commands::LiveCommandSession;
 use crate::render::frame_readback::PendingTextureReadback;
+use crate::render::gpu::GpuContext;
+use crate::skirmish_modes::SkirmishGameMode;
+use crate::ui::campaign_score_shell::CampaignScorePage;
 use crate::ui::game_screen::GameScreen;
 use crate::ui::main_menu_dialogs::options::Category;
 use crate::ui::main_menu_shell::MainMenuMovieBase;
-use crate::ui::shell::static_reveal::Kind1PaintWindow;
+use crate::ui::multiplayer_setup::MultiplayerSetupState;
+use crate::ui::shell::controller::DialogController;
+use crate::ui::skirmish_shell::SkirmishShellState;
+use crate::util::config::GameConfig;
 
 mod movies;
 mod score;
@@ -34,6 +62,7 @@ const CHECKPOINT_MAIN_MENU_0XE2_ENTRY_SEQUENCE: &str = "main-menu-0xe2-entry-seq
 const CHECKPOINT_SKIRMISH_0X102_STEADY: &str = "skirmish-0x102-steady";
 /// VERA's Game Options box, opened over the settled `0x102` by its button.
 const CHECKPOINT_SKIRMISH_0X102_GAME_OPTIONS: &str = "skirmish-0x102-game-options";
+const CHECKPOINT_SKIRMISH_0X102_SETUPS: &str = "skirmish-0x102-setups";
 const CHECKPOINT_MOVIES_0X101_STEADY: &str = "movies-0x101-steady";
 const CHECKPOINT_MAIN_MENU_0XE2_EXIT_CONFIRM: &str = "main-menu-0xe2-exit-confirm";
 const CHECKPOINT_MOVIE_LIST_0X129_STEADY: &str = "movie-list-0x129-steady";
@@ -93,7 +122,10 @@ const CHECKPOINT_LOAD_SAVED_GAME_0XB7_STEADY: &str = "load-saved-game-0xb7-stead
 const CHECKPOINT_LOAD_SAVED_GAME_0XB7_ENTRY_PREFIX: &str = "load-saved-game-0xb7-entry-tick-";
 const CHECKPOINT_OPTIONS_0XD5_STEADY: &str = "options-0xd5-steady";
 /// A page's column button pressed on the settled `0xD5`: that page showing.
-const OPTIONS_SETTINGS_CHECKPOINTS: [(&str, Category); 6] = [
+const OPTIONS_SETTINGS_CHECKPOINTS: [(&str, Category); 9] = [
+    ("options-0xd5-settings-main", Category::LauncherMain),
+    ("options-0xd5-settings-enhancements", Category::Enhancements),
+    ("options-0xd5-settings-extensions", Category::Extensions),
     ("options-0xd5-settings-display", Category::Display),
     ("options-0xd5-settings-gameplay", Category::Gameplay),
     ("options-0xd5-settings-interface", Category::Interface),
@@ -177,6 +209,27 @@ const CHECKPOINT_SKIRMISH_AFTER_QUIT: &str = "skirmish-after-quit";
 const CHECKPOINT_SKIRMISH_DEFEAT_SCORE: &str = "skirmish-defeat-score";
 const CHECKPOINT_SKIRMISH_DEFEAT_CONTINUE: &str = "skirmish-defeat-continue";
 const CHECKPOINT_SKIRMISH_DIPLOMACY: &str = "skirmish-diplomacy";
+/// A skirmish's in-game menu dialogs, each opened through the ordinary key
+/// and pointer path from the offline menu B5 and captured settled with the
+/// pointer at rest: B5 itself (Escape), its Options column, the Game
+/// Controls page's Sound (B8), B5's Keyboard (A3) and Abort's confirmation
+/// (B6, without the campaign's Restart).
+const SKIRMISH_IN_GAME_MENU_CHECKPOINTS: [(&str, skirmish::InGameMenuTarget); 5] = [
+    ("skirmish-pause-menu", skirmish::InGameMenuTarget::Menu),
+    (
+        "skirmish-pause-options",
+        skirmish::InGameMenuTarget::Options,
+    ),
+    ("skirmish-pause-sound", skirmish::InGameMenuTarget::Sound),
+    (
+        "skirmish-pause-keyboard",
+        skirmish::InGameMenuTarget::Keyboard,
+    ),
+    (
+        "skirmish-abort-confirm",
+        skirmish::InGameMenuTarget::AbortConfirm,
+    ),
+];
 const CHECKPOINT_SCORE_0X108_STEADY: &str = "score-0x108-steady";
 const CHECKPOINT_CAMPAIGN_SCORE_0X103_STEADY: &str = "campaign-score-0x103-steady";
 const CHECKPOINT_CAMPAIGN_SCORE_0X103_ANIMATION_SEQUENCE: &str =
@@ -216,6 +269,8 @@ pub enum ShellCaptureCheckpoint {
     Skirmish0x102Steady,
     /// VERA's Game Options box over `0x102`.
     Skirmish0x102GameOptions,
+    /// VERA's Setups page, opened through its button.
+    Skirmish0x102Setups,
     MoviesPage0x101Steady,
     /// Exit Game on `0xE2`: after the teardown slide, the confirmation over
     /// the empty shell backdrop (state 6).
@@ -363,6 +418,9 @@ pub enum ShellCaptureCheckpoint {
     /// The same, then Continue: the new `0x102`, settled.
     SkirmishDefeatContinue,
     SkirmishDiplomacy,
+    /// An in-game menu dialog over a running skirmish
+    /// ([`SKIRMISH_IN_GAME_MENU_CHECKPOINTS`]).
+    SkirmishInGameMenu(skirmish::InGameMenuTarget),
     /// The score dialog `0x108` with the retail comparison game's values,
     /// settled.
     Score0x108Steady,
@@ -592,6 +650,7 @@ impl ShellCaptureCheckpoint {
             CHECKPOINT_MAIN_MENU_0XE2_ENTRY_SEQUENCE => Ok(Self::MainMenu0xE2EntrySequence),
             CHECKPOINT_SKIRMISH_0X102_STEADY => Ok(Self::Skirmish0x102Steady),
             CHECKPOINT_SKIRMISH_0X102_GAME_OPTIONS => Ok(Self::Skirmish0x102GameOptions),
+            CHECKPOINT_SKIRMISH_0X102_SETUPS => Ok(Self::Skirmish0x102Setups),
             CHECKPOINT_SKIRMISH_0X6B_STEADY => Ok(Self::Skirmish0x6BSteady),
             CHECKPOINT_SKIRMISH_0X105_STEADY => Ok(Self::Skirmish0x105Steady),
             CHECKPOINT_SKIRMISH_0X105_CANCEL_STEADY => Ok(Self::Skirmish0x105CancelSteady),
@@ -797,6 +856,12 @@ impl ShellCaptureCheckpoint {
                 {
                     return Ok(Self::Skirmish0x105Hover(index));
                 }
+                if let Some((_, target)) = SKIRMISH_IN_GAME_MENU_CHECKPOINTS
+                    .iter()
+                    .find(|(name, _)| *name == value)
+                {
+                    return Ok(Self::SkirmishInGameMenu(*target));
+                }
                 bail!("unsupported shell-capture checkpoint {value:?}")
             }
         }
@@ -808,6 +873,7 @@ impl ShellCaptureCheckpoint {
             Self::MainMenu0xE2EntrySequence => CHECKPOINT_MAIN_MENU_0XE2_ENTRY_SEQUENCE,
             Self::Skirmish0x102Steady => CHECKPOINT_SKIRMISH_0X102_STEADY,
             Self::Skirmish0x102GameOptions => CHECKPOINT_SKIRMISH_0X102_GAME_OPTIONS,
+            Self::Skirmish0x102Setups => CHECKPOINT_SKIRMISH_0X102_SETUPS,
             Self::MoviesPage0x101Steady => CHECKPOINT_MOVIES_0X101_STEADY,
             Self::MainMenu0xE2ExitConfirm => CHECKPOINT_MAIN_MENU_0XE2_EXIT_CONFIRM,
             Self::MovieList0x129Steady => CHECKPOINT_MOVIE_LIST_0X129_STEADY,
@@ -830,11 +896,17 @@ impl ShellCaptureCheckpoint {
             Self::CampaignLoadingFirst(crate::ui::campaign_shell::CampaignSide::Soviet) => {
                 CHECKPOINT_CAMPAIGN_SOV1_LOADING_FIRST
             }
+            Self::CampaignLoadingFirst(crate::ui::campaign_shell::CampaignSide::BootCamp) => {
+                "campaign-bootcamp-loading-first"
+            }
             Self::CampaignFirstLive(crate::ui::campaign_shell::CampaignSide::Allied) => {
                 CHECKPOINT_CAMPAIGN_ALL1_FIRST_LIVE
             }
             Self::CampaignFirstLive(crate::ui::campaign_shell::CampaignSide::Soviet) => {
                 CHECKPOINT_CAMPAIGN_SOV1_FIRST_LIVE
+            }
+            Self::CampaignFirstLive(crate::ui::campaign_shell::CampaignSide::BootCamp) => {
+                "campaign-bootcamp-first-live"
             }
             Self::CampaignExplicitFirstLive("SOV05UMD.MAP") => "campaign-sov05-first-live-frame",
             Self::CampaignExplicitFirstLive("ALL02UMD.MAP") => "campaign-all02-first-live-frame",
@@ -845,11 +917,17 @@ impl ShellCaptureCheckpoint {
             Self::CampaignInitialSaved(crate::ui::campaign_shell::CampaignSide::Soviet) => {
                 "campaign-sov1-initial-save"
             }
+            Self::CampaignInitialSaved(crate::ui::campaign_shell::CampaignSide::BootCamp) => {
+                "campaign-bootcamp-initial-save"
+            }
             Self::CampaignAbortReturn(crate::ui::campaign_shell::CampaignSide::Allied) => {
                 CHECKPOINT_CAMPAIGN_ALL1_ABORT_RETURN
             }
             Self::CampaignAbortReturn(crate::ui::campaign_shell::CampaignSide::Soviet) => {
                 CHECKPOINT_CAMPAIGN_SOV1_ABORT_RETURN
+            }
+            Self::CampaignAbortReturn(crate::ui::campaign_shell::CampaignSide::BootCamp) => {
+                "campaign-bootcamp-abort-return"
             }
             Self::CampaignRestart(movies::RestartTarget::AbortShown) => {
                 CHECKPOINT_CAMPAIGN_ALL1_ABORT_RESTART_SHOWN
@@ -1026,6 +1104,11 @@ impl ShellCaptureCheckpoint {
             Self::SkirmishDefeatScore => CHECKPOINT_SKIRMISH_DEFEAT_SCORE,
             Self::SkirmishDefeatContinue => CHECKPOINT_SKIRMISH_DEFEAT_CONTINUE,
             Self::SkirmishDiplomacy => CHECKPOINT_SKIRMISH_DIPLOMACY,
+            Self::SkirmishInGameMenu(target) => SKIRMISH_IN_GAME_MENU_CHECKPOINTS
+                .into_iter()
+                .find(|(_, listed)| *listed == target)
+                .map(|(name, _)| name)
+                .expect("every in-game menu target has a checkpoint name"),
             Self::Score0x108Steady => CHECKPOINT_SCORE_0X108_STEADY,
             Self::CampaignScore0x103Steady => CHECKPOINT_CAMPAIGN_SCORE_0X103_STEADY,
             Self::CampaignScore0x103AnimationSequence => {
@@ -1125,12 +1208,10 @@ impl ShellCaptureCheckpoint {
                 target: movies::CampaignStartTarget::Opening(target),
             },
             Self::CampaignBackReturn => movies::MoviesTarget::CampaignBack,
-            Self::LoadSavedGame0xB7Steady => {
-                movies::MoviesTarget::LoadSavedGame0xB7 {
-                    entry_tick: None,
-                    check_sidebar: false,
-                }
-            }
+            Self::LoadSavedGame0xB7Steady => movies::MoviesTarget::LoadSavedGame0xB7 {
+                entry_tick: None,
+                check_sidebar: false,
+            },
             Self::LoadSavedGame0xB7Entry(tick) => movies::MoviesTarget::LoadSavedGame0xB7 {
                 entry_tick: Some(tick),
                 check_sidebar: false,
@@ -1175,7 +1256,7 @@ impl ShellCaptureCheckpoint {
             Self::Options0xD5Steady => movies::MoviesTarget::Options0xD5 {
                 entry_tick: None,
                 hover: None,
-                category: Category::Display,
+                category: Category::LauncherMain,
             },
             Self::OptionsSettings(category) => movies::MoviesTarget::Options0xD5 {
                 entry_tick: None,
@@ -1185,7 +1266,7 @@ impl ShellCaptureCheckpoint {
             Self::Options0xD5Entry(tick) => movies::MoviesTarget::Options0xD5 {
                 entry_tick: Some(tick),
                 hover: None,
-                category: Category::Display,
+                category: Category::LauncherMain,
             },
             Self::Options0xD5Hover(index) => {
                 let (_, category, point) = OPTIONS_0XD5_HOVER_CHECKPOINTS[index];
@@ -1605,7 +1686,7 @@ where
 
     // The settled main menu also captures in any larger window, to compare
     // its scaled drawing, with the pointer resting at the window's centre.
-    // VERA's room and its Create Game form also follow the window scale.
+    // VERA's room, Create Game form, and WOL options also follow the window scale.
     let scaled = (checkpoint == ShellCaptureCheckpoint::MainMenu0xE2Steady
         || matches!(
             checkpoint.movies_target(),
@@ -1613,6 +1694,9 @@ where
                 movies::WolTarget::ModernCreate
                     | movies::WolTarget::ModernTeams
                     | movies::WolTarget::ModernLobbySummary { .. }
+                    | movies::WolTarget::ModernOptions
+                    | movies::WolTarget::ModernOptionsTranslation
+                    | movies::WolTarget::ModernOptionsTranslationList
             ))
         ))
         && (width, height) != (EXPECTED_WIDTH, EXPECTED_HEIGHT)
@@ -1622,7 +1706,7 @@ where
         (width == EXPECTED_WIDTH && height == EXPECTED_HEIGHT)
             || (online_latency && width == 640 && height == 480)
             || scaled,
-        "checkpoint {} requires exactly {EXPECTED_WIDTH}x{EXPECTED_HEIGHT} (640x480 also allowed for --online-latency, a larger window for the main menu and VERA's room), got {width}x{height}",
+        "checkpoint {} requires exactly {EXPECTED_WIDTH}x{EXPECTED_HEIGHT} (other supported dimensions depend on the checkpoint), got {width}x{height}",
         checkpoint.as_str()
     );
     let neutral = if scaled {
@@ -2058,41 +2142,50 @@ impl MainMenuCaptureSnapshot {
         self
     }
 
-    fn from_state(state: &AppState) -> Self {
-        let movie_identity = state.frontend.main_menu_movie_identity;
+    fn from_state(
+        platform: &PlatformState,
+        renderer: &RendererState,
+        frontend: &FrontendState,
+        match_state: &MatchState,
+        persistence: &PersistenceState,
+    ) -> Self {
+        let movie_identity = frontend.main_menu_movie_identity;
         Self {
-            width: state.renderer.gpu.config.width,
-            height: state.renderer.gpu.config.height,
-            main_menu_screen: state.frontend.screen == GameScreen::MainMenu,
-            shell_failed: state.frontend.main_menu_shell_error.is_some(),
-            single_player_active: state.frontend.shell_route.single_player(),
-            skirmish_active: state.frontend.shell_route.skirmish(),
+            width: renderer.gpu.config.width,
+            height: renderer.gpu.config.height,
+            main_menu_screen: frontend.screen == GameScreen::MainMenu,
+            shell_failed: frontend.main_menu_shell_error.is_some(),
+            single_player_active: frontend.shell_route == ShellRoute::SinglePlayer,
+            skirmish_active: frontend.shell_route == ShellRoute::Skirmish,
             // The legacy skirmish-setup flag was write-dead (never set after
             // startup); the capture snapshot keeps the field as literal false.
             legacy_skirmish_setup_active: false,
-            modal_open: state.main_menu_dialog_open(),
-            quit_active: state.frontend.quit_cascade.is_some(),
-            first_paint_slide_active: state.frontend.shell_first_paint_slide.is_some(),
-            active_slide_is_main_menu: state.frontend.shell_slide_active_shell
+            modal_open: frontend.main_menu_dialog_open(),
+            quit_active: frontend.quit_cascade.is_some(),
+            first_paint_slide_active: frontend.shell_first_paint_slide.is_some(),
+            active_slide_is_main_menu: frontend.shell_slide_active_shell
                 == Some(ShellSlideKind::MainMenu),
-            title_terminal_persistent: state
-                .frontend
-                .main_menu_shell_state
-                .title_reveal
-                .is_terminal_persistent(),
-            movie_loaded: state.frontend.main_menu_movie.is_some(),
+            title_terminal_persistent: frontend.shell_page_title.is_terminal(),
+            movie_loaded: frontend.main_menu_movie.is_some(),
             movie_owner_is_main_menu: movie_identity
                 .is_some_and(|identity| identity.owner() == Ra2tsDialogOwner::MainMenu0xE2),
             movie_base_is_large: movie_identity
                 .is_some_and(|identity| identity.base() == MainMenuMovieBase::Ra2tsL),
             movie_base_matches_layout: movie_identity.is_some_and(|identity| {
                 identity.base()
-                    == crate::app::frontend::shell_layout::main_menu_layout(state).movie_base
+                    == crate::app::frontend::shell_layout::main_menu_layout(&renderer.gpu)
+                        .movie_base
             }),
-            chrome_loaded: state.frontend.main_menu_shell_chrome.is_some(),
-            software_cursor_active: state.use_software_cursor(),
-            cursor_x: state.match_state.input.cursor_x,
-            cursor_y: state.match_state.input.cursor_y,
+            chrome_loaded: frontend.main_menu_shell_chrome.is_some(),
+            software_cursor_active: crate::app::state::use_software_cursor(
+                platform,
+                renderer,
+                frontend,
+                match_state,
+                persistence,
+            ),
+            cursor_x: match_state.input.cursor_x,
+            cursor_y: match_state.input.cursor_y,
         }
     }
 }
@@ -2168,16 +2261,10 @@ fn steady_main_menu_capture_ready_for(
     Ok(true)
 }
 
+/// The entry tick one retained readback shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EntrySequenceFrameIdentity {
-    generation: u64,
     tick: u8,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ShellCompletionHandoff {
-    Continue,
-    FinalizeExitReturnBeforeAcquire,
 }
 
 struct PendingSequenceReadback {
@@ -2189,7 +2276,6 @@ struct PendingSequenceReadback {
 #[derive(Default)]
 struct EntrySequenceState {
     expected_next_tick: u8,
-    generation: Option<u64>,
     pending: Vec<PendingSequenceReadback>,
     completion_observed: bool,
 }
@@ -2211,13 +2297,6 @@ impl EntrySequenceState {
             "entry sequence tick {} exceeds terminal tick",
             identity.tick
         );
-        if let Some(generation) = self.generation {
-            ensure!(
-                identity.generation == generation,
-                "entry sequence generation changed from {generation} to {}",
-                identity.generation
-            );
-        }
         Ok(())
     }
 
@@ -2228,7 +2307,6 @@ impl EntrySequenceState {
         submission: wgpu::SubmissionIndex,
     ) -> Result<()> {
         self.validate_next(identity)?;
-        self.generation.get_or_insert(identity.generation);
         self.expected_next_tick = self.expected_next_tick.saturating_add(1);
         self.pending.push(PendingSequenceReadback {
             identity,
@@ -2264,6 +2342,9 @@ impl ShellCaptureSession {
             ShellCaptureCheckpoint::Skirmish0x102GameOptions => {
                 Some(skirmish::SkirmishCapture::game_options())
             }
+            ShellCaptureCheckpoint::Skirmish0x102Setups => {
+                Some(skirmish::SkirmishCapture::setups())
+            }
             ShellCaptureCheckpoint::Skirmish0x102BackSlideOut(tick) => {
                 Some(skirmish::SkirmishCapture::slide_out(tick))
             }
@@ -2297,6 +2378,9 @@ impl ShellCaptureSession {
             ShellCaptureCheckpoint::SkirmishDiplomacy => Some(skirmish::SkirmishCapture::loading(
                 skirmish::LoadingTarget::Diplomacy,
             )),
+            ShellCaptureCheckpoint::SkirmishInGameMenu(target) => Some(
+                skirmish::SkirmishCapture::loading(skirmish::LoadingTarget::InGameMenu(target)),
+            ),
             ShellCaptureCheckpoint::Skirmish0x102Entry(tick) => {
                 Some(skirmish::SkirmishCapture::entry(tick))
             }
@@ -2398,21 +2482,13 @@ impl ShellCaptureSession {
         self.outcome.is_some()
     }
 
-    pub(crate) fn completion_handoff(&self) -> ShellCompletionHandoff {
-        if self.is_entry_sequence() {
-            ShellCompletionHandoff::FinalizeExitReturnBeforeAcquire
-        } else {
-            ShellCompletionHandoff::Continue
-        }
-    }
-
     /// First-live observes tick zero; opening captures drive exact steps through
     /// the same production runtime. Abort-return releases this ownership after
     /// its first draw so the ordinary modal/EXIT owners govern remaining frames.
-    pub(crate) fn owns_simulation_steps(&self, state: &AppState) -> bool {
+    pub(crate) fn owns_simulation_steps(&self, screen: &GameScreen, sim_runtime: &SimHost) -> bool {
         self.movies
             .as_ref()
-            .is_some_and(|capture| capture.owns_simulation_steps(state))
+            .is_some_and(|capture| capture.owns_simulation_steps(screen, sim_runtime))
     }
 
     /// The live LAN and online battle observers check every committed frame,
@@ -2423,11 +2499,16 @@ impl ShellCaptureSession {
             .is_some_and(|capture| capture.observes_every_frame())
     }
 
-    pub(crate) fn prepare_state(&mut self, state: &mut AppState) {
-        state.match_state.input.cursor_x = self.request.cursor_x as f32;
-        state.match_state.input.cursor_y = self.request.cursor_y as f32;
-        state.frontend.native_shell_ui = self.request.native_shell_ui();
-        state.frontend.wol_capture_provider = self.request.wol_welcome_provider();
+    pub(crate) fn prepare_state(
+        &mut self,
+        frontend: &mut FrontendState,
+        match_state: &mut MatchState,
+        process_assets: &mut ProcessAssets,
+    ) {
+        match_state.input.cursor_x = self.request.cursor_x as f32;
+        match_state.input.cursor_y = self.request.cursor_y as f32;
+        frontend.native_shell_ui = self.request.native_shell_ui();
+        frontend.wol_capture_provider = self.request.wol_welcome_provider();
         // As the Language list applies a pick; a language no file provides
         // fails the capture instead of drawing English under its name.
         let language = self
@@ -2435,7 +2516,12 @@ impl ShellCaptureSession {
             .language
             .clone()
             .unwrap_or_else(|| crate::i18n::DEFAULT_LANGUAGE.to_owned());
-        if !state.use_language(&language) {
+        if !crate::app::shell_main_menu::use_language(
+            frontend,
+            match_state,
+            process_assets,
+            &language,
+        ) {
             self.fail(format!(
                 "--language {language}: no language file provides it"
             ));
@@ -2509,20 +2595,41 @@ impl ShellCaptureSession {
         Ok(())
     }
 
-    fn steady_ready(&self, state: &AppState) -> Result<bool> {
+    fn steady_ready(
+        &self,
+        platform: &PlatformState,
+        renderer: &RendererState,
+        frontend: &FrontendState,
+        match_state: &MatchState,
+        process_assets: &ProcessAssets,
+        persistence: &PersistenceState,
+    ) -> Result<bool> {
         if let Some(capture) = &self.movies {
-            return capture.ready(state);
+            return capture.ready(
+                platform,
+                renderer,
+                frontend,
+                match_state,
+                process_assets,
+                persistence,
+            );
         }
         if let Some(capture) = &self.score {
-            return capture.ready(state);
+            return capture.ready(frontend);
         }
         if let Some(capture) = &self.campaign_score {
-            return capture.ready(state);
+            return capture.ready(frontend);
         }
         match &self.skirmish {
-            Some(capture) => capture.ready(state),
+            Some(capture) => capture.ready(platform, renderer, frontend, match_state, persistence),
             None => {
-                let mut snapshot = MainMenuCaptureSnapshot::from_state(state);
+                let mut snapshot = MainMenuCaptureSnapshot::from_state(
+                    platform,
+                    renderer,
+                    frontend,
+                    match_state,
+                    persistence,
+                );
                 let window = (self.request.width, self.request.height);
                 if (snapshot.width, snapshot.height) == window {
                     snapshot = snapshot.scaled_as_reference();
@@ -2561,7 +2668,15 @@ impl ShellCaptureSession {
         Ok(())
     }
 
-    pub(crate) fn should_capture_current_frame(&mut self, state: &AppState) -> Result<bool> {
+    pub(crate) fn should_capture_current_frame(
+        &mut self,
+        platform: &PlatformState,
+        renderer: &RendererState,
+        frontend: &FrontendState,
+        match_state: &MatchState,
+        process_assets: &ProcessAssets,
+        persistence: &PersistenceState,
+    ) -> Result<bool> {
         ensure!(
             self.outcome.is_none(),
             "shell capture attempted after its outcome was recorded"
@@ -2575,11 +2690,9 @@ impl ShellCaptureSession {
         if self.is_entry_sequence() {
             return Ok(false);
         }
-        if self
-            .campaign_score
-            .as_ref()
-            .is_some_and(score::CampaignScoreCapture::is_animation_sequence)
-        {
+        // The campaign page's stills are selected after its render
+        // ([`Self::should_capture_after_render`]).
+        if self.campaign_score.is_some() {
             return Ok(false);
         }
 
@@ -2587,42 +2700,55 @@ impl ShellCaptureSession {
             !self.readback_started,
             "shell capture attempted more than one readback"
         );
-        let ready = self.steady_ready(state)?;
+        let ready = self.steady_ready(
+            platform,
+            renderer,
+            frontend,
+            match_state,
+            process_assets,
+            persistence,
+        )?;
         if ready {
             self.readback_started = true;
         }
         Ok(ready)
     }
 
-    /// Animation samples are selected after the production renderer has
-    /// polled and drawn its page-local SCRA frame, so the stored index matches
-    /// the final swapchain bytes submitted for readback.
+    /// The campaign page's stills (the animation samples and the steady
+    /// still) are selected after the production renderer has polled and drawn
+    /// its page-local SCRA frame, so the index checked matches the final
+    /// swapchain bytes submitted for readback.
     pub(crate) fn should_capture_after_render(
         &mut self,
-        state: &AppState,
+        gpu: &GpuContext,
+        frontend: &FrontendState,
         rendered: PresentedShell,
     ) -> Result<bool> {
-        let Some(capture) = self
-            .campaign_score
-            .as_mut()
-            .filter(|capture| capture.is_animation_sequence())
-        else {
+        let Some(capture) = self.campaign_score.as_mut() else {
             return Ok(false);
         };
         ensure!(
             !self.readback_started,
-            "campaign animation sequence requested overlapping readbacks"
+            "campaign score capture requested overlapping readbacks"
         );
-        let should_capture =
-            capture.should_capture_animation_frame(state, rendered, self.frames_seen)?;
+        let should_capture = if capture.is_animation_sequence() {
+            capture.should_capture_animation_frame(gpu, frontend, rendered, self.frames_seen)?
+        } else {
+            capture.should_capture_steady_frame(frontend)?
+        };
         self.readback_started = should_capture;
         Ok(should_capture)
     }
 
+    /// The entry tick this frame shows when it is the next one to retain; a
+    /// frame drawn again within the same 30 ms tick is not retained twice.
     pub(crate) fn observe_entry_sequence_after_render(
         &mut self,
-        state: &AppState,
-        token: &MainMenuEntryPresentToken,
+        platform: &PlatformState,
+        renderer: &RendererState,
+        frontend: &FrontendState,
+        match_state: &MatchState,
+        persistence: &PersistenceState,
     ) -> Result<Option<EntrySequenceFrameIdentity>> {
         let Some(sequence) = self.entry_sequence.as_ref() else {
             return Ok(None);
@@ -2640,7 +2766,13 @@ impl ShellCaptureSession {
             self.timeout().as_secs()
         );
 
-        let snapshot = MainMenuCaptureSnapshot::from_state(state);
+        let snapshot = MainMenuCaptureSnapshot::from_state(
+            platform,
+            renderer,
+            frontend,
+            match_state,
+            persistence,
+        );
         ensure!(
             snapshot.width == EXPECTED_WIDTH && snapshot.height == EXPECTED_HEIGHT,
             "entry sequence surface changed from 800x600"
@@ -2677,27 +2809,17 @@ impl ShellCaptureSession {
                 && snapshot.software_cursor_active,
             "entry sequence production shell identity is incomplete"
         );
-        ensure!(
-            matches!(
-                state
-                    .frontend
-                    .main_menu_shell_state
-                    .title_reveal
-                    .paint_window(),
-                Kind1PaintWindow::Hidden
-            ),
-            "entry sequence title became visible"
-        );
-        let frame = crate::app::frontend::shell_transition::current_main_menu_entry_frame(state)
-            .context("entry sequence rendered without a ready frame")?;
+        let tick = frontend
+            .shell_first_paint_slide
+            .as_ref()
+            .context("entry sequence rendered without its wave")?
+            .tick();
         let identity = EntrySequenceFrameIdentity {
-            generation: token.generation(),
-            tick: token.tick(),
+            tick: u8::try_from(tick).context("entry tick fits a u8")?,
         };
-        ensure!(
-            (frame.generation(), frame.tick()) == (identity.generation, identity.tick),
-            "entry sequence token does not match the rendered wave frame"
-        );
+        if identity.tick.checked_add(1) == Some(sequence.expected_next_tick) {
+            return Ok(None);
+        }
         sequence.validate_next(identity)?;
         Ok(Some(identity))
     }
@@ -2747,7 +2869,13 @@ impl ShellCaptureSession {
 
     pub(crate) fn complete(
         &mut self,
-        state: &AppState,
+        platform: &PlatformState,
+        renderer: &RendererState,
+        frontend: &FrontendState,
+        match_state: &MatchState,
+        process_assets: &ProcessAssets,
+        sfx_player: &Option<SfxPlayer>,
+        persistence: &PersistenceState,
         surface_format: wgpu::TextureFormat,
         pixels: &[u8],
     ) -> Result<()> {
@@ -2776,7 +2904,7 @@ impl ShellCaptureSession {
                     .as_mut()
                     .expect("animation sequence has a campaign capture");
                 capture.record_animation_sample(
-                    state,
+                    frontend,
                     self.request.width,
                     self.request.height,
                     pixels,
@@ -2840,7 +2968,14 @@ impl ShellCaptureSession {
             pixels.len()
         );
         ensure!(
-            self.steady_ready(state)?,
+            self.steady_ready(
+                platform,
+                renderer,
+                frontend,
+                match_state,
+                process_assets,
+                persistence,
+            )?,
             "capture state changed before bundle write"
         );
 
@@ -2861,7 +2996,13 @@ impl ShellCaptureSession {
                 surface_format,
                 pixels,
                 self.frames_seen,
-                state,
+                platform,
+                renderer,
+                frontend,
+                match_state,
+                process_assets,
+                sfx_player,
+                persistence,
             )?),
             (None, None, Some(capture), _) => serde_json::to_vec_pretty(&capture.manifest(
                 &self.request,
@@ -2909,7 +3050,11 @@ impl ShellCaptureSession {
         Ok(())
     }
 
-    pub(crate) fn complete_entry_sequence_after_wave(&mut self, state: &AppState) -> Result<()> {
+    pub(crate) fn complete_entry_sequence_after_wave(
+        &mut self,
+        gpu: &GpuContext,
+        shell_first_paint_slide: &Option<ShellFrameWave>,
+    ) -> Result<()> {
         ensure!(
             self.request.checkpoint == ShellCaptureCheckpoint::MainMenu0xE2EntrySequence,
             "entry-sequence completion used for steady capture"
@@ -2919,7 +3064,7 @@ impl ShellCaptureSession {
             "capture outcome was already recorded"
         );
         ensure!(
-            state.frontend.shell_first_paint_slide.is_none(),
+            shell_first_paint_slide.is_none(),
             "entry sequence completion ran before the wave cleared"
         );
         let started_at = self
@@ -2939,9 +3084,6 @@ impl ShellCaptureSession {
             "entry sequence completed with {} retained readbacks",
             sequence.pending.len()
         );
-        let generation = sequence
-            .generation
-            .context("entry sequence has no generation")?;
         sequence.completion_observed = true;
         let pending = std::mem::take(&mut sequence.pending);
 
@@ -2953,7 +3095,6 @@ impl ShellCaptureSession {
             ensure!(
                 item.identity
                     == (EntrySequenceFrameIdentity {
-                        generation,
                         tick: expected_tick as u8,
                     }),
                 "entry-sequence retained readback identity changed"
@@ -2966,9 +3107,9 @@ impl ShellCaptureSession {
                 !remaining.is_zero(),
                 "entry sequence timeout expired during deferred readback"
             );
-            let pixels =
-                item.readback
-                    .finish(&state.renderer.gpu.device, item.submission, remaining)?;
+            let pixels = item
+                .readback
+                .finish(&gpu.device, item.submission, remaining)?;
             ensure!(
                 pixels.len() as u64 == FRAME_BYTE_LENGTH,
                 "entry-sequence tick {expected_tick} length mismatch: expected \
@@ -2996,8 +3137,7 @@ impl ShellCaptureSession {
                 .join(ENTRY_SEQUENCE_FRAMES_FILE_NAME),
             &payload,
         )?;
-        let manifest =
-            entry_sequence_manifest(&self.request, state.renderer.gpu.config.format, generation);
+        let manifest = entry_sequence_manifest(&self.request, gpu.config.format);
         let mut manifest_bytes =
             serde_json::to_vec_pretty(&manifest).context("serialize entry-sequence manifest")?;
         manifest_bytes.push(b'\n');
@@ -3069,7 +3209,6 @@ fn capture_manifest<'a>(
 fn entry_sequence_manifest(
     request: &ShellCaptureRequest,
     surface_format: wgpu::TextureFormat,
-    generation: u64,
 ) -> EntrySequenceManifest {
     let frames = (0..ENTRY_SEQUENCE_FRAMES)
         .map(|tick| EntrySequenceFrameManifest {
@@ -3103,7 +3242,8 @@ fn entry_sequence_manifest(
             title_hidden_during_frames: true,
         },
         presenter_domain: "final-swapchain-after-rgb565",
-        generation,
+        // One 0xE2 instance per capture.
+        generation: 1,
         completion_observed: true,
         payload: EntrySequencePayloadManifest {
             path: ENTRY_SEQUENCE_FRAMES_FILE_NAME,
@@ -3844,6 +3984,27 @@ mod tests {
     }
 
     #[test]
+    fn skirmish_in_game_menu_checkpoints_round_trip_with_the_game_budget() {
+        for (name, target) in SKIRMISH_IN_GAME_MENU_CHECKPOINTS {
+            let checkpoint = ShellCaptureCheckpoint::parse(name).expect("in-game menu checkpoint");
+            assert_eq!(
+                checkpoint,
+                ShellCaptureCheckpoint::SkirmishInGameMenu(target)
+            );
+            assert_eq!(checkpoint.as_str(), name);
+        }
+        let output = new_output_path("skirmish-pause-menu");
+        let mut values = valid_args(&output);
+        values[1] = OsString::from("skirmish-pause-sound");
+        let AppLaunchMode::ShellCapture(request) = parse_launch_args(values).expect("parse") else {
+            panic!("expected capture");
+        };
+        let session = ShellCaptureSession::new(request);
+        assert!(session.skirmish.is_some());
+        assert_eq!(session.timeout(), Duration::from_secs(180));
+    }
+
+    #[test]
     fn options_hover_checkpoints_round_trip_their_names() {
         for (name, ..) in OPTIONS_0XD5_HOVER_CHECKPOINTS {
             let checkpoint = ShellCaptureCheckpoint::parse(name).expect("hover checkpoint");
@@ -3872,9 +4033,8 @@ mod tests {
         let (layout, x, y) = &tooltips;
         assert!(
             layout
-                .checkboxes
-                .iter()
-                .any(|(id, rect)| { *id == LauncherCheckboxId::Tooltips && rect.contains(*x, *y) })
+                .checkbox_rect(LauncherCheckboxId::Tooltips)
+                .is_some_and(|rect| rect.contains(*x, *y))
         );
         for (name, category) in OPTIONS_SETTINGS_CHECKPOINTS {
             let checkpoint = ShellCaptureCheckpoint::parse(name).expect("settings checkpoint");
@@ -4583,7 +4743,6 @@ mod tests {
         let value = serde_json::to_value(entry_sequence_manifest(
             &request,
             wgpu::TextureFormat::Bgra8UnormSrgb,
-            73,
         ))
         .expect("serialize");
         assert_eq!(
@@ -4594,7 +4753,7 @@ mod tests {
             value["presenter_domain"].as_str(),
             Some("final-swapchain-after-rgb565")
         );
-        assert_eq!(value["generation"].as_u64(), Some(73));
+        assert_eq!(value["generation"].as_u64(), Some(1));
         assert_eq!(value["completion_observed"].as_bool(), Some(true));
         // 18 ticks of 800x600 BGRA8 (9 tile rows + 9, `0x006071E0`).
         assert_eq!(value["payload"]["byte_length"].as_u64(), Some(34_560_000));
@@ -4608,57 +4767,16 @@ mod tests {
     }
 
     #[test]
-    fn entry_sequence_ledger_rejects_gap_duplicate_and_generation_change() {
+    fn entry_sequence_ledger_rejects_gap_and_duplicate() {
         let mut sequence = EntrySequenceState::default();
-        let first = EntrySequenceFrameIdentity {
-            generation: 5,
-            tick: 0,
-        };
+        let first = EntrySequenceFrameIdentity { tick: 0 };
         sequence.validate_next(first).expect("first");
-        sequence.generation = Some(5);
         sequence.expected_next_tick = 1;
         assert!(sequence.validate_next(first).is_err());
         assert!(
             sequence
-                .validate_next(EntrySequenceFrameIdentity {
-                    generation: 5,
-                    tick: 2,
-                })
+                .validate_next(EntrySequenceFrameIdentity { tick: 2 })
                 .is_err()
-        );
-        assert!(
-            sequence
-                .validate_next(EntrySequenceFrameIdentity {
-                    generation: 6,
-                    tick: 1,
-                })
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn sequence_completion_handoff_returns_before_another_acquire() {
-        let steady_output = new_output_path("steady-handoff");
-        let AppLaunchMode::ShellCapture(steady) =
-            parse_launch_args(valid_args(&steady_output)).expect("steady")
-        else {
-            panic!("expected steady capture");
-        };
-        assert_eq!(
-            ShellCaptureSession::new(steady).completion_handoff(),
-            ShellCompletionHandoff::Continue
-        );
-
-        let sequence_output = new_output_path("sequence-handoff");
-        let mut values = valid_args(&sequence_output);
-        values[1] = OsString::from(CHECKPOINT_MAIN_MENU_0XE2_ENTRY_SEQUENCE);
-        let AppLaunchMode::ShellCapture(sequence) = parse_launch_args(values).expect("sequence")
-        else {
-            panic!("expected sequence capture");
-        };
-        assert_eq!(
-            ShellCaptureSession::new(sequence).completion_handoff(),
-            ShellCompletionHandoff::FinalizeExitReturnBeforeAcquire
         );
     }
 

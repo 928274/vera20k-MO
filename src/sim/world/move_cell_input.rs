@@ -26,7 +26,6 @@ use crate::sim::movement::ground_pose::query_ground_height as query_ground;
 use crate::sim::movement::infantry_entry::{EntryQueryMode, InfantryEntryArgs};
 use crate::sim::occupancy::RawCellOccupationGrid;
 use crate::sim::pathfinding::zone_map::{ZoneGrid, ZoneQueryCell};
-use crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS;
 
 /// What_Action's answer, on a Cell (vt+0x70) or over an object (vt+0x74), in
 /// the rungs a Move click reaches.
@@ -175,7 +174,7 @@ impl Simulation {
         let clicked = (cell.0 as i16, cell.1 as i16);
         let in_playfield = cell_is_in_playfield_height_aware_in_query(
             (i32::from(clicked.0), i32::from(clicked.1)),
-            self.playfield_bounds,
+            *self.playfield_bounds,
             Some(terrain),
             Some(&cells),
         );
@@ -333,7 +332,7 @@ impl Simulation {
         let clicked = (cell.0 as i16, cell.1 as i16);
         let in_playfield = cell_is_in_playfield_height_aware_in_query(
             (i32::from(clicked.0), i32::from(clicked.1)),
-            self.playfield_bounds,
+            *self.playfield_bounds,
             Some(terrain),
             Some(&cells),
         );
@@ -454,7 +453,7 @@ impl Simulation {
         )?;
         let (Some(zones), Some(bounds), Some(height)) = (
             self.zone_grid.as_ref(),
-            self.playfield_bounds,
+            *self.playfield_bounds,
             self.playfield_size_height(),
         ) else {
             return Err("IsInSameZoneAsCoords needs native zone topology".into());
@@ -480,7 +479,8 @@ impl Simulation {
     /// What_Action on it. Without bounds or map cells it keeps the Cell:
     /// VERA-internal, as a live gamemd session always has both.
     pub fn clamped_click_cell(&self, cell: (u16, u16)) -> (u16, u16) {
-        let (Some(bounds), Some(terrain)) = (self.playfield_bounds, self.resolved_terrain.as_ref())
+        let (Some(bounds), Some(terrain)) =
+            (*self.playfield_bounds, self.resolved_terrain.as_ref())
         else {
             return cell;
         };
@@ -731,7 +731,7 @@ impl Simulation {
         let clicked = (cell.0 as i16, cell.1 as i16);
         let in_playfield = cell_is_in_playfield_height_aware_in_query(
             (i32::from(clicked.0), i32::from(clicked.1)),
-            self.playfield_bounds,
+            *self.playfield_bounds,
             Some(terrain),
             Some(&cells),
         );
@@ -1579,9 +1579,10 @@ fn clicked_coordinate(
 fn grounded_coordinate(cells: &NativeCellQuery<'_>, x: i32, y: i32) -> Result<DriveCoord, String> {
     let mut point = DriveCoord { x, y, z: 0 };
     point.z = query_ground(cells, point)?;
-    //4DE242/4DE38C are separate Map calls after the height query.
-    if cells.flags(cells.lookup_world(point.x, point.y)) & 0x100 != 0 {
-        point.z = point.z.wrapping_add(BRIDGE_DECK_HEIGHT_LEPTONS);
+    // 4DE242/4DE38C are separate Map calls after the height query.
+    let cell = cells.lookup_world(point.x, point.y);
+    if cells.flags(cell) & 0x100 != 0 {
+        point.z = ground_pose::deck_surface_z(cells, cell, point.z);
     }
     Ok(point)
 }

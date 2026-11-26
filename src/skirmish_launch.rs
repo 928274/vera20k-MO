@@ -411,6 +411,19 @@ impl LaunchStartPosition {
             Self::Position(index) => index as i32,
         }
     }
+
+    /// Reads the shell's start item data: -2 or -1 as Auto, and 0..=119 as a
+    /// waypoint index below [`SKIRMISH_MAX_SLOT_COUNT`], the shell's own
+    /// start list. Any other value is outside the domain and is refused.
+    pub fn from_shell_value(value: i32) -> Option<Self> {
+        match value {
+            -2 | -1 => Some(Self::Auto),
+            _ => u8::try_from(value)
+                .ok()
+                .filter(|&index| usize::from(index) < SKIRMISH_MAX_SLOT_COUNT)
+                .map(Self::Position),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -421,11 +434,12 @@ pub enum LaunchTeam {
 }
 
 impl LaunchTeam {
-    pub const fn from_shell_value(value: i32) -> Self {
-        if value < 0 {
-            Self::None
-        } else {
-            Self::Team(value as u8)
+    /// Reads the shell's team item data: -2 or -1 as no team, and 0..=255 as
+    /// a team index. Any other value is outside the domain and is refused.
+    pub fn from_shell_value(value: i32) -> Option<Self> {
+        match value {
+            -2 | -1 => Some(Self::None),
+            _ => u8::try_from(value).ok().map(Self::Team),
         }
     }
     /// The shell's team item data: -2 for no team.
@@ -496,7 +510,7 @@ pub struct SkirmishLaunchOptions {
     /// Left out while Off, as the bans are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teams: Option<u8>,
-    /// Balance automatically, which 0.3.3 and 0.3.4 hosts send with Teams.
+    /// Balance automatically, which hosts on 0.3.2 to 0.3.4 send with Teams.
     /// Read only so that their options parse; nothing reads it, and it is
     /// never sent.
     #[serde(default, skip_serializing)]
@@ -507,9 +521,8 @@ pub struct SkirmishLaunchOptions {
     /// waits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue: Vec<String>,
-    /// VERA's room rules: the host's Terrain Deformation and personal
-    /// rules, which every player's match plays. Left out while the room has
-    /// neither.
+    /// VERA's room rules: the host's Options switches ([`HostRules`]). Left
+    /// out while all are off.
     #[serde(default, skip_serializing_if = "HostRules::is_empty")]
     pub host_rules: HostRules,
 }
@@ -517,8 +530,9 @@ pub struct SkirmishLaunchOptions {
 /// VERA: the rules a network room plays besides its options, which only its
 /// host sets: the host's Terrain Deformation box, Superweapon Limit and
 /// Building Production Queue.
-/// Every player's match plays these instead of their own; offline games play
-/// the player's own (`ProcessAssets::use_personal_rules`).
+/// Every player's match plays these instead of their own, except in a co-op
+/// campaign (`MatchSession::network_personal_rules`); offline games play the
+/// player's own (`ProcessAssets::use_personal_rules`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostRules {
@@ -536,6 +550,9 @@ pub struct HostRules {
     /// from before it cannot read options that carry it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub building_production_queue: bool,
+    /// The host's `[VERA] WasmBudget=`, 0 while unset. Left out while unset.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub wasm_budget: u32,
     /// The host's VERARULES.INI in base64, which games sent until the file
     /// was retired for New Mod. Never sent now; read only so that a room or a
     /// replay from such a game is refused by [`Self::personal_rules`] with a
@@ -546,7 +563,10 @@ pub struct HostRules {
 
 impl HostRules {
     pub fn is_empty(&self) -> bool {
-        !self.terrain_deformation && self.superweapon_limit == 0 && !self.building_production_queue
+        !self.terrain_deformation
+            && self.superweapon_limit == 0
+            && !self.building_production_queue
+            && self.wasm_budget == 0
     }
 
     /// The host's own rules as its room shares them: its Terrain Deformation
@@ -556,6 +576,7 @@ impl HostRules {
             terrain_deformation: own.terrain_deformation(),
             superweapon_limit: own.superweapon_limit(),
             building_production_queue: own.building_production_queue(),
+            wasm_budget: own.wasm_budget(),
             retired_personal_rules: None,
         }
     }
@@ -570,6 +591,7 @@ impl HostRules {
         rules.set_terrain_deformation(self.terrain_deformation);
         rules.set_superweapon_limit(i32::from(self.superweapon_limit));
         rules.set_building_production_queue(self.building_production_queue);
+        rules.set_wasm_budget(self.wasm_budget);
         Ok(rules)
     }
 }
@@ -578,13 +600,23 @@ fn is_zero(value: &u8) -> bool {
     *value == 0
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 /// The Teams counts a VERA room offers besides Off: up to 15, two seats a
 /// team at 30 seats, as the lobby takes them.
 pub const ROOM_TEAMS: std::ops::RangeInclusive<u8> = 2..=15;
 
-/// The teams gamemd's Team list holds, A to D (`team_choices`). Skirmish and
-/// a VERA room with Teams Off keep it.
+/// The teams gamemd's Team list holds, A to D (`team_choices`). A skirmish
+/// on a map of eight or fewer starts and a VERA room with Teams Off keep it;
+/// it is also where `room_team_label` starts naming teams past D.
 pub const NATIVE_TEAMS: u8 = 4;
+
+/// The teams a skirmish Team list holds on a map past gamemd's eight starts,
+/// A to O: as many as a VERA room ([`ROOM_TEAMS`]). A map of eight or fewer
+/// keeps gamemd's [`NATIVE_TEAMS`].
+pub const SKIRMISH_TEAMS: u8 = 15;
 
 impl Default for SkirmishLaunchOptions {
     fn default() -> Self {
@@ -958,6 +990,12 @@ pub struct SkirmishLaunchSession {
     /// do not describe. Ordinary setups always derive them from current rows.
     recorded_house_roster: Option<Box<RecordedHouseRoster>>,
     pub options: SkirmishLaunchOptions,
+    /// VERA: the computer seats (their `raw_slot_index`) the room gave to
+    /// the mod's AI module ("mod AI", RFC 0001 section 6i). Such a house
+    /// starts with every domain claimed by the mod module when the mod is a
+    /// controller; otherwise the native AI plays it. Left out while empty,
+    /// so a launch without such seats serializes as before.
+    pub mod_ai_slots: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -982,6 +1020,18 @@ struct LaunchSessionView<'a> {
     opponents: &'a [SkirmishAiSlot],
     pre_fill_house_roster: Cow<'a, PreFillHouseRoster>,
     options: &'a SkirmishLaunchOptions,
+    #[serde(skip_serializing_if = "no_mod_ai_slots")]
+    mod_ai_slots: &'a [u8],
+}
+
+fn no_mod_ai_slots(slots: &&[u8]) -> bool {
+    slots.is_empty()
+}
+
+/// The name the launch gives the house of opponent `index` (in
+/// [`SkirmishLaunchSession::opponents`] order): `Computer<index + 1>`.
+pub fn computer_house_name(index: usize) -> String {
+    format!("Computer{}", index + 1)
 }
 
 impl Serialize for SkirmishLaunchSession {
@@ -1018,6 +1068,8 @@ struct SkirmishLaunchSessionInput {
     opponents: Vec<SkirmishAiSlot>,
     pre_fill_house_roster: PreFillHouseRoster,
     options: SkirmishLaunchOptions,
+    #[serde(default)]
+    mod_ai_slots: Vec<u8>,
 }
 
 impl TryFrom<SkirmishLaunchSessionInput> for SkirmishLaunchSession {
@@ -1079,6 +1131,7 @@ impl TryFrom<SkirmishLaunchSessionInput> for SkirmishLaunchSession {
             session.ai_player_count = declared_ai;
         }
         session.retain_recorded_house_roster(input.pre_fill_house_roster);
+        session.mod_ai_slots = input.mod_ai_slots;
         Ok(session)
     }
 }
@@ -1241,7 +1294,30 @@ impl SkirmishLaunchSession {
             opponents,
             recorded_house_roster: None,
             options,
+            mod_ai_slots: Vec::new(),
         }
+    }
+
+    /// Whether the match seats a house the computer runs: a computer
+    /// player, or Cooperative's, whose declared count can outlast its rows.
+    /// VERA: a network match that seats none reads the original AI INI
+    /// (`retail_sources::match_ai_file`).
+    pub fn seats_computers(&self) -> bool {
+        self.ai_player_count > 0
+            || !self.opponents.is_empty()
+            || self.mode.class == crate::skirmish_modes::MpModeClass::Cooperative
+    }
+
+    /// The houses of the "mod AI" seats ([`Self::mod_ai_slots`]), by the
+    /// name the launch gives each computer house (`Computer<n>`, in
+    /// opponent order).
+    pub fn mod_ai_house_names(&self) -> Vec<String> {
+        self.opponents
+            .iter()
+            .enumerate()
+            .filter(|(_, opponent)| self.mod_ai_slots.contains(&opponent.raw_slot_index))
+            .map(|(index, _)| computer_house_name(index))
+            .collect()
     }
 
     fn view(&self) -> LaunchSessionView<'_> {
@@ -1254,6 +1330,7 @@ impl SkirmishLaunchSession {
             opponents: &self.opponents,
             pre_fill_house_roster: self.pre_fill_house_roster(),
             options: &self.options,
+            mod_ai_slots: &self.mod_ai_slots,
         }
     }
 
@@ -1601,7 +1678,7 @@ mod tests {
         );
     }
 
-    /// A 0.3.3 or 0.3.4 host's options still parse with its Balance
+    /// The options of a host on 0.3.2 to 0.3.4 still parse with its Balance
     /// automatically, and the setting never goes out again.
     #[test]
     fn an_older_hosts_balance_automatically_parses_and_is_never_sent() {
@@ -1746,6 +1823,21 @@ mod tests {
                 case["name"]
             );
         }
+    }
+
+    /// VERA: a match seats a computer with a computer's row, with a
+    /// declared count that outlasts its rows, and in Cooperative; human
+    /// players alone seat none.
+    #[test]
+    fn a_match_seats_computers_by_its_rows_its_declared_count_or_its_mode() {
+        let mut session = random_test_session();
+        assert!(session.seats_computers());
+        session.opponents.clear();
+        assert!(session.seats_computers());
+        session.ai_player_count = 0;
+        assert!(!session.seats_computers());
+        session.mode.class = crate::skirmish_modes::MpModeClass::Cooperative;
+        assert!(session.seats_computers());
     }
 
     #[test]

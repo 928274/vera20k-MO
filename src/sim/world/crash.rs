@@ -37,6 +37,7 @@ use crate::sim::movement::air_movement::current_fly_height;
 use crate::sim::rocking::RockingState;
 use crate::sim::world::FrameEffects;
 use crate::util::fixed_math::SimFixed;
+use crate::util::forked::Forked;
 use crate::util::native_x87::{NativeF64Bits, X87Chop53};
 
 use super::{Simulation, UninitContext};
@@ -685,11 +686,12 @@ impl Simulation {
     ///
     /// Nothing on the Fly path lowers the latch; besides the constructor only
     /// the Jumpjet Descend touchdown clears it (`0x0054CA12`, a Magnetron drop
-    /// that lands).
+    /// that lands). `sound_events` is written only for an event
+    /// (`util::forked`).
     pub(crate) fn crash_edge_sounds(
         interner: &StringInterner,
         substrate: &mut ObjectSubstrate,
-        sound_events: &mut FrameChannel<SimSoundEvent>,
+        sound_events: &mut Forked<FrameChannel<SimSoundEvent>>,
         session: &ScenarioSession,
         houses: &Houses,
         id: u64,
@@ -756,12 +758,16 @@ impl Simulation {
         let Some(object) = self.object_type(entity.type_ref(), rules) else {
             return;
         };
-        let red = matches!(
-            entity
-                .health
-                .compare_ratio(object.strength, rules.general.condition_red),
-            Less | Unordered
-        );
+        // Stock's `test ah,1` (`0x0041509A`) takes an unordered ratio (0/0)
+        // as red; Ares' `fcompi`/`jbe` (`0x10047BA6..0x10047BAA`) does not.
+        let red = match entity
+            .health
+            .compare_ratio(object.strength, rules.general.condition_red)
+        {
+            Less => true,
+            Unordered => !rules.ares(),
+            _ => false,
+        };
         if !red || current_fly_height(entity, terrain) <= 0 {
             return;
         }

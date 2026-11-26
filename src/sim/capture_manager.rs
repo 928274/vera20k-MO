@@ -219,6 +219,7 @@ impl CaptureManagerState {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_victims_for_test(max_control: i32, infinite: bool, victims: &[u64]) -> Self {
+        crate::sim::game_entity::NameNote::fixture();
         let mut state = Self::constructed(max_control, infinite);
         state.nodes = victims
             .iter()
@@ -239,6 +240,7 @@ impl CaptureManagerState {
     /// A manager holding these `(victim, original owner)` nodes in order.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_nodes_for_test(nodes: &[(u64, InternedId)]) -> Self {
+        crate::sim::game_entity::NameNote::fixture();
         let mut state = Self::constructed(3, false);
         state.nodes = nodes
             .iter()
@@ -609,9 +611,18 @@ pub(crate) fn init_capture_manager(
         crate::sim::combat::combat_weapon::weapon_for_index(object_type, 0, 0)?.weapon_id?;
     let weapon = rules.weapon(weapon_name)?;
     let warhead = rules.weapon_warhead(weapon)?;
-    warhead
-        .mind_control
-        .then(|| CaptureManagerState::constructed(weapon.damage, weapon.infinite_mind_control))
+    warhead.mind_control.then(|| {
+        if rules.ra2() {
+            // Original RA2 reads MindControl.Damage only as the "considered
+            // offensive" flag (rules.ini Damage=10); link capacity is
+            // hardcoded 1 for both MindControl and SuperMindControl. Only YR
+            // reinterpreted Damage as the number of links (rulesmd.ini=1).
+            // Always one link on the RA2 profile, never infinite.
+            CaptureManagerState::constructed(1, false)
+        } else {
+            CaptureManagerState::constructed(weapon.damage, weapon.infinite_mind_control)
+        }
+    })
 }
 
 impl Simulation {
@@ -945,13 +956,19 @@ impl Simulation {
         // 0x00471DB8: ChangeOwner(controller's house, 1). It refuses only an
         // unchanged house, which CanCapture already excluded.
         self.announce_controlled_building(target_id, controller_owner, rules);
-        self.change_owner_with_rules(target_id, controller_owner, rules, registry, frame_effects);
-        if let Some(manager) = self
-            .substrate
-            .entities
-            .get_mut(controller_id)
-            .and_then(|controller| controller.capture_manager.as_mut())
-        {
+        self.change_owner_by_mind_control(
+            target_id,
+            controller_owner,
+            rules,
+            registry,
+            frame_effects,
+        );
+        let controller = self.substrate.entities.get_mut(controller_id);
+        // A node's victim is a name the pointer-expiry index reads.
+        if let Some(manager) = controller.and_then(|controller| {
+            let _ = controller.note_names();
+            controller.capture_manager.as_mut()
+        }) {
             manager.nodes.push(ControlNode {
                 victim: target_id,
                 original_owner,
@@ -1032,7 +1049,7 @@ impl Simulation {
         {
             self.free_unit(controller, id, rules, registry, frame_effects);
         }
-        self.change_owner_with_rules(id, house, rules, registry, frame_effects);
+        self.change_owner_by_mind_control(id, house, rules, registry, frame_effects);
         if let Some(object) = self.substrate.entities.get_mut(id) {
             object.seldom.mind_control.permanent = true;
         }
@@ -1074,7 +1091,7 @@ impl Simulation {
         if let Some(controller) = object.seldom.mind_control.controller {
             self.free_unit(controller, id, rules, registry, frame_effects);
         }
-        self.change_owner_with_rules(id, house, rules, registry, frame_effects);
+        self.change_owner_by_mind_control(id, house, rules, registry, frame_effects);
         let ring = self.substrate.entities.get_mut(id).and_then(|object| {
             object.seldom.mind_control.permanent = true;
             crate::sim::mission::authority::queue_entity_mission_deferred(
@@ -1117,7 +1134,7 @@ impl Simulation {
         {
             self.free_unit(controller, id, rules, registry, frame_effects);
         }
-        self.change_owner_with_rules(id, house, rules, registry, frame_effects);
+        self.change_owner_by_mind_control(id, house, rules, registry, frame_effects);
         let old_ring = self.substrate.entities.get_mut(id).and_then(|object| {
             object.seldom.mind_control.permanent = permanent;
             object.seldom.mind_control.ring_anim.take()
@@ -1458,7 +1475,13 @@ impl Simulation {
             }
             // 0x004720D5..0x004720DA: ChangeOwner(original house, 1).
             self.announce_controlled_building(victim_id, original_owner, rules);
-            self.change_owner_with_rules(victim_id, original_owner, rules, registry, frame_effects);
+            self.change_owner_by_mind_control(
+                victim_id,
+                original_owner,
+                rules,
+                registry,
+                frame_effects,
+            );
             // DecideUnitFate runs while `+0x2C0` still names the controller.
             self.decide_unit_fate(controller_id, victim_id, rules, frame_effects);
             if let Some(victim) = self.substrate.entities.get_mut(victim_id) {
@@ -1585,10 +1608,7 @@ impl Simulation {
             return;
         };
         let mut choice = i32::from(choice);
-        let controller_team = self
-            .team_script_vm
-            .team_for_member(controller_id)
-            .map(|(team_id, _)| team_id);
+        let controller_team = self.team_script_vm.team_of(controller_id);
         if let Some(decision) = controller_team
             .and_then(|team_id| self.team_script_vm.mind_control_decision(team_id))
             .filter(|&decision| decision != 0)

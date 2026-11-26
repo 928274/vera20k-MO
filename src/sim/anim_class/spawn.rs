@@ -15,7 +15,7 @@ use crate::rules::overlay_types::TiberiumImageError;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::bounce::BounceState;
 use crate::sim::components::AnimClassSpawnDescriptor;
-use crate::sim::intern::InternedId;
+use crate::sim::intern::{InternKey, InternedId};
 use crate::sim::occupancy::{RawCellKey, infantry_raw_occupation_mask};
 use crate::sim::timer::CdTimer;
 use crate::sim::world::FrameEffects;
@@ -82,7 +82,7 @@ impl Simulation {
             SimFixed::from_num(location.x & 0xff),
             SimFixed::from_num(location.y & 0xff),
         );
-        let (key, ground_z, live_structural_bridge) = match resolved_terrain.as_ref() {
+        let (key, deck_z, live_structural_bridge) = match resolved_terrain.as_ref() {
             Some(terrain) => {
                 let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
                 let cell = cells.lookup_world(location.x, location.y);
@@ -100,7 +100,7 @@ impl Simulation {
                 let live_structural_bridge = cells.flags(cell) & 0x100 != 0;
                 (
                     RawCellKey::from_native(terrain, cell),
-                    ground_z,
+                    crate::sim::movement::ground_pose::deck_surface_z(&cells, cell, ground_z),
                     live_structural_bridge,
                 )
             }
@@ -109,7 +109,11 @@ impl Simulation {
                 else {
                     return;
                 };
-                (RawCellKey::Real(rx, ry), 0, false)
+                (
+                    RawCellKey::Real(rx, ry),
+                    crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS,
+                    false,
+                )
             }
         };
         apply_anim_raw_occupation(
@@ -117,7 +121,7 @@ impl Simulation {
             key,
             mask,
             location.z,
-            ground_z,
+            deck_z,
             live_structural_bridge,
             operation,
         );
@@ -362,10 +366,26 @@ impl Simulation {
         house: Option<InternedId>,
         frame_effects: &mut FrameEffects<'_>,
     ) -> bool {
+        let Some(cell) = self.session.waypoint_cell(waypoint) else {
+            return false;
+        };
+        self.trigger_play_anim_at_cell(rules, anim_type_index, cell, house, frame_effects)
+    }
+
+    /// [`Self::trigger_play_anim_at_waypoint`] after the waypoint's cell is
+    /// resolved; a Wasm module's `SpawnAnim` passes its cell.
+    pub(crate) fn trigger_play_anim_at_cell(
+        &mut self,
+        rules: &RuleSet,
+        anim_type_index: i32,
+        cell: (i16, i16),
+        house: Option<InternedId>,
+        frame_effects: &mut FrameEffects<'_>,
+    ) -> bool {
         let Some(type_name) = rules.anim_type_runtime_key_by_index(anim_type_index) else {
             return false;
         };
-        let Some([x, y, z]) = self.trigger_waypoint_coord(waypoint) else {
+        let Some([x, y, z]) = self.trigger_cell_coord(cell) else {
             return false;
         };
         let world_coord = AnimWorldCoord { x, y, z };
@@ -444,8 +464,9 @@ impl Simulation {
         ) else {
             return false;
         };
-        if cells.flags(cells.lookup_world(centre.x, centre.y)) & 0x100 != 0 {
-            z = z.wrapping_add(crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS);
+        let target = cells.lookup_world(centre.x, centre.y);
+        if cells.flags(target) & 0x100 != 0 {
+            z = crate::sim::movement::ground_pose::deck_surface_z(&cells, target, z);
         }
         let world_coord = AnimWorldCoord {
             x: centre.x,
@@ -1079,16 +1100,17 @@ impl Simulation {
     /// bound constructs nothing. This optional-effect boundary also reports
     /// and refuses an invalid Tiberium Image reached during the child's Start;
     /// the core constructor and the live Anim visitor return that error.
-    pub(crate) fn spawn_named_anim(
+    pub(crate) fn spawn_named_anim<'k>(
         &mut self,
         rules: &RuleSet,
-        type_name: &str,
+        type_name: impl Into<InternKey<'k>>,
         coord: AnimWorldCoord,
         delay: u16,
         draw_flags: u32,
         z_adjust: i32,
     ) -> bool {
-        let type_id = self.interner.intern(type_name);
+        let type_name = type_name.into();
+        let type_id = self.interner.intern_key(type_name);
         let (rx, ry, sub_x, sub_y, z) = coord.to_cell_sub_z();
         let descriptor = AnimClassSpawnDescriptor {
             delay,
@@ -1102,12 +1124,16 @@ impl Simulation {
             Ok(_) => true,
             Err(AnimSpawnError::Tiberium(error)) => {
                 log::warn!(
-                    "optional animation [{type_name}] refused an invalid Tiberium Image start: {error}"
+                    "optional animation [{}] refused an invalid Tiberium Image start: {error}",
+                    self.interner.key_name(type_name)
                 );
                 false
             }
             Err(error) => {
-                log::debug!("anim [{type_name}] did not construct: {error}");
+                log::debug!(
+                    "anim [{}] did not construct: {error}",
+                    self.interner.key_name(type_name)
+                );
                 false
             }
         }

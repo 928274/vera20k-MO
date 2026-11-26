@@ -32,7 +32,7 @@ impl Simulation {
     ) {
         // One-frame channel: drain it even when no script is installed, so a
         // long battle cannot grow the list without bound.
-        let hits = std::mem::take(&mut self.script_bullet_hits);
+        let hits = std::mem::take(&mut *self.script_bullet_hits);
         let registry = script_registry();
         if registry.is_empty() {
             return;

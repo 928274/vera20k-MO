@@ -239,14 +239,23 @@ fn paced_room_with(
     key: &SecretKey,
     pacing: CertificatePacing,
 ) -> (RelayServer, ClientSession, ClientSession) {
+    paced_room_for(
+        key,
+        OrderingCertificate {
+            pacing,
+            ..OrderingCertificate::parse(&certificate(key, 3, 1400)).unwrap()
+        },
+    )
+}
+
+/// Sources 0 and 1 connected and configured for ordering under `certificate`.
+fn paced_room_for(
+    key: &SecretKey,
+    certificate: OrderingCertificate,
+) -> (RelayServer, ClientSession, ClientSession) {
     let mut server = RelayServer::new(key.clone(), 2);
     let (mut first, mut second) = (client(key, 0), client(key, 1));
-    let cert = OrderingCertificate {
-        pacing,
-        ..OrderingCertificate::parse(&certificate(key, 3, 1400)).unwrap()
-    }
-    .sign(key)
-    .unwrap();
+    let cert = certificate.sign(key).unwrap();
     for peer in [&mut first, &mut second] {
         connect(&mut server, peer, 0);
         configure(&mut server, peer, &cert, 0);
@@ -2372,6 +2381,7 @@ fn accepted_future_batches_deduplicate_and_renewal_recovers_a_lost_ack_from_own_
             [89; 32],
         )
         .unwrap();
+    assert!(candidate.ordering.is_none());
     connect(&mut server, &mut candidate, 300);
     candidate.adopt_ordering_from(&mut first).unwrap();
     assert!(first.ordering.is_none());
@@ -3547,6 +3557,39 @@ fn startup_sets_aside_only_leftovers_of_ended_matches() {
         journals.create([0x0c; 16], 45, 2).err().unwrap().kind(),
         std::io::ErrorKind::AlreadyExists
     );
+}
+
+#[test]
+fn a_failed_removal_waits_for_the_timed_retry_and_a_later_room_does_not_retry_it() {
+    let directory = TestDirectory::new();
+    let mut journals =
+        crate::journal::JournalDirectory::open(&directory.0, std::time::SystemTime::now()).unwrap();
+    let first = [5; 16];
+    let journal = journals.create(first, 45, 2).unwrap();
+    let room = directory.0.join("05".repeat(16));
+    // A stray file keeps the directory, so its removal fails.
+    std::fs::write(room.join("stray"), b"").unwrap();
+    journals.cleanup(journal, false);
+    assert!(room.is_dir());
+    let held = journals.reserved(&first).unwrap();
+    assert_eq!(journals.total(), held);
+    // The stray file is gone, so the removal would succeed now.
+    std::fs::remove_file(room.join("stray")).unwrap();
+
+    let second = [6; 16];
+    let journal = journals.create(second, 45, 2).unwrap();
+    journals.cleanup(journal, false);
+    assert!(!directory.0.join("06".repeat(16)).exists());
+    // The other room's removal did not run: it waits for the timed retry.
+    assert!(room.is_dir());
+    assert_eq!(journals.reserved(&first), Some(held));
+    assert_eq!(journals.total(), held);
+    assert_eq!(journals.growth(), 0);
+
+    journals.retry(0);
+    assert!(!room.exists());
+    assert_eq!(journals.reserved(&first), None);
+    assert_eq!(journals.total(), 0);
 }
 
 #[test]

@@ -821,6 +821,11 @@ pub struct RuleSet {
     country_ids: Vec<String>,
     /// Uppercase country identity -> source-order index; only looked up.
     country_indices: LookupMap<String, CountryIdx>,
+    /// Uppercase `Name=` alias or identity -> the first Country in source
+    /// order that carries it, as `HouseTypeClass__FindIndexOfName @
+    /// 0x005117D0`'s scan finds it ([`Self::country_index_of_name`]). Built
+    /// with `countries` and `country_ids`, its sources; only looked up.
+    country_name_indices: LookupMap<String, CountryIdx>,
     /// Side identities in native `[Sides]` registration order, including
     /// sides allocated later by a per-country `Side=` override.
     side_ids: Vec<String>,
@@ -946,6 +951,13 @@ pub struct RuleSet {
     pub allied_base_defense_counts: Vec<i32>,
     pub soviet_base_defense_counts: Vec<i32>,
     pub third_base_defense_counts: Vec<i32>,
+    /// Original-RA2 `[AI] TiberiumNearScan=` (cell radius to scan for ore in a
+    /// single patch, game.exe RulesClass+0x13E0). Absent in YR; default 0
+    /// matches the native constructor. Consumed when the RA2 profile is active.
+    pub tiberium_near_scan: i32,
+    /// Original-RA2 `[AI] TiberiumFarScan=` (cell radius to find a new ore
+    /// patch, game.exe RulesClass+0x13E4). Absent in YR; default 0.
+    pub tiberium_far_scan: i32,
     /// Signed `[General] AINavalYardAdjacency=` in cells. Native constructor
     /// default is 20 and the consumer shifts it left by eight without clamping.
     pub ai_naval_yard_adjacency: i32,
@@ -972,9 +984,24 @@ pub struct RuleSet {
     /// Whether Ares plays in this game, decided once from its Rules layers
     /// and `ares.mix` by `rules::ares_switch`. Read through [`Self::ares`].
     ares: bool,
+    /// VERA: the player's Ares setting Off is what keeps Ares from playing in
+    /// this game. Read through [`Self::ares_kept_off`].
+    ares_kept_off: bool,
     /// Whether Phobos plays in this game, decided once from its Rules
     /// projection by `rules::phobos_switch`. Read through [`Self::phobos`].
     phobos: bool,
+    /// Whether Kratos plays in this game, decided once from the reads its
+    /// processed rules and projection made by `rules::kratos_switch`. Read
+    /// through [`Self::kratos`].
+    kratos: bool,
+    /// Whether NPatch plays in this game, decided once from the reads its
+    /// processed rules and projection made by `rules::npatch_switch`. Read
+    /// through [`Self::npatch`].
+    npatch: bool,
+    /// VERA: whether this game plays RA2 Mode (docs/ra2-mode.md), decided once
+    /// at load from the launch's choice (`util::ra2_launch`). Read through
+    /// [`Self::ra2`].
+    ra2: bool,
     /// Whether its Rules were read the Ares way (`ares_switch::ares_way`).
     /// Read through [`Self::reads_ares_way`].
     reads_ares_way: bool,
@@ -1162,8 +1189,9 @@ pub struct RuleSet {
     /// Presentation keeps its separate body-frame projection.
     terrain_assets: crate::rules::terrain_asset_catalog::TerrainAssetCatalog,
     /// Every loaded ObjectType `AlphaImage=` SHP (`bind_alpha_images`). Not
-    /// in the fingerprint: it places and draws light glows, which no
-    /// gameplay reads.
+    /// in `simulation_config_hash`: it places and draws light glows. An Ares
+    /// particle system also picks its simulation by whether its held type's
+    /// loaded (`particles::ares_system`), which `file_inputs_hash` folds.
     alpha_images: crate::rules::alpha_image_assets::AlphaImageCatalog,
     /// Complete immutable per-object animation timing catalog. Gameplay reads
     /// this rules-owned resource directly; presentation cannot replace timing

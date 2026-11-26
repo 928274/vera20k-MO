@@ -930,7 +930,7 @@ fn native_decide_unit_fate_corpus() {
             .map_mut_for_test()
             .insert(russians, power_state);
         let seed = input["seed"].as_u64().unwrap();
-        sim.scenario_rng = SimRng::new(seed);
+        *sim.scenario_rng = SimRng::new(seed);
         assert_ne!(queued_mission(&sim, unit), Some(MissionType::Hunt));
 
         sim.decide_unit_fate(
@@ -1169,7 +1169,7 @@ fn native_overload_update_corpus() {
         }
         let location = crate::sim::movement::ground_pose::position_world_coord(&entity.position);
         let location = glam::IVec3::new(location.x, location.y, location.z);
-        sim.scenario_rng = SimRng::new(input["seed"].as_u64().unwrap());
+        *sim.scenario_rng = SimRng::new(input["seed"].as_u64().unwrap());
         let native_location = ints(
             &input
                 .get("location")
@@ -1506,14 +1506,14 @@ fn native_joined_overload_preserves_constructor_rng_ids_and_rate_words() {
                 )
             );
         }
-        world.native_unique_ids = Some(NativeUniqueIdCursor::test_at_current_value(
+        *world.native_unique_ids = Some(NativeUniqueIdCursor::test_at_current_value(
             row["native_cursor_before"].as_u64().unwrap() as u32,
         ));
-        world.main_rng =
+        *world.main_rng =
             SimRng::from_native_state_hex_for_test(row["rng_before"]["main"].as_str().unwrap());
-        world.scenario_rng =
+        *world.scenario_rng =
             SimRng::from_native_state_hex_for_test(row["rng_before"]["scenario"].as_str().unwrap());
-        world.mapgen_rng =
+        *world.mapgen_rng =
             SimRng::from_native_state_hex_for_test(row["rng_before"]["mapgen"].as_str().unwrap());
         compare_actor(&world, mind, &row["before"]);
         assert_eq!(rng_state(&world), row["rng_before"]);
@@ -3068,4 +3068,30 @@ fn a_captured_selected_unit_of_the_local_player_is_deselected() {
         selected(captured[1]),
         "only the local player's selection changes"
     );
+}
+
+/// Original RA2 stores MindControl.Damage=10 only as an "offensive" flag; link
+/// capacity is always 1 (YR reuses Damage as the link count). RA2 Mode
+/// must build a single-link manager even though the weapon says 10,
+/// and must never honor InfiniteMindControl. YR keeps the weapon-derived value.
+#[test]
+fn ra2_mind_control_capacity_is_one_regardless_of_damage() {
+
+    let mut rules = rules_from(&RULES.replace("Damage=1\nROF=200", "Damage=10\nROF=200"));
+
+    rules.set_ra2_for_test(true);
+    // YURI (Damage=10, single), MIND (Damage=3, Infinite) and YAPSYT (Damage=3):
+    // all are one finite link on the RA2 profile.
+    for kind in ["YURI", "MIND", "YAPSYT"] {
+        let manager = init_capture_manager(rules.object(kind).unwrap(), &rules).unwrap();
+        assert_eq!(manager.max_control, 1, "{kind}: RA2 capacity is one");
+        assert!(!manager.infinite, "{kind}: RA2 never infinite");
+    }
+
+    rules.set_ra2_for_test(false);
+    let mind = init_capture_manager(rules.object("MIND").unwrap(), &rules).unwrap();
+    assert_eq!(mind.max_control, 3, "YR keeps weapon Damage as capacity");
+    assert!(mind.infinite, "YR keeps InfiniteMindControl");
+    let yuri = init_capture_manager(rules.object("YURI").unwrap(), &rules).unwrap();
+    assert_eq!(yuri.max_control, 10, "YR reads the edited Damage=10");
 }

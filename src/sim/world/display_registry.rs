@@ -60,15 +60,18 @@ pub(crate) fn entity_layer(
     let mut adjusted_height = height;
     if kind == Some(LocomotorKind::Jumpjet) && !entity.on_bridge() {
         // This map lookup precedes the high-flying gate even when +74 is false.
-        let flags = terrain.map_or(0, |terrain| {
+        if let Some(terrain) = terrain {
             let cell = terrain.native_cell_identity(((raw.x / 256) as i16, (raw.y / 256) as i16));
-            terrain.native_cell_flags(cell)
-        });
-        if flags & 0x100 != 0
-            && height >= crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS
-            && !entity.is_falling_down()
-        {
-            adjusted_height = height.wrapping_sub(crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS);
+            if terrain.native_cell_flags(cell) & 0x100 != 0 && !entity.is_falling_down() {
+                let above_deck = crate::sim::movement::ground_pose::corrected_deck_z(terrain, cell)
+                    .map_or_else(
+                        || height.wrapping_sub(crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS),
+                        |deck| raw.z.wrapping_sub(deck),
+                    );
+                if above_deck >= 0 {
+                    adjusted_height = above_deck;
+                }
+            }
         }
     }
     // The owner's +54 (Foot4DE620 -> Object5F6B90, Aircraft41B920).
@@ -193,7 +196,9 @@ impl Simulation {
     /// (`Simulation::presentation_anims`) where gamemd's Display would hold
     /// it as an ordinary anim: at the place in submission order it took when
     /// it was placed (`AnimObject::presentation_order`), Ground by its
-    /// GetYSort key first (Anim422BC0). What the picture draws.
+    /// GetYSort key first (Anim422BC0). The presentation particle systems
+    /// and their particles take their places the same way
+    /// (`ParticleSystemStore::presented_systems`). What the picture draws.
     pub fn picture_draw_order(&self, rules: Option<&RuleSet>) -> Vec<(DisplayLayer, u64)> {
         self.draw_order(rules, true)
     }
@@ -208,6 +213,19 @@ impl Simulation {
                 {
                     unshared[usize::from(layer.index())].push((anim.presentation_order(), id));
                 }
+            }
+            // A presentation particle system draws where Ground would hold
+            // it (ParticleSystem VT7EFB9C+78 ->62FE80), and each of its
+            // particles where Air would (GetLayer62D770).
+            for (id, system) in self.substrate.particle_systems.presented_systems() {
+                unshared[usize::from(DisplayLayer::GROUND.index())]
+                    .push((system.presentation_order(), id));
+                unshared[usize::from(DisplayLayer::AIR.index())].extend(
+                    system
+                        .particles()
+                        .iter()
+                        .map(|particle| (particle.presentation_order(), particle.stable_id())),
+                );
             }
         }
         let mut order = Vec::with_capacity(

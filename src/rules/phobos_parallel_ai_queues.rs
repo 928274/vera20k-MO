@@ -4,16 +4,10 @@
 //! same category in parallel. Phobos reads it into its own `RulesExt` with a
 //! constructor default of true (`src/Ext/Rules/Body.h`), and Ares documents
 //! `=no` as the switch that stops AI cloning, so the gate defaults on. Phobos
-//! adds per-category and per-TechnoType forbids that only narrow it.
-//!
-//! VERA models both halves of the key: `=no` turns on Ares' serial AI mode
-//! ([`RuleSet::ares_serial_ai_queues`]), which short-circuits before the
-//! Phobos hooks, and `=yes` lets Phobos (when it plays) apply its forbids.
-//! The two modes keep separate state — the NPSE five-class reservation
-//! versus Phobos' per-house factory pointers — so neither double-gates the
-//! other.
-//!
-//! [`RuleSet::ares_serial_ai_queues`]: crate::rules::ruleset::RuleSet::ares_serial_ai_queues
+//! adds per-category and per-TechnoType forbids that only narrow it; with the
+//! gate off they do nothing. With `=no` an Ares game produces one factory
+//! building per category at a time (`RuleSet::serial_ai_queues_act`); any
+//! other game keeps stock parallel production.
 //!
 //! They play only when Phobos does (`RuleSet::phobos`): a
 //! `ForbidParallelAIQueues` key turns Phobos on (`rules::phobos_switch`);
@@ -72,7 +66,8 @@ impl ParallelAiQueueRules {
         }
     }
 
-    /// Whether the Ares gate enables the Phobos restrictions at all.
+    /// The `AllowParallelAIQueues=` gate: on, the Phobos restrictions may
+    /// act; off, Ares' serial queues do.
     pub const fn allows_parallel(&self) -> bool {
         self.allow
     }

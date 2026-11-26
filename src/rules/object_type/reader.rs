@@ -407,11 +407,9 @@ impl ObjectType {
             prerequisite_override: Vec::new(),
             // ReadInt over the constructor's 0x7FFFFFFF (`0x00713152`).
             build_limit: section.read_int("BuildLimit", i32::MAX),
-            aibuild_limit: if crate::rules::NPATCH_ENABLED {
+            aibuild_limit: crate::rules::npatch_switch::npatch_read(|| {
                 section.read_int("AIBuildLimit", i32::MAX)
-            } else {
-                i32::MAX
-            },
+            }),
             forbid_parallel_ai_queues: crate::rules::phobos_switch::phobos_read(|| {
                 section.read_bool("ForbidParallelAIQueues", false)
             }),
@@ -419,11 +417,9 @@ impl ObjectType {
             target_zone_scan_type: crate::rules::phobos_switch::phobos_read(|| {
                 TargetZoneScanType::read_ini(section)
             }),
-            ai_planning_count: if crate::rules::NPATCH_ENABLED {
+            ai_planning_count: crate::rules::npatch_switch::npatch_read(|| {
                 building_int(section, category, "AIPlanningCount") & 0xFF
-            } else {
-                0
-            },
+            }),
             requires_stolen_allied_tech: section.read_bool("RequiresStolenAlliedTech", false),
             requires_stolen_soviet_tech: section.read_bool("RequiresStolenSovietTech", false),
             requires_stolen_third_tech: section.read_bool("RequiresStolenThirdTech", false),
@@ -809,6 +805,10 @@ impl ObjectType {
             balloon_hover: section.read_bool("BalloonHover", false),
             target_laser: section.read_bool("TargetLaser", false),
             is_simple_deployer: section.read_bool("IsSimpleDeployer", false),
+            is_limpet_mine: category == ObjectCategory::Building
+                && section.read_bool("IsLimpetMine", false),
+            is_limpet_drone: category == ObjectCategory::Vehicle
+                && section.read_bool("IsLimpetDrone", false),
             small_visceroid: category == ObjectCategory::Vehicle
                 && section.read_bool("SmallVisceroid", false),
             large_visceroid: category == ObjectCategory::Vehicle
@@ -957,6 +957,8 @@ impl ObjectType {
             crate_beneath_is_money: category == ObjectCategory::Building
                 && section.read_bool("CrateBeneathIsMoney", false),
             can_occupy_fire: section.read_bool("CanOccupyFire", false),
+            // Decided by the RuleSet at load.
+            ra2_occupy_fire: false,
             show_occupant_pips: section.read_bool("ShowOccupantPips", true),
             bridge_repair_hut: section.read_bool("BridgeRepairHut", false),
             laser_fence: section.read_bool("LaserFence", false),
@@ -1020,6 +1022,7 @@ impl ObjectType {
             resolved_weapons: Default::default(),
             resolved_debris: Default::default(),
             weapon_offsets: Default::default(),
+            kratos_freeze: crate::rules::kratos_freeze::FreezeRules::read(section),
             weapon_count: 0,
             naval_targeting: section.read_int("NavalTargeting", 0),
             land_targeting: section.read_int("LandTargeting", 0),
@@ -1162,6 +1165,12 @@ impl ObjectType {
             stupid_hunt: section.read_bool("StupidHunt", false),
             default_to_guard_area: section.read_bool("DefaultToGuardArea", false),
             cyborg: section.read_bool("Cyborg", false),
+            // Firestorm 2.0 InfantryTypeClass::Read_INI 0x004DAB31..0x004DAB45
+            // reads it with the current value as its default, from the
+            // constructor's false (0x004DA229); the layered read keeps the
+            // current value across rules passes the same way.
+            is_web_immune: category == ObjectCategory::Infantry
+                && section.read_bool("IsWebImmune", false),
             damage_sparks: false,
             use_own_name: category == ObjectCategory::Infantry
                 && section.read_bool("UseOwnName", false),

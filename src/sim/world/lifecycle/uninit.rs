@@ -196,6 +196,7 @@ impl Simulation {
     /// SystemAI62FDC7..62FDE7 calls ObjectLimbo5F4D30 while Alive is still
     /// set, then clears Alive and queues deletion. Limbo's literal control1
     /// dispatch clears Techno+308/+310 synchronously, before the late destructor.
+    /// A presentation system, which nothing lists, leaves its store at once.
     pub(crate) fn retire_particle_system(&mut self, stable_id: u64, context: UninitContext<'_>) {
         let ready = self
             .substrate
@@ -205,6 +206,10 @@ impl Simulation {
                 system.alive() && system.done_spawning() && system.particles().is_empty()
             });
         if !ready {
+            return;
+        }
+        if crate::sim::particles::is_presented_particle_id(stable_id) {
+            self.substrate.particle_systems.retire_presented(stable_id);
             return;
         }
 
@@ -241,9 +246,9 @@ impl Simulation {
             return;
         }
         self.substrate.pending_delete.remove_object(stable_id);
-        // RESIDUAL: each particle's own destructor announces its expiry
-        // (`0x0062D9C8`); VERA only conceals them. No listener holds a
-        // particle id.
+        // Each particle's own destructor announces its expiry
+        // (`0x0062D9C8`); the common destructor below gives it to the glows,
+        // the only listener that holds a particle id.
         self.finalize_and_remove_common(stable_id, context, 1);
     }
 
@@ -741,6 +746,8 @@ impl Simulation {
         // SetTag(nullptr): the shared Tag owner preserves its native counter.
         self.trigger_runtime
             .finalize_object_trigger_tag_attachment(stable_id);
+        // Wasm module modifiers and object variables go with the object.
+        self.forget_ext_module_object(stable_id);
         // Display registration never outlives the object. Fly's phase tail
         // (4CD4DE) resubmits even an owner concealed earlier in the frame.
         self.substrate.display.remove(stable_id);
@@ -783,7 +790,12 @@ impl Simulation {
                     // vector is freed. Ordinary AI retirement has no children left;
                     // direct disposal must still remove each individual AIR entry.
                     for particle in system.particles() {
-                        self.substrate.conceal_particle(particle.stable_id());
+                        let id = particle.stable_id();
+                        self.substrate.conceal_particle(id);
+                        // ParticleDtor62D9C8 announces the expiry: a glow
+                        // waits for PurgeDisabled, or under Ares goes now.
+                        self.alpha_shapes.pointer_expired(id);
+                        self.delete_alpha_shape(id, context.rules());
                     }
                 }
                 system.is_some()
@@ -825,6 +837,10 @@ impl Simulation {
             // constructor-owned child's ticket).
             None => false,
         };
+        // Ares `ObjectClass_DTOR` (hook `0x005F3D65`, `Ares.dll 100476E0`).
+        if removed {
+            self.delete_alpha_shape(stable_id, context.rules());
+        }
         debug_assert!(
             removed || kind.is_none(),
             "{kind:?} {stable_id} left no store at its destructor"
@@ -903,7 +919,9 @@ impl Simulation {
             }
         }
         self.substrate.pending_delete.finish_drain();
-        self.substrate.anims.drain_local_deletes();
+        for anim in self.substrate.anims.drain_local_deletes() {
+            self.delete_anim_alpha_shape(anim);
+        }
     }
 
     /// Test compatibility only.  Production has one ordinary tail drain.

@@ -93,16 +93,19 @@ pub(super) const DESYNC_BATCH: u64 = u64::MAX - 1;
 /// certificate may name. The game's test in `net::lockstep` pins each
 /// selectable speed to one of them.
 pub const FRAME_RATES: [u16; 8] = [90, 60, 45, 30, 20, 15, 12, 10];
-/// The slowest rate continuous pacing seals at, Game Speed's slowest row. A
-/// match certified below it keeps its own rate.
-pub const CONTINUOUS_FLOOR: u16 = 10;
+/// The slowest rate continuous pacing seals at, Game Speed's slowest row.
+pub const CONTINUOUS_FLOOR: u16 = FRAME_RATES[FRAME_RATES.len() - 1];
 // A player's report counts this long; a silent client slows nobody.
 const PACE_REPORT_MS: u64 = 3_000;
 // Clients report every `PACE_INTERVAL_MS`, so a report on time never lapses.
 const _: () = assert!(PACE_INTERVAL_MS < PACE_REPORT_MS);
-// The share of each second a reporter's simulation may take at a rate it
-// can hold; the rest draws and catches up.
-const SUSTAIN_PERCENT: u32 = 80;
+/// The share of each second a reporter's simulation may take at a rate it
+/// can hold; the rest draws and catches up. The game's online render pacing
+/// leaves its simulation the same share between presents.
+pub const SUSTAIN_PERCENT: u32 = 80;
+// Frames must wait on a client this long before it counts as lagging
+// (`PaceLag`).
+const PACE_BACKLOG_MS: u32 = 2_000;
 // Rate changes are at least this far apart, so reports show a step's effect
 // before the next one.
 const PACE_STEP_MS: u64 = 5_000;
@@ -115,19 +118,41 @@ const PACE_RAISE_MAX_MS: u64 = 300_000;
 // when drawing and copying the world leave it too little of each second
 // (2026-11-21, match 1e9fac21: 8 ms ticks, 55 frames a second at 60 Hz).
 const SUSTAINED_BEHIND_MS: u64 = 2_000;
-// Continuous pacing raises the clock towards this share of what a player ran
-// while behind, leaving it a margin to keep up with.
-const CONTINUOUS_HOLD_PERCENT: u32 = 95;
-// Continuous pacing: a player with frames waiting on it this long, though it
-// runs as many as the clock seals, keeps a standing backlog its orders wait
-// behind; the clock slows a twentieth to drain it.
-const STANDING_BACKLOG_MS: u64 = 10_000;
-// Continuous pacing slows at most this share of the rate at a time, so a
-// hitch of a few seconds (loading pictures) costs a quarter, not the match.
-const CONTINUOUS_STEP_DOWN_PERCENT: u32 = 25;
-// Continuous pacing's raises are small, so it waits this fraction of the
-// rows' raise wait (30 seconds, doubled after a relapse).
-const CONTINUOUS_RAISE_WAIT_DIVISOR: u64 = 3;
+// Continuous pacing is one loop (`OrderingRoom::continuous_change`): each
+// player's capacity is what it ran while frames waited on it, the clock seals
+// this share of the slowest capacity, less what waits on that player...
+const CONTINUOUS_HOLD_PERCENT: u32 = 90;
+// ...over this long, so its backlog drains in about that time...
+const DRAIN_MS: u64 = 10_000;
+// ...but by no more than this share of its capacity, so a long stall's
+// backlog takes longer instead of halting everyone else.
+const DRAIN_PERCENT: u32 = 40;
+// A capacity measured while lagging speaks alone for its player's probe
+// wait, then grows by `PROBE_PERCENT` every `PROBE_EVERY_MS` until the player
+// lags again: a fight's end shows only by trying. The wait starts at
+// `PROBE_AFTER_MS` and doubles, up to `PROBE_AFTER_MAX_MS`, each time the
+// player lags again while being tried (the try failed); a try that held
+// `PROBE_HELD_MS` starts it over. A PC that is steadily slow, or slow in a
+// fight every minute, is tried less and less often; one that recovers
+// climbs.
+const PROBE_AFTER_MS: u64 = 15_000;
+const PROBE_AFTER_MAX_MS: u64 = 120_000;
+const PROBE_EVERY_MS: u64 = 5_000;
+const PROBE_PERCENT: u32 = 5;
+const PROBE_HELD_MS: u64 = 60_000;
+// Continuous pacing moves the clock a step at most this often: a pace report
+// a second shows a step's effect within it...
+const CONTINUOUS_STEP_MS: u64 = 2_000;
+// ...down by at most this share of its rate, so a hitch of a few seconds
+// (loading pictures) slows the others for its seconds, as native lockstep
+// stops them for it, while a PC that drops for good is reached in two
+// steps...
+const CONTINUOUS_STEP_DOWN_PERCENT: u32 = 50;
+// ...and up by at most this share...
+const CONTINUOUS_STEP_PERCENT: u32 = 25;
+// ...and up only half the way, and only for at least this share of its rate,
+// so a noisy estimate does not wobble the game's speed.
+const CONTINUOUS_RAISE_MIN_PERCENT: u32 = 3;
 const PUSH_WINDOW: u64 = 64;
 const PUSH_LEASE_MS: u64 = 3_000;
 const PUSH_STATUS_MS: u64 = 250;
@@ -344,6 +369,53 @@ impl OrderPace {
     }
 }
 
+/// How a client judges its [`OrderPace`]: the game's pace meter and the
+/// relay's pace replays both use it. Lagging means frames waited on it for
+/// `PACE_BACKLOG_MS`; behind also means two report windows in a row with
+/// frames waiting ran fewer than the clock sealed, but some: a world that
+/// ran none was held by something other than speed. Times are wrapping
+/// milliseconds.
+#[derive(Debug, Default)]
+pub struct PaceLag {
+    backlog_since: Option<u32>,
+    slow_windows: u8,
+}
+
+impl PaceLag {
+    /// Samples the frames waiting at `now`. A backlog is at least an eighth
+    /// of a second's frames at `rate`, and at least four; fewer end it.
+    pub fn observe(&mut self, now: u32, waiting: usize, rate: u16) {
+        if waiting >= usize::from(rate / 8).max(4) {
+            self.backlog_since.get_or_insert(now);
+        } else {
+            self.backlog_since = None;
+        }
+    }
+
+    /// The pace of a report window that ran `ran` frames a second while the
+    /// clock sealed `rate`.
+    pub fn classify(&mut self, now: u32, ran: u16, rate: u16) -> OrderPace {
+        self.slow_windows = if ran > 0 && ran < rate && self.backlog_since.is_some() {
+            self.slow_windows.saturating_add(1)
+        } else {
+            0
+        };
+        let lagging = self
+            .backlog_since
+            .is_some_and(|since| now.wrapping_sub(since) >= PACE_BACKLOG_MS);
+        match (lagging, self.slow_windows >= 2) {
+            (false, _) => OrderPace::KeepingUp,
+            (true, true) => OrderPace::Behind,
+            (true, false) => OrderPace::CatchingUp,
+        }
+    }
+
+    /// Starts over, as after a deliberate wait.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// The rates a match certified at `tick_hz` may be sealed at, fastest first:
 /// its own and at most two Game Speed rows slower. A player whose PC cannot
 /// keep up slows the match this far and no further.
@@ -469,8 +541,8 @@ pub enum OrderEntry {
         lost: bool,
     },
     /// A barrier after `frame`: later frames are sealed `frames_per_second`
-    /// apart, one of `paced_rates` of the certificate's rate. `source` is the
-    /// player who could not keep up; `None` steps back up.
+    /// apart, a rate the certificate admits ([`admits_rate`]). `source` is
+    /// the player who could not keep up; `None` speeds back up.
     Rate {
         sequence: u64,
         frame: u32,
@@ -529,15 +601,13 @@ pub enum OrderEvent {
     Unrecognized,
 }
 
-#[derive(Clone)]
 pub(super) struct SealedBatch {
     pub(super) id: u64,
     pub(super) opaque: Vec<u8>,
 }
 
-#[derive(Clone)]
 pub(super) struct ClientOrdering {
-    certificate: Vec<u8>,
+    certificate: OrderingCertificate,
     agreement: [u8; 32],
     // The four most recently sealed batches retain their exact bytes.
     // Accepted entries stay cached until a new batch needs the slot, so this
@@ -556,7 +626,7 @@ pub(super) struct ClientOrdering {
 
 impl ClientOrdering {
     /// A player's or a watcher's state for a match it has not yet ordered in.
-    fn new(certificate: Vec<u8>, agreement: [u8; 32], tick_hz: u16) -> Self {
+    fn new(certificate: OrderingCertificate, agreement: [u8; 32]) -> Self {
         Self {
             certificate,
             agreement,
@@ -565,7 +635,7 @@ impl ClientOrdering {
             accepted_through: 0,
             restoring: false,
             leave: None,
-            link: crate::link::ClientLink::new(tick_hz),
+            link: crate::link::ClientLink::new(certificate.tick_hz),
         }
     }
 
@@ -591,18 +661,15 @@ impl ClientSession {
     pub const ORDERING_SUBMISSION_WINDOW: usize = 4;
 
     /// Move the current stream cache at hop-lease promotion, after the old
-    /// route's last receive/submit. Candidate creation alone is only a snapshot.
+    /// route's last receive/submit. A renewal candidate holds no ordering
+    /// until this moves it.
     ///
     /// Also moves the path measurement (spec §4.7): `loss‰`, `srtt`, `base`
     /// and the uplink state carry over; this hop's `down` window, send log
     /// and loss cursor start empty. The next `poll_uplink` on this session
     /// sends an UPLINK at once, with PUSH and every unacknowledged batch.
     pub fn adopt_ordering_from(&mut self, previous: &mut Self) -> Result<(), RelayError> {
-        if self.ticket.room != previous.ticket.room
-            || self.ticket.source != previous.ticket.source
-            || self.ticket.player != previous.ticket.player
-            || self.ticket.generation != previous.ticket.generation
-        {
+        if !self.ticket.same_identity(&previous.ticket) {
             return Err(RelayError::Authentication);
         }
         self.ordering = previous.ordering.take();
@@ -627,6 +694,40 @@ impl ClientSession {
         }
     }
 
+    /// The lobby's ordering certificate, parsed, if it names this hop's room
+    /// and, for a player, its source. Only the relay checks its signature.
+    pub fn admit_certificate(&self, certificate: &[u8]) -> Result<OrderingCertificate, RelayError> {
+        let parsed = OrderingCertificate::parse(certificate)?;
+        if parsed.room != self.ticket.room
+            || (!self.is_watching() && parsed.sources_mask & (1 << self.ticket.source) == 0)
+        {
+            return Err(RelayError::Authentication);
+        }
+        Ok(parsed)
+    }
+
+    /// Starts this hop's ordering for the match `certificate` and `agreement`
+    /// name, or checks that a later Ready names the same one.
+    fn join_ordering(&mut self, certificate: &[u8], agreement: [u8; 32]) -> Result<(), RelayError> {
+        let parsed = self.admit_certificate(certificate)?;
+        match &self.ordering {
+            Some(current)
+                if current.certificate.same_match(&parsed) && current.agreement == agreement =>
+            {
+                Ok(())
+            }
+            Some(_) => Err(RelayError::Authentication),
+            None => {
+                self.ordering = Some(ClientOrdering::new(parsed, agreement));
+                #[cfg(any(test, feature = "test-support"))]
+                if self.measured_good {
+                    self.preset_uplink_measured_good();
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(super) fn configure_ordering(
         &mut self,
         certificate: &[u8],
@@ -636,32 +737,12 @@ impl ClientSession {
         if !self.ready {
             return Err(RelayError::Unregistered);
         }
-        let parsed = OrderingCertificate::parse(certificate)?;
-        if parsed.room != self.ticket.room || parsed.sources_mask & (1 << self.ticket.source) == 0 {
+        if self.is_watching() {
             return Err(RelayError::Authentication);
         }
-        let certificate = certificate.to_vec();
-        if let Some(current) = &mut self.ordering {
-            let old = OrderingCertificate::parse(&current.certificate)?;
-            if !old.same_match(&parsed) || current.agreement != agreement {
-                return Err(RelayError::Authentication);
-            }
-            if parsed.expires > old.expires {
-                current.certificate = certificate.clone();
-            }
-        } else {
-            self.ordering = Some(ClientOrdering::new(
-                certificate.clone(),
-                agreement,
-                parsed.tick_hz,
-            ));
-            #[cfg(any(test, feature = "test-support"))]
-            if self.measured_good {
-                self.preset_uplink_measured_good();
-            }
-        }
+        self.join_ordering(certificate, agreement)?;
         let mut payload = vec![READY_REQUEST];
-        payload.extend_from_slice(&certificate);
+        payload.extend_from_slice(certificate);
         payload.extend_from_slice(&agreement);
         self.encode(CONTROL, &payload, out)
     }
@@ -1102,13 +1183,14 @@ struct PaceReport {
     capacity: Option<(u16, u64, u32)>,
     // When its unbroken run of behind or catching-up reports began.
     lagging_since: Option<u64>,
-    // Frames run, time and tick cost at the latest standing backlog
-    // (`STANDING_BACKLOG_MS`), for continuous pacing's raise ceiling.
-    standing: Option<(u16, u64, u32)>,
-    // A sustained shortfall that repeats an earlier one within the longest
-    // raise wait: the player relapsed, so what it ran is its capacity, not a
-    // hitch. Continuous pacing's raise ceiling.
-    relapse: Option<(u16, u64, u32)>,
+    // Continuous pacing's hold on this player: the low point of what its
+    // reports say the clock may run for it (`PaceReport::evidence`), and
+    // when it was last confirmed...
+    low: Option<(u32, u64)>,
+    // ...the most frames it ran in a report since...
+    ran_since: u16,
+    // ...and how long the low point speaks alone before more is tried.
+    probe_after_ms: u64,
 }
 
 impl PaceReport {
@@ -1119,6 +1201,7 @@ impl PaceReport {
         sample: crate::link::PaceSegment,
         at_ms: u64,
         rate: u16,
+        tick_hz: u16,
     ) -> Self {
         let tick_micros = (sample.tick_micros != 0).then_some(sample.tick_micros);
         let running_behind = sample.pace == OrderPace::Behind
@@ -1145,23 +1228,14 @@ impl PaceReport {
             behind_since,
             capacity: previous.and_then(|p| p.capacity),
             lagging_since,
-            standing: previous.and_then(|p| p.standing),
-            relapse: previous.and_then(|p| p.relapse),
+            low: previous.and_then(|p| p.low),
+            ran_since: previous.map_or(0, |p| p.ran_since),
+            probe_after_ms: previous.map_or(PROBE_AFTER_MS, |p| p.probe_after_ms),
         };
         if report.measured_rate(rate).is_some() {
-            let sample = Some((sample.frames_per_second, at_ms, sample.tick_micros));
-            // An earlier run of behind reports measured it too.
-            if report.capacity.is_some_and(|(_, at, _)| {
-                report.behind_since.is_some_and(|since| at < since)
-                    && at_ms.saturating_sub(at) < PACE_RAISE_MAX_MS
-            }) {
-                report.relapse = sample;
-            }
-            report.capacity = sample;
+            report.capacity = Some((sample.frames_per_second, at_ms, sample.tick_micros));
         }
-        if report.standing_backlog() && sample.frames_per_second > 0 {
-            report.standing = Some((sample.frames_per_second, at_ms, sample.tick_micros));
-        }
+        report.hold(previous, at_ms, tick_hz);
         report
     }
 
@@ -1196,7 +1270,8 @@ impl PaceReport {
         self.fresh(self.capacity, now_ms)
     }
 
-    /// A sample's frames run while it still speaks for this reporter.
+    /// A sample's frames run while it still speaks for this reporter:
+    /// within the longest raise wait, with ticks no quicker by a tenth since.
     fn fresh(&self, sample: Option<(u16, u64, u32)>, now_ms: u64) -> Option<u16> {
         let micros = self.tick_micros?;
         let (ran, at, then) = sample?;
@@ -1205,28 +1280,86 @@ impl PaceReport {
             .then_some(ran)
     }
 
-    /// Frames have waited on this tick-cost reporter for
-    /// `STANDING_BACKLOG_MS` without a break.
-    fn standing_backlog(&self) -> bool {
-        self.lagging_since
-            .is_some_and(|since| self.at_ms.saturating_sub(since) >= STANDING_BACKLOG_MS)
+    /// What this report says continuous pacing may run the clock at for
+    /// this player: what its tick cost holds, and while frames wait on it
+    /// (it ran all it could) no more than `CONTINUOUS_HOLD_PERCENT` of what
+    /// it ran.
+    fn evidence(&self) -> u32 {
+        let sustainable = self.sustainable_rate();
+        if self.lagging() {
+            sustainable.min(u32::from(self.frames_per_second) * CONTINUOUS_HOLD_PERCENT / 100)
+        } else {
+            sustainable
+        }
     }
 
-    /// The fastest rate continuous pacing raises the clock to for this
-    /// reporter: what its tick cost holds, and no more than
-    /// `CONTINUOUS_HOLD_PERCENT` of what it ran in its last standing backlog
-    /// (`STANDING_BACKLOG_MS`) or relapse, so a single hitch of a few
-    /// seconds holds nothing back. A legacy reporter holds back raises only
-    /// by lagging.
-    fn raise_ceiling(&self, now_ms: u64) -> u32 {
-        if self.tick_micros.is_none() {
-            return u32::MAX;
+    /// Frames waited on it and it ran some: it ran all it could.
+    fn lagging(&self) -> bool {
+        self.pace != OrderPace::KeepingUp && self.frames_per_second > 0
+    }
+
+    /// Continuous pacing's hold: the clock runs for this player at the low
+    /// point of its evidence, one rule for every kind of it. A run of
+    /// lagging starts a new low point at what it shows and keeps its least
+    /// (a PC whose speed swings drains at its high ones); evidence
+    /// `CONTINUOUS_RAISE_MIN_PERCENT` under what the clock runs for it
+    /// (`Self::clock_estimate`), as a tick cost that jumps, is a new low
+    /// point too. A new low point during a try failed that try and doubles
+    /// the next wait, up to `PROBE_AFTER_MAX_MS`; one after a try that held
+    /// `PROBE_HELD_MS` starts the wait over.
+    fn hold(&mut self, previous: Option<Self>, at_ms: u64, tick_hz: u16) {
+        let evidence = self.evidence();
+        let fresh = previous.filter(|p| at_ms.saturating_sub(p.at_ms) <= PACE_REPORT_MS);
+        let starts_lagging = self.lagging() && fresh.is_none_or(|p| !p.lagging());
+        let Some((low, then)) = self.low else {
+            self.low = Some((evidence, at_ms));
+            return;
+        };
+        let running = previous.map_or(low, |p| p.clock_estimate(at_ms));
+        let new_low = starts_lagging
+            || u64::from(evidence) * 100
+                < u64::from(running) * u64::from(100 - CONTINUOUS_RAISE_MIN_PERCENT);
+        // Only a low point under the match's own rate held the clock back,
+        // so only after one is there a try to judge.
+        if new_low {
+            if low < u32::from(tick_hz)
+                && let Some(held) = at_ms.saturating_sub(then).checked_sub(self.probe_after_ms)
+            {
+                self.probe_after_ms = if held >= PROBE_HELD_MS {
+                    PROBE_AFTER_MS
+                } else {
+                    (self.probe_after_ms * 2).min(PROBE_AFTER_MAX_MS)
+                };
+            }
+            self.low = Some((evidence, at_ms));
+            self.ran_since = 0;
+        } else if self.lagging() {
+            self.low = Some((low.min(evidence), at_ms));
+            self.ran_since = 0;
+        } else {
+            self.ran_since = self.ran_since.max(self.frames_per_second);
         }
-        [self.standing, self.relapse]
-            .into_iter()
-            .filter_map(|sample| self.fresh(sample, now_ms))
-            .map(|ran| u32::from(ran) * CONTINUOUS_HOLD_PERCENT / 100)
-            .fold(self.sustainable_rate(), u32::min)
+    }
+
+    /// The rate continuous pacing may run the clock at for this player: its
+    /// low point (`Self::hold`) for its probe wait after it was last
+    /// confirmed, then a try at more: what it has run since (a hitch drained
+    /// at once shows it runs far more), or the low point grown by
+    /// `PROBE_PERCENT` every `PROBE_EVERY_MS`. A report whose evidence is
+    /// under it ends the try (`Self::hold`).
+    fn clock_estimate(&self, now_ms: u64) -> u32 {
+        let Some((low, at)) = self.low else {
+            return self.sustainable_rate();
+        };
+        let Some(trying) = now_ms.saturating_sub(at).checked_sub(self.probe_after_ms) else {
+            return low;
+        };
+        let probes = trying / PROBE_EVERY_MS;
+        let grown = (0..probes.min(64)).fold(u64::from(low), |held, _| {
+            held + (held * u64::from(PROBE_PERCENT)).div_ceil(100)
+        });
+        let ran = u64::from(self.ran_since) * u64::from(CONTINUOUS_HOLD_PERCENT) / 100;
+        grown.max(ran).min(u64::from(u32::MAX)) as u32
     }
 
     /// The fastest rate this reporter can hold while it keeps
@@ -1246,15 +1379,49 @@ struct Source {
     principal: Option<([u8; 16], u64)>,
     last_batch: Option<(u64, u32, Vec<u8>)>,
     pending: usize,
-    leave_packets: RateBudget,
     pause_supported: bool,
     pause_request: Option<PauseRequest>,
     // Also its capability: a source that reported reads rate markers.
     pace: Option<PaceReport>,
     // Coordinator only: last pace packet sequence and reported age at the follower.
     forwarded_pace: (u64, u32),
-    // Last authenticated packet from this source, keepalives included.
+    // How far behind the head its sampled checksums say it runs.
+    backlog: Backlog,
+    // Last packet from this source that passed authentication and its rate
+    // limits, keepalives included, or the latest a federated relay reported.
     heard_ms: u64,
+}
+
+/// How far a source runs behind the stream head, from its sampled checksums
+/// (`CHECKSUM_INTERVAL`): a client reports frame F's checksum once it has
+/// run F, so the head's frame when the report arrives, less F, is the frames
+/// waiting on it plus the turn, the path and any forwarding. The least such
+/// gap while it kept up is that part; the rest is its backlog. Continuous
+/// pacing sizes a slowdown by it.
+#[derive(Default, Clone)]
+struct Backlog {
+    // The latest gap and when it arrived.
+    latest: Option<(u32, u64)>,
+    // The least gap reported while its pace report said it kept up.
+    baseline: Option<u32>,
+}
+
+impl Backlog {
+    fn note(&mut self, gap: u32, now_ms: u64, keeping_up: bool) {
+        if keeping_up {
+            self.baseline = Some(self.baseline.map_or(gap, |least| least.min(gap)));
+        }
+        self.latest = Some((gap, now_ms));
+    }
+
+    /// Frames waiting on it at its latest report no older than
+    /// `PACE_REPORT_MS`; `turn` stands in for the baseline before one.
+    fn frames(&self, now_ms: u64, turn: u32) -> Option<u32> {
+        let (gap, _) = self
+            .latest
+            .filter(|&(_, at)| now_ms.saturating_sub(at) <= PACE_REPORT_MS)?;
+        Some(gap.saturating_sub(self.baseline.unwrap_or(turn)))
+    }
 }
 
 impl Source {
@@ -1278,7 +1445,8 @@ impl Source {
 /// The sealing clock's slowdown for players whose PCs cannot keep up. This
 /// is a relay adaptation of native lockstep, where every match runs as slow
 /// as its slowest player (ProcessNetwork 0x00647BF4..0x00647E6D, TIMING):
-/// here it slows at most two Game Speed rows and tries to speed up again.
+/// here it slows at most two Game Speed rows, or by whole rates under
+/// continuous pacing, and tries to speed up again.
 struct Pace {
     rate: u16,
     // The last rate change's frame and due time, in milliseconds from the
@@ -1309,6 +1477,17 @@ impl Pace {
             *at = at.saturating_add(paused_for);
         }
         self.lagging_at = self.lagging_at.saturating_add(paused_for);
+    }
+
+    /// Notes a player behind or catching up, and returns the last change's
+    /// due time once `step_ms` have passed since it.
+    fn step_due(&mut self, lagging: bool, now_ms: u64, start_ms: u64, step_ms: u64) -> Option<u64> {
+        if lagging {
+            self.lagging_at = now_ms;
+        }
+        let changed_at = self.anchor_at(start_ms).map_or(0, |(_, at)| at);
+        (self.anchor.is_none() || now_ms.saturating_sub(changed_at) >= step_ms)
+            .then_some(changed_at)
     }
 
     /// Move the rate changes not yet counted into the journal report's counts.
@@ -1466,8 +1645,9 @@ impl OrderingRoom {
         counts.start_mismatches += u64::from(std::mem::take(&mut self.mismatch_uncounted));
     }
 
-    /// Any authenticated packet keeps a source's place; a newer admission of
-    /// another principal for the same source does not.
+    /// Any packet that passed authentication and the rate limits keeps a
+    /// source's place; a newer admission of another principal for the same
+    /// source does not.
     pub(super) fn heard(&mut self, source: u8, principal: ([u8; 16], u64), now_ms: u64) {
         if let Some(state) = self.sources.get_mut(usize::from(source))
             && state.admits(principal)
@@ -1626,21 +1806,30 @@ impl OrderingRoom {
     fn report_pace(&mut self, source: u8, report: crate::link::PaceSegment, now_ms: u64) {
         let slot = &mut self.sources[usize::from(source)].pace;
         if slot.is_none_or(|previous| now_ms >= previous.at_ms) {
-            *slot = Some(PaceReport::new(*slot, report, now_ms, self.pace.rate));
+            *slot = Some(PaceReport::new(
+                *slot,
+                report,
+                now_ms,
+                self.pace.rate,
+                self.certificate.tick_hz,
+            ));
         }
     }
 
-    /// Slows the clock while a player reports it cannot keep up: to the
-    /// fastest paced rate at most nine tenths of what it ran, at least one
-    /// row slower, at most two. Catch-up skips drawing, so what it ran
-    /// overstates what it keeps up with, and the margin drains the frames
-    /// waiting on it. Once nobody has been behind or catching up for the
-    /// raise wait it tries one row faster. Every active source must have
-    /// reported, so no client meets a marker it cannot read. Each change is a
-    /// marker after the head's frame end; later frames are due at the new
-    /// rate from its append time.
+    /// Changes the clock's rate when players' reports call for it: in Game
+    /// Speed rows ([`Self::row_change`]), or by whole rates under continuous
+    /// pacing ([`Self::continuous_change`]). Pacing switched off or a
+    /// federated change still scheduled keeps the rate. A `VO1C` member may
+    /// read no rate marker, so under `VO1C` the rate also stays until every
+    /// active source has reported; under `VO2C` every member reads them. Each
+    /// change is a marker after the head's frame end; later frames are due at
+    /// the new rate from its append time.
     fn adjust_pace(&mut self, now_ms: u64, start_ms: u64, federated: bool) {
-        if self.certificate.pacing == CertificatePacing::Off || !self.pace.scheduled.is_empty() {
+        if self.certificate.pacing == CertificatePacing::Off
+            || !self.pace.scheduled.is_empty()
+            || (self.certificate.pacing == CertificatePacing::Legacy
+                && self.active_paces().any(|(_, report)| report.is_none()))
+        {
             return;
         }
         let change = if self.certificate.pacing == CertificatePacing::Continuous {
@@ -1653,64 +1842,76 @@ impl OrderingRoom {
         }
     }
 
+    /// Each active source with its latest pace report, if it sent one.
+    fn active_paces(&self) -> impl Iterator<Item = (u8, Option<PaceReport>)> {
+        self.sources
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| self.active & (1 << index) != 0)
+            .map(|(index, source)| (index as u8, source.pace))
+    }
+
+    /// Active sources' reports at most `PACE_REPORT_MS` old.
+    fn fresh_paces(&self, now_ms: u64) -> impl Iterator<Item = (u8, PaceReport)> {
+        self.active_paces().filter_map(move |(source, report)| {
+            report
+                .filter(|report| now_ms.saturating_sub(report.at_ms) <= PACE_REPORT_MS)
+                .map(|report| (source, report))
+        })
+    }
+
+    /// The player both pacing modes slow for: the slowest Behind reporter
+    /// whose simulation cannot hold the clock's rate, as its holdable rate,
+    /// the frames it ran and its source. Also whether any reporter that
+    /// cannot hold the rate is behind or catching up.
+    fn slowest_behind(&self, now_ms: u64) -> (Option<(u32, u16, u8)>, bool) {
+        let rate = self.pace.rate;
+        let mut slowest: Option<(u32, u16, u8)> = None;
+        let mut lagging = false;
+        for (source, report) in self.fresh_paces(now_ms) {
+            let sustainable = report.holdable_rate(rate);
+            // A tick-cost reporter that holds the current rate is only
+            // drawing slowly: its own catch-up recovers it, and it neither
+            // slows the clock nor holds back a raise. Unless it stays behind
+            // running fewer frames than the clock: then what it ran is what
+            // it holds (`PaceReport::measured_rate`).
+            let simulation_bound = report.tick_micros.is_none() || sustainable < u32::from(rate);
+            lagging |= report.pace != OrderPace::KeepingUp && simulation_bound;
+            // Ties keep the slowest that actually ran, as legacy reports did.
+            let slowness = (sustainable, report.frames_per_second);
+            if report.pace == OrderPace::Behind
+                && simulation_bound
+                && slowest.is_none_or(|(held, ran, _)| slowness < (held, ran))
+            {
+                slowest = Some((sustainable, report.frames_per_second, source));
+            }
+        }
+        (slowest, lagging)
+    }
+
     /// [`Self::adjust_pace`] in Game Speed rows: the rate and the source that
-    /// slowed it (255 for a raise) of the change due now, if any.
+    /// slowed it (255 for a raise) of the change due now, if any. A player
+    /// behind slows the clock to the fastest paced rate it holds
+    /// (`PaceReport::holdable_rate`), at least one row slower, at most two
+    /// below the certificate's. Once nobody has been behind or catching up
+    /// for the raise wait, and every tick-cost reporter holds the next
+    /// faster row, the clock tries that row.
     fn row_change(&mut self, now_ms: u64, start_ms: u64) -> Option<(u16, u8)> {
         let rates = paced_rates(self.certificate.tick_hz);
         let step = rates
             .iter()
             .position(|&rate| rate == self.pace.rate)
             .expect("the clock runs at a paced rate");
-        // The slowest sustainable rate among Behind reporters that cannot
-        // hold the current one, and whether a reporter could not hold the
-        // next faster rate.
-        let mut slowest: Option<(u32, u16, u8)> = None;
-        let mut lagging = false;
-        let mut raise_blocked = false;
-        for (index, source) in self.sources.iter().enumerate() {
-            if self.active & (1 << index) == 0 {
-                continue;
-            }
-            let Some(report) = source.pace else {
-                // A VO1C member may read no rate marker; under VO2C every
-                // member reads them.
-                if self.certificate.pacing == CertificatePacing::Legacy {
-                    return None;
-                }
-                continue;
-            };
-            if now_ms.saturating_sub(report.at_ms) > PACE_REPORT_MS {
-                continue;
-            }
-            let sustainable = report.holdable_rate(self.pace.rate);
-            // A tick-cost reporter that holds the current rate is only
-            // drawing slowly: its own catch-up recovers it, and it neither
-            // slows the clock nor holds back a raise. Unless it stays behind
-            // running fewer frames than the clock: then what it ran is what
-            // it holds (`PaceReport::measured_rate`).
-            let simulation_bound =
-                report.tick_micros.is_none() || sustainable < u32::from(self.pace.rate);
-            lagging |= report.pace != OrderPace::KeepingUp && simulation_bound;
-            // Ties keep the slowest that actually ran, as legacy reports did.
-            let slowness = (sustainable, report.frames_per_second);
-            if report.pace == OrderPace::Behind
-                && simulation_bound
-                && slowest.is_none_or(|(rate, ran, _)| slowness < (rate, ran))
-            {
-                slowest = Some((sustainable, report.frames_per_second, index as u8));
-            }
-            raise_blocked |= report.tick_micros.is_some()
-                && step > 0
-                && (sustainable < u32::from(rates[step - 1])
-                    || report.ran_below(rates[step - 1], now_ms));
-        }
-        if lagging {
-            self.pace.lagging_at = now_ms;
-        }
-        let changed_at = self.pace.anchor_at(start_ms).map_or(0, |(_, at)| at);
-        if self.pace.anchor.is_some() && now_ms.saturating_sub(changed_at) < PACE_STEP_MS {
-            return None;
-        }
+        let (slowest, lagging) = self.slowest_behind(now_ms);
+        let raise_blocked = step > 0
+            && self.fresh_paces(now_ms).any(|(_, report)| {
+                report.tick_micros.is_some()
+                    && (report.holdable_rate(self.pace.rate) < u32::from(rates[step - 1])
+                        || report.ran_below(rates[step - 1], now_ms))
+            });
+        let changed_at = self
+            .pace
+            .step_due(lagging, now_ms, start_ms, PACE_STEP_MS)?;
         Some(match slowest {
             Some((sustainable, _, source)) if step + 1 < rates.len() => (
                 rates[step + 1..]
@@ -1731,93 +1932,64 @@ impl OrderingRoom {
         })
     }
 
-    /// [`Self::adjust_pace`] under continuous pacing. A player behind, by its
-    /// tick cost or for `SUSTAINED_BEHIND_MS` by what it ran, slows the clock
-    /// to the slowest such player's holdable rate, at least one frame slower,
-    /// at most `CONTINUOUS_STEP_DOWN_PERCENT` slower at a time and not below
-    /// `CONTINUOUS_FLOOR`. Otherwise a player with a standing
-    /// backlog (`STANDING_BACKLOG_MS`) that runs no more than a twentieth
-    /// over the clock slows it by a twentieth, at least one frame, so the
-    /// backlog drains. After the raise wait with nobody
-    /// behind or catching up, the clock goes half the way up to the slowest
-    /// raise ceiling (`PaceReport::raise_ceiling`), at least one frame and at
-    /// most a tenth of its rate, never past the certificate's rate.
+    /// [`Self::adjust_pace`] under continuous pacing: one loop on what each
+    /// player runs and what waits on it, with no rule for any one case.
+    ///
+    /// Each fresh reporter wants the clock at its estimate
+    /// (`PaceReport::clock_estimate`: the low point of what its reports say
+    /// it runs, tried higher after a wait that grows each time a try fails)
+    /// less its backlog (`Backlog`) over `DRAIN_MS`, at most `DRAIN_PERCENT`
+    /// of the estimate. The clock moves towards the
+    /// least of these a step at a time (`CONTINUOUS_STEP_MS`): down at most
+    /// `CONTINUOUS_STEP_DOWN_PERCENT`, up half the way once that is
+    /// `CONTINUOUS_RAISE_MIN_PERCENT` and at most `CONTINUOUS_STEP_PERCENT`,
+    /// between `CONTINUOUS_FLOOR` and the certificate's rate. A player whose backlog
+    /// stands is measured again while it lags and pulls the target under
+    /// what it runs, so no margin leaves anyone behind for good; one that no
+    /// longer lags is probed upwards until it does.
     fn continuous_change(&mut self, now_ms: u64, start_ms: u64) -> Option<(u16, u8)> {
-        let (ceiling, rate) = (self.certificate.tick_hz, self.pace.rate);
-        let floor = CONTINUOUS_FLOOR.min(ceiling);
-        let mut slowest: Option<(u32, u16, u8)> = None;
-        let mut standing = None;
+        let (ceiling, rate) = (
+            u32::from(self.certificate.tick_hz),
+            u32::from(self.pace.rate),
+        );
+        let floor = u32::from(CONTINUOUS_FLOOR).min(ceiling);
+        let turn = turn_frames(self.pace.rate);
         let mut lagging = false;
-        let mut hold = u32::from(ceiling);
-        for (index, source) in self.sources.iter().enumerate() {
-            if self.active & (1 << index) == 0 {
-                continue;
+        let mut target = (ceiling, u8::MAX);
+        for (source, report) in self.fresh_paces(now_ms) {
+            lagging |= report.pace != OrderPace::KeepingUp;
+            let estimate = report.clock_estimate(now_ms);
+            let waiting = report
+                .lagging_since
+                .and(
+                    self.sources[usize::from(source)]
+                        .backlog
+                        .frames(now_ms, turn),
+                )
+                .map_or(0, u64::from);
+            let drain = (waiting * 1000 / DRAIN_MS)
+                .min(u64::from(estimate) * u64::from(DRAIN_PERCENT) / 100)
+                as u32;
+            let wanted = estimate.saturating_sub(drain);
+            if wanted < target.0 {
+                target = (wanted, source);
             }
-            let Some(report) = source.pace else {
-                continue;
-            };
-            if now_ms.saturating_sub(report.at_ms) > PACE_REPORT_MS {
-                continue;
-            }
-            let sustainable = report.holdable_rate(rate);
-            let simulation_bound = report.tick_micros.is_none() || sustainable < u32::from(rate);
-            let standing_backlog = report.standing_backlog();
-            lagging |=
-                report.pace != OrderPace::KeepingUp && (simulation_bound || standing_backlog);
-            let slowness = (sustainable, report.frames_per_second);
-            if report.pace == OrderPace::Behind
-                && simulation_bound
-                && slowest.is_none_or(|(held, ran, _)| slowness < (held, ran))
-            {
-                slowest = Some((sustainable, report.frames_per_second, index as u8));
-            }
-            // One that runs a twentieth more than the clock drains its
-            // backlog itself; slowing for it would not stop.
-            if standing_backlog
-                && standing.is_none()
-                && u32::from(report.frames_per_second) * 20 <= u32::from(rate) * 21
-            {
-                standing = Some(index as u8);
-            }
-            hold = hold.min(report.raise_ceiling(now_ms));
         }
-        if lagging {
-            self.pace.lagging_at = now_ms;
-        }
-        let changed_at = self.pace.anchor_at(start_ms).map_or(0, |(_, at)| at);
-        if self.pace.anchor.is_some() && now_ms.saturating_sub(changed_at) < PACE_STEP_MS {
-            return None;
-        }
-        let deepest = u32::from(rate) - u32::from(rate) * CONTINUOUS_STEP_DOWN_PERCENT / 100;
-        match slowest {
-            Some((sustainable, _, source)) if rate > floor => Some((
-                sustainable
-                    .max(deepest)
-                    .clamp(u32::from(floor), u32::from(rate) - 1) as u16,
-                source,
-            )),
-            // A slowdown's own drain takes time: judge a standing backlog
-            // only once the last change has had as long.
-            None if let Some(source) = standing
-                && rate > floor
-                && now_ms.saturating_sub(changed_at) >= STANDING_BACKLOG_MS =>
-            {
-                Some(((rate * 19 / 20).clamp(floor, rate - 1), source))
-            }
-            None if rate < ceiling
-                && now_ms.saturating_sub(self.pace.lagging_at.max(changed_at))
-                    >= self.pace.raise_wait / CONTINUOUS_RAISE_WAIT_DIVISOR =>
-            {
-                // Half the way, as Spring's speed control smooths, and no
-                // more than a tenth: Age of Empires' clock "would slowly
-                // settle back" (Bettner and Terrano, 2001).
-                let hold = hold.min(u32::from(ceiling)) as u16;
-                (hold > rate).then(|| {
-                    let step = ((hold - rate) / 2).clamp(1, (rate / 10).max(1));
-                    (rate + step, u8::MAX)
-                })
-            }
-            _ => None,
+        self.pace
+            .step_due(lagging, now_ms, start_ms, CONTINUOUS_STEP_MS)?;
+        let (wanted, source) = (target.0.clamp(floor, ceiling), target.1);
+        let most = (rate * CONTINUOUS_STEP_PERCENT / 100).max(1);
+        if wanted < rate {
+            let down = (rate * CONTINUOUS_STEP_DOWN_PERCENT / 100).max(1);
+            Some(((rate - down).max(wanted) as u16, source))
+        } else if wanted >= rate + (rate * CONTINUOUS_RAISE_MIN_PERCENT / 100).max(1) {
+            // Half the way, as Spring's speed control smooths: Age of
+            // Empires' clock "would slowly settle back" (Bettner and
+            // Terrano, 2001).
+            let step = (wanted - rate).div_ceil(2).min(most);
+            Some(((rate + step) as u16, u8::MAX))
+        } else {
+            None
         }
     }
 
@@ -2231,6 +2403,7 @@ impl OrderingRoom {
         ticket: Ticket,
         samples: &[(u32, u32)],
         federation: Option<&federation::Federation>,
+        now_ms: u64,
     ) {
         for &(frame, checksum) in samples {
             match federation {
@@ -2242,7 +2415,13 @@ impl OrderingRoom {
                             .push((ticket.source, frame, checksum));
                     }
                 }
-                _ => self.record_checksum(ticket.source, frame, checksum, federation.is_some()),
+                _ => self.record_checksum(
+                    ticket.source,
+                    frame,
+                    checksum,
+                    federation.is_some(),
+                    now_ms,
+                ),
             }
         }
     }
@@ -2267,7 +2446,16 @@ impl OrderingRoom {
         frame: u32,
         checksum: u32,
         federated: bool,
+        now_ms: u64,
     ) {
+        if self.reportable_checksum_frame(frame) && self.active & (1 << source) != 0 {
+            let slot = &mut self.sources[usize::from(source)];
+            let keeping_up = slot
+                .pace
+                .is_some_and(|report| report.pace == OrderPace::KeepingUp);
+            slot.backlog
+                .note(self.head.saturating_sub(frame), now_ms, keeping_up);
+        }
         if self.desync_found
             || self.storage_failed
             || self.finished_at.is_some()
@@ -2766,10 +2954,6 @@ impl RelayServer {
                 }
                 let source = &mut ordering.sources[usize::from(message.ticket.source)];
                 source.bind((message.ticket.player, message.ticket.generation))?;
-                if !source.leave_packets.permits(now, 1, 8) {
-                    return Err(RelayError::RateLimited);
-                }
-                source.leave_packets.charge(now, 1);
                 // A failed archive keeps its files for inspection, but still
                 // records the departure in memory and acknowledges it: the
                 // client may join no other match until it does.
@@ -2858,7 +3042,7 @@ impl RelayServer {
 
     /// Driven by the server clock even when no datagram arrives.
     pub fn advance_clock(&mut self, now_ms: u64, now: u64) {
-        self.prune(now);
+        self.prune(now, now_ms);
         let mut total = self.ordering_memory();
         let mut rooms: Vec<_> = self.rooms.keys().copied().collect();
         rooms.sort_unstable();
@@ -2947,7 +3131,7 @@ impl RelayServer {
                 }
             }
             room.ordering = None;
-            if room.peers.is_empty() {
+            if room.vacant() {
                 self.rooms.remove(&id);
             }
         }
@@ -3147,9 +3331,7 @@ impl RelayServer {
                 for peer in &room.peers {
                     if let Some(source) = ordering.sources.get_mut(usize::from(peer.ticket.source))
                     {
-                        source.heard_ms = now_ms.saturating_sub(
-                            now.saturating_sub(peer.last_seen).saturating_mul(1000),
-                        );
+                        source.heard_ms = peer.link.last_heard_ms;
                     }
                 }
                 ordering
@@ -3349,7 +3531,7 @@ impl RelayServer {
             }
         }
         if !uplink.checksums.is_empty() {
-            ordering.report_checksums(ticket, &uplink.checksums, room.federation.as_ref());
+            ordering.report_checksums(ticket, &uplink.checksums, room.federation.as_ref(), now_ms);
             ordering.count_changes(&mut self.ordering_counts);
         }
         if let Some(report) = uplink.pace {

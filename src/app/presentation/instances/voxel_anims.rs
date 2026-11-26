@@ -23,10 +23,14 @@
 use glam::IVec3;
 
 use super::helpers::{TacticalAdmission, projection_admitted};
-use crate::app::AppState;
+use crate::app::match_runtime::state::MatchState;
+use crate::app::persistence::PersistenceState;
 use crate::app::presentation::render::draw_plan_lowering::{
     NativeDisplayOrder, ObjectPieceInstance, ObjectTexture, PlannedObjects,
 };
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::state::PlatformState;
 use crate::map::houses::HouseColorMap;
 use crate::map::lighting::CellLightGrid;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
@@ -40,7 +44,8 @@ use crate::rules::house_colors::NO_REMAP;
 use crate::rules::voxel_anim_type::VoxelAnimType;
 use crate::sim::voxel_anim::VoxelAnimObject;
 use crate::sim::world::Simulation;
-use crate::util::lepton::{BRIDGE_DECK_HEIGHT_LEPTONS, absolute_leptons_to_screen};
+use crate::ui::game_screen::GameScreen;
+use crate::util::lepton::absolute_leptons_to_screen;
 use crate::util::native_x87::adjust_for_z_standard;
 
 /// Both blits walk gradient 0. DrawIt hands `0x004AF2A0` a literal 0 for
@@ -68,9 +73,8 @@ struct DebrisGeometry {
 /// is `-4 - AdjustForZ(surface)` (`0x00749D2A..0x00749D36`) and the body's
 /// `-2 - AdjustForZ(GetCoordZ)` (`0x00749EA4..0x00749EB6`); the body point is
 /// ObjectClass::DrawIfVisible's projection of the Location.
-fn geometry(location: IVec3, ground_z: i32, bridge: bool) -> DebrisGeometry {
-    let deck = ground_z.wrapping_add(BRIDGE_DECK_HEIGHT_LEPTONS);
-    let (shadow_z, surface_z) = if bridge && location.z >= deck {
+fn geometry(location: IVec3, ground_z: i32, deck: Option<i32>) -> DebrisGeometry {
+    let (shadow_z, surface_z) = if let Some(deck) = deck.filter(|deck| location.z >= *deck) {
         (deck.wrapping_add(1), deck)
     } else {
         (ground_z, ground_z)
@@ -146,12 +150,17 @@ impl DebrisView<'_> {
 /// One Display member's piece, if `id` names one that draws. The caller
 /// visits the members in Display order.
 pub(crate) fn voxel_anim_visitor<'a>(
-    state: &'a AppState,
+    platform: &'a PlatformState,
+    renderer: &'a RendererState,
+    screen: &'a GameScreen,
+    match_state: &'a MatchState,
+    process_assets: &'a ProcessAssets,
+    persistence: &'a PersistenceState,
     order: &'a NativeDisplayOrder,
 ) -> Option<impl FnMut(&mut PlannedObjects, u64) + 'a> {
     let (Some(rt), Some(assets)) = (
-        state.match_state.sim_runtime.presentation(),
-        state.process_assets.manager(),
+        match_state.sim_runtime.presentation(),
+        process_assets.manager(),
     ) else {
         return None;
     };
@@ -163,10 +172,16 @@ pub(crate) fn voxel_anim_visitor<'a>(
     let rules = &rt.resources.rules;
     let view = DebrisView {
         terrain,
-        admission: TacticalAdmission::of_state(state),
-        axis: super::helpers::depth_axis(state),
+        admission: TacticalAdmission::of_state(
+            platform,
+            renderer,
+            screen,
+            match_state,
+            persistence,
+        ),
+        axis: super::helpers::depth_axis(&match_state.match_presentation),
     };
-    let presentation = &state.match_state.match_presentation;
+    let presentation = &match_state.match_presentation;
     Some(move |objects: &mut PlannedObjects, id: u64| {
         // A piece off the view is passed by before its type, palette and
         // floor are looked up.
@@ -196,7 +211,7 @@ pub(crate) fn voxel_anim_visitor<'a>(
             // shadow renders, then its body (`0x00749CBE`, `0x00749DA8`).
             |section, matrix| {
                 let mut images = presentation.voxel_images.borrow_mut();
-                let mut cache = state.renderer.vxl_pose_frame_cache.borrow_mut();
+                let mut cache = renderer.vxl_pose_frame_cache.borrow_mut();
                 let depth_tested = images.part_style(false);
                 let (body, shadow) =
                     cache.render_tumble(assets, model, section, matrix, depth_tested, None)?;
@@ -237,8 +252,8 @@ fn voxel_anim_draw_instance(
 ) -> Option<()> {
     let parent = order.object_draw(id, SpriteEncoding::Voxel)?;
     let location = piece.world_coord();
-    let (ground_z, bridge) = super::foot_depth::floor_probe(view.terrain, location.x, location.y)?;
-    let geometry = geometry(location, ground_z, bridge);
+    let (ground_z, deck) = super::foot_depth::floor_probe(view.terrain, location.x, location.y)?;
+    let geometry = geometry(location, ground_z, deck);
     let matrix = piece.bounce().drawing_matrix().ok().map(|matrix| {
         crate::render::vxl_raster::hva_to_mat4(&matrix.map(|v| f32::from_bits(v.bits())), 1.)
     })?;

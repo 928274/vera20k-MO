@@ -1,7 +1,7 @@
 <img src="docs/images/new-conscirpt-hero-image.png" alt="Imagen principal de VERA20K" width="100%">
 
 <p align="center" dir="ltr">
-  <a href="README.vi.md" lang="vi">Tiếng Việt</a> · <a href="README.sv.md" lang="sv">Svenska</a> · <a href="README.zh-CN.md" lang="zh-CN">简体中文</a> · <a href="README.de.md" lang="de">Deutsch</a> · <a href="README.ar.md" lang="ar" dir="rtl">العربية</a> · <strong>Español</strong> · <a href="README.ja.md" lang="ja">日本語</a> · <a href="README.ru.md" lang="ru">Русский</a> · <a href="README.th.md" lang="th">ไทย</a> · <a href="README.tr.md" lang="tr">Türkçe</a> · <a href="README.md" lang="en">English</a>
+  <a href="README.vi.md" lang="vi">Tiếng Việt</a> · <a href="README.sv.md" lang="sv">Svenska</a> · <a href="README.zh-CN.md" lang="zh-CN">简体中文</a> · <a href="README.zh-TW.md" lang="zh-TW">繁體中文</a> · <a href="README.de.md" lang="de">Deutsch</a> · <a href="README.ar.md" lang="ar" dir="rtl">العربية</a> · <strong>Español</strong> · <a href="README.ja.md" lang="ja">日本語</a> · <a href="README.ru.md" lang="ru">Русский</a> · <a href="README.th.md" lang="th">ไทย</a> · <a href="README.tr.md" lang="tr">Türkçe</a> · <a href="README.md" lang="en">English</a>
 </p>
 <p align="center" dir="ltr">
   <a href="https://github.com/YuriPlanet/vera20k/actions/workflows/linux.yml?query=branch%3Amain" title="Última ejecución de las pruebas de la biblioteca en Linux (se inicia manualmente)"><img src="https://github.com/YuriPlanet/vera20k/actions/workflows/linux.yml/badge.svg?branch=main" alt="Pruebas de la biblioteca en Linux" height="23" align="middle"></a>
@@ -15,7 +15,8 @@
 
 VERA20K es un motor nuevo para Red Alert 2: Yuri's Revenge. Se juega como el original, con las
 mismas unidades, mapas y aspecto, y funciona en Windows, macOS y Linux. Está hecho para batallas
-más grandes, con hasta 30 jugadores y 20 000 unidades en un mapa.
+más grandes, con hasta 20 000 unidades por mapa. Las escaramuzas sin conexión admiten hasta 120 plazas
+para jugadores y las partidas en red local o por internet, hasta 30.
 
 VERA20K está hecho por jugadores y para jugadores, y son los jugadores quienes tienen la última
 palabra sobre su rumbo.
@@ -34,7 +35,7 @@ palabra sobre su rumbo.
 
 1. Conservar la jugabilidad, el aspecto visual y la atmósfera del Red Alert 2: Yuri's Revenge
    original.
-2. Permitir batallas más grandes: hasta **30 jugadores** y **20 000 unidades** en mapas de 500×500.
+2. Permitir batallas más grandes en mapas de 500×500 con hasta **20 000 unidades**, **120 plazas para jugadores** en escaramuzas sin conexión y **30** en partidas en red local o por internet.
 3. Incorporar funciones ya conocidas de otros RTS y algunas nunca vistas.
 4. Cliente multijugador integrado
 
@@ -95,8 +96,18 @@ Por defecto, VERA20K usa las reglas originales de Yuri's Revenge. En **Options**
 el sonido, los gráficos y los controles o activar funciones de VERA. El juego guarda tus preferencias
 en `VERA.INI`, con las opciones propias de VERA en la sección `[VERA]`.
 
+Puedes añadir tus propios mods, mapas, música y más. Van en la carpeta de VERA20K: la carpeta de
+instalación en Windows, `~/Library/Application Support/VERA20k` en macOS y `~/.local/share/VERA20k`
+en Linux.
+
+- **Mods:** en **Options → Mods**, **Add Mod** instala un mod que hayas descargado y **New Mod** empieza uno propio. Cada mod tiene su propia carpeta en `Mods`.
+- **Mapas:** pon archivos `.map`, `.mpr` o `.yrm` en `Maps` para jugarlos en escaramuza. Los mapas que descargues en línea también se guardan allí.
+- **Música:** pon archivos WAV o AUD en `musics` y añade allí un `music.ini` con `enable=yes` en `[Music]`. Tus canciones sonarán en las partidas junto a la música del juego; con `ExclusiveMode=yes` solo suenan las tuyas.
+- **Gráficos HD:** un [paquete de gráficos HD](docs/hd-art.md) se instala y se elige como un mod. Después activa **HD art** en **Options**.
+- **Idiomas:** un archivo `vera20k.<language>.ini` añade un idioma o cambia los textos del juego. Consulta [cómo traducir](src/i18n/README.md).
+
 Los ajustes de la sala, los mods y los mapas pueden cambiar las reglas de una partida. Los mods y
-los mapas pueden activar las funciones compatibles de [Ares](docs/ares.md) y [Phobos](docs/phobos.md)
+los mapas pueden activar las funciones compatibles de [Ares](docs/ares.md), [Phobos](docs/phobos.md) y [Kratos](docs/kratos.md)
 mediante sus archivos INI. Un mod también puede activar Ares si incluye `ares.mix`. Algunas funciones
 de Phobos aún requieren compilar el juego con `--features phobos`.
 
@@ -121,7 +132,9 @@ Ares, Phobos y muchos otros.
 
 Copyright © 2026 Halvor Nikolai Rusten y los colaboradores de VERA20K.
 Distribuido bajo la licencia [GPLv3](LICENSE-GPL) con [términos adicionales](LEGAL.md#additional-terms).
-Este repositorio no contiene archivos del juego.
+VERA20K incluye con permiso las losetas de nieve y hielo de Tiberian Sun: Firestorm,
+que siguen siendo propiedad de Electronic Arts. Cada jugador debe aportar los archivos
+de su propia copia de Red Alert 2: Yuri's Revenge.
 Command & Conquer y Red Alert son marcas comerciales de Electronic Arts Inc., y las capturas de
 pantalla y el icono de la aplicación, la estrella roja de Red Alert 2, muestran arte del juego
 propiedad de Electronic Arts. VERA20K no está afiliado a Electronic Arts ni cuenta con su respaldo.

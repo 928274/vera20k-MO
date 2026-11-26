@@ -2,7 +2,7 @@
 //! Native lifecycle: Mouse Save5BE6D0 / Load5BDF70 / no-init5BE9B0.
 
 use super::*;
-use crate::app::sidebar_projection::SidebarProjectionState;
+use crate::app::sidebar_projection::SidebarModel;
 use crate::sim::intern::InternedId;
 use crate::sim::snapshot::{SavedCameoId, SavedSidebarOrder};
 use crate::ui::sidebar::SidebarTab;
@@ -106,8 +106,8 @@ fn scrolling_fixture() -> (Simulation, RuleSet, InternedId, Vec<Cameo>) {
     (sim, rules, owner, candidates)
 }
 
-fn scrolled_projection(owner: InternedId, candidates: &[Cameo]) -> SidebarProjectionState {
-    let mut projection = SidebarProjectionState::default();
+fn scrolled_projection(owner: InternedId, candidates: &[Cameo]) -> SidebarModel {
+    let mut projection = SidebarModel::default();
     assert!(
         !projection
             .reconcile_fixture(owner, candidates, 1, false)
@@ -139,8 +139,8 @@ fn candidates(types: [InternedId; 2], first_cost: i32) -> Vec<Cameo> {
         .collect()
 }
 
-fn retained_history(owner: InternedId, types: [InternedId; 2]) -> SidebarProjectionState {
-    let mut projection = SidebarProjectionState::default();
+fn retained_history(owner: InternedId, types: [InternedId; 2]) -> SidebarModel {
+    let mut projection = SidebarModel::default();
     assert!(
         !projection
             .reconcile_fixture(owner, &candidates(types, 100), 3, false)
@@ -213,7 +213,7 @@ fn sw_sidebar_expanded_flag_survives_the_snapshot_envelope() {
         !committed
             .sidebar_order
             .expect("retained sidebar")
-            .sw_sidebar_expanded()
+            .sw_sidebar_expanded
     );
 }
 
@@ -241,6 +241,12 @@ fn a_loaded_game_opens_the_tab_it_was_saved_on() {
 
 #[test]
 fn sidebar_order_envelope_roundtrips_without_changing_simulation_hash() {
+    crate::test_fixture::on_game_stack(
+        sidebar_order_envelope_roundtrips_without_changing_simulation_hash_body,
+    );
+}
+
+fn sidebar_order_envelope_roundtrips_without_changing_simulation_hash_body() {
     let (sim, rules, owner, types) = fixture();
     let saved = retained_history(owner, types).saved_order().unwrap();
     let hash = sim.state_hash();
@@ -277,10 +283,16 @@ fn sidebar_order_envelope_roundtrips_without_changing_simulation_hash() {
 
 #[test]
 fn sidebar_order_prepares_and_commits_unsorted_history_without_reinserting_survivors() {
+    crate::test_fixture::on_game_stack(
+        sidebar_order_prepares_and_commits_unsorted_history_without_reinserting_survivors_body,
+    );
+}
+
+fn sidebar_order_prepares_and_commits_unsorted_history_without_reinserting_survivors_body() {
     let (sim, rules, owner, types) = fixture();
     let saved = retained_history(owner, types).saved_order().unwrap();
     let bytes = save(&sim, &rules, Some(&saved));
-    let mut outgoing = SidebarProjectionState::default();
+    let mut outgoing = SidebarModel::default();
     assert!(
         !outgoing
             .reconcile_fixture(owner, &candidates(types, 400), 3, false)
@@ -324,6 +336,10 @@ fn sidebar_order_prepares_and_commits_unsorted_history_without_reinserting_survi
 
 #[test]
 fn load_keeps_every_strip_order_and_shows_its_top_row() {
+    crate::test_fixture::on_game_stack(load_keeps_every_strip_order_and_shows_its_top_row_body);
+}
+
+fn load_keeps_every_strip_order_and_shows_its_top_row_body() {
     let (sim, rules, owner, candidates) = scrolling_fixture();
     let saved = scrolled_projection(owner, &candidates)
         .saved_order()
@@ -459,7 +475,7 @@ fn pending_requests_survive_the_save_transaction_with_reset_prediction() {
     let prepared = prepare(&bytes, &sim, &rules).expect("valid retained requests");
     let mut runtime = crate::sim::runtime::SimRuntime::from_simulation(Simulation::new());
     let committed = prepared.commit_into(&mut runtime);
-    let mut restored = SidebarProjectionState::default();
+    let mut restored = SidebarModel::default();
     restored.restore_order(committed.sidebar_order);
     assert_eq!(
         restored.cameo_request(types[0]),

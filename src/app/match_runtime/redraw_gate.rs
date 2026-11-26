@@ -40,9 +40,14 @@
 //! and no recovery line, which reads the wall clock, shows.
 
 use super::frame_pacer::{FRAME_BUCKET, SERVICE_WAKE};
-use crate::app::AppState;
+use crate::app::diagnostics::state::DiagnosticsState;
+use crate::app::frontend::state::FrontendState;
 use crate::app::input::precedence::ScreenPage;
+use crate::app::match_runtime::state::MatchState;
+use crate::app::persistence::PersistenceState;
 use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::renderer_state::RendererState;
+use crate::app::state::PlatformState;
 use crate::ui::game_screen::GameScreen;
 use crate::ui::pause_menu::InGameMenuState;
 use crate::util::time::{Duration, Instant};
@@ -124,33 +129,42 @@ impl PictureClock {
 /// in-game menu, exits and loads, a held mouse button (gadgets repeat on it)
 /// and a shake still decaying.
 pub(crate) fn still_frame(
-    state: &AppState,
+    platform: &PlatformState,
+    renderer: &RendererState,
+    diag: &DiagnosticsState,
+    frontend: &FrontendState,
+    match_state: &MatchState,
+    persistence: &PersistenceState,
     capture: bool,
     shake_px: Option<[i32; 2]>,
     clock: PictureClock,
 ) -> Option<StillFrame> {
-    let (modal, page) = crate::app::input::precedence::presented(state);
-    let presentation = &state.match_state.match_presentation;
-    let input = &state.match_state.input;
-    let simulation = state
-        .match_state
+    let (modal, page) = crate::app::input::precedence::presented(
+        platform,
+        renderer,
+        frontend,
+        match_state,
+        persistence,
+    );
+    let presentation = &match_state.match_presentation;
+    let input = &match_state.input;
+    let simulation = match_state
         .sim_runtime
         .runtime()
         .map(|runtime| &runtime.simulation);
     let still = !capture
         && modal.is_none()
-        && state.frontend.screen == GameScreen::InGame
-        && !network_picture_moves(state, simulation, clock)
-        && !state.match_state.match_diagnostics.is_replay_playback()
-        && !state
-            .match_state
+        && frontend.screen == GameScreen::InGame
+        && !network_picture_moves(match_state, simulation, clock)
+        && !match_state.match_diagnostics.is_replay_playback()
+        && !match_state
             .match_diagnostics
             .actor_presentation_observer_active()
-        && state.persistence.pending_load.is_none()
-        && state.frontend.quit_cascade.is_none()
-        && state.match_state.scenario_exit.is_none()
-        && state.match_state.scenario_outcome.is_none()
-        && !crate::app::App::house_outcome_wait_pending(state)
+        && persistence.pending_load.is_none()
+        && frontend.quit_cascade.is_none()
+        && match_state.scenario_exit.is_none()
+        && match_state.scenario_outcome.is_none()
+        && !crate::app::App::house_outcome_wait_pending(&match_state.sim_runtime)
         && !input.tactical_mouse.left_held()
         && !input.tactical_mouse.right_held()
         && !simulation.is_some_and(|sim| {
@@ -166,10 +180,10 @@ pub(crate) fn still_frame(
         .tooltips
         .active()
         .map(|tip| (tip.id, tip.x, tip.y));
-    let panel_due = state.renderer.performance_overlay.readings_due(clock.at);
+    let panel_due = renderer.performance_overlay.readings_due(clock.at);
     let fonts = crate::render::text_engine::fetched_fonts();
     match page {
-        ScreenPage::InGameShell(menu) if state.match_state.live_network.is_none() => {
+        ScreenPage::InGameShell(menu) if match_state.live_network.is_none() => {
             Some(StillFrame::Menu {
                 menu,
                 revision,
@@ -179,28 +193,29 @@ pub(crate) fn still_frame(
                     && presentation
                         .saved_game_browser
                         .as_ref()
-                        .is_some_and(|browser| {
-                            browser.description_edit.focused && browser.caret_blink_on()
-                        }),
+                        .is_some_and(|browser| browser.caret_visible()),
                 panel_due,
                 fonts,
             })
         }
         ScreenPage::Battlefield => {
             let detail = presentation.detail.borrow();
-            let moving = state.match_state.paused()
-                || !crate::app::input::camera::zoom_settled(state)
+            let moving = match_state.paused()
+                || !crate::app::input::camera::zoom_settled(&match_state.input)
                 || presentation
                     .radar_anim
                     .as_ref()
                     .is_some_and(|radar| radar.housing_moving())
-                || crate::app::radar_movie::has_pending(state)
+                || crate::app::radar_movie::has_pending(&match_state.match_presentation)
                 || presentation.chrono_screen.active()
                 || presentation.power_bar_anim.in_motion()
                 || presentation.message_list.revealing()
                 || detail.threshold_wraps()
-                || (state.use_software_cursor() && input.software_cursor_step_due())
-                || crate::app::presentation::super_timers::blink_due(state);
+                // Ares' FPS counter line shows each new sample's average.
+                || (presentation.ares_fps_counter
+                    && crate::app::state::active_rules(frontend, match_state).is_some_and(crate::rules::ruleset::RuleSet::ares))
+                || (crate::app::state::use_software_cursor(platform, renderer, frontend, match_state, persistence) && input.software_cursor_step_due())
+                || crate::app::presentation::super_timers::blink_due(diag, match_state);
             (!moving).then(|| StillFrame::Battlefield {
                 revision,
                 composite: presentation.tactical_composite.ticks(),
@@ -232,21 +247,28 @@ pub(crate) struct DrawLimits {
 
 /// The limits the picture just presented sets. `status_step` says it showed a
 /// new step of a status-line reveal.
-pub(crate) fn draw_limits(state: &AppState, status_step: bool) -> DrawLimits {
-    let (_, page) = crate::app::input::precedence::presented(state);
+pub(crate) fn draw_limits(
+    platform: &crate::app::PlatformState,
+    renderer: &crate::app::renderer_state::RendererState,
+    frontend: &crate::app::frontend::state::FrontendState,
+    match_state: &crate::app::match_runtime::state::MatchState,
+    persistence: &crate::app::persistence::PersistenceState,
+    status_step: bool,
+) -> DrawLimits {
+    let (_, page) = crate::app::input::precedence::presented(
+        platform,
+        renderer,
+        frontend,
+        match_state,
+        persistence,
+    );
     let picture_interval =
-        if page == ScreenPage::Battlefield && state.platform.capture_client_size.is_none() {
+        if page == ScreenPage::Battlefield && platform.capture_client_size.is_none() {
             screen_picture_interval(
-                &state.persistence.options_profile,
-                crate::app::input::camera::scrolling(&state.match_state.input),
-                state.platform.frame_pacer.draw_work(),
-                || {
-                    state
-                        .platform
-                        .window
-                        .current_monitor()?
-                        .refresh_rate_millihertz()
-                },
+                &persistence.options_profile,
+                crate::app::input::camera::scrolling(&match_state.input),
+                platform.frame_pacer.draw_work(),
+                || platform.window.current_monitor()?.refresh_rate_millihertz(),
             )
         } else {
             PICTURE_INTERVAL
@@ -254,8 +276,8 @@ pub(crate) fn draw_limits(state: &AppState, status_step: bool) -> DrawLimits {
     page_limits(
         page,
         status_step,
-        state.platform.hardware_cursor.on_cursor_plane(),
-        super::network_match::game_frame_ms(state),
+        platform.hardware_cursor.on_cursor_plane(),
+        super::network_match::game_frame_ms(platform, match_state),
         picture_interval,
     )
 }
@@ -322,18 +344,14 @@ fn is_menu(page: ScreenPage) -> bool {
 /// A network match's picture moves without a new frame while its last
 /// composite would move again or the recovery line shows.
 fn network_picture_moves(
-    state: &AppState,
+    match_state: &crate::app::match_runtime::state::MatchState,
     simulation: Option<&crate::sim::world::Simulation>,
     clock: PictureClock,
 ) -> bool {
-    let Some(live) = state.match_state.live_network.as_ref() else {
+    let Some(live) = match_state.live_network.as_ref() else {
         return false;
     };
-    state
-        .match_state
-        .match_presentation
-        .tactical_composite
-        .animated()
+    match_state.match_presentation.tactical_composite.animated()
         || simulation.is_some_and(|sim| {
             live.recovery_status(clock.wall_ms as u32, sim.session().binary_frame())
                 .is_some()

@@ -680,6 +680,11 @@ pub struct SpriteAtlas {
     /// health/frame and camera. Growth publishes it with the atlas transaction;
     /// map/theater/rules reload drops the atlas and its bounds together.
     building_type_bounds: HashMap<String, [i32; 4]>,
+    /// Upper-case names of every building animation (ActiveAnim, IdleAnim,
+    /// their variants, SHP turrets), bib and infantry type registered so
+    /// far: VERA's HD art (`render::hd_art`) redraws their frames as
+    /// well as building bodies'.
+    hd_images: HashSet<String>,
     /// Keys with nothing to draw: the SHP is missing or fails to decode, or
     /// the frame is empty. Remembered so a refresh never renders them again.
     unrenderable: HashSet<ShpSpriteKey>,
@@ -764,6 +769,7 @@ impl SpriteAtlas {
             active_anim_frame_counts: HashMap::new(),
             object_shp_frame_counts: HashMap::new(),
             building_type_bounds: HashMap::new(),
+            hd_images: HashSet::new(),
             unrenderable: HashSet::new(),
             covered_objects: HashMap::new(),
             covered_anim_remaps: HashSet::new(),
@@ -817,6 +823,30 @@ impl SpriteAtlas {
     /// A known empty image/rectangle remains `Some`, including its origin.
     pub(crate) fn building_type_bounds(&self, type_id: &str) -> Option<[i32; 4]> {
         self.building_type_bounds.get(type_id).copied()
+    }
+
+    /// VERA's HD art (`render::hd_art`): every resident frame with its
+    /// entry. Buildings, their animations and bibs, infantry, and every
+    /// other SHP the atlas holds (explosions, fire, smoke, projectiles); a
+    /// frame the pack has no art for simply stays native.
+    pub(crate) fn building_frames(&self) -> impl Iterator<Item = (&ShpSpriteKey, &ShpSpriteEntry)> {
+        self.entries.iter()
+    }
+
+    /// The RGBA bytes (256 entries) of every palette row, in row order:
+    /// `ShpSpriteEntry::source_palette` minus one indexes it.
+    pub(crate) fn palette_rows(&self) -> &[Vec<u8>] {
+        &self.palettes.colors
+    }
+
+    /// A cheap change signal for consumers that derive data from the
+    /// entries: grows whenever a refresh adds pages, entries or rows.
+    pub(crate) fn generation(&self) -> (usize, usize, usize) {
+        (
+            self.pages.len(),
+            self.entries.len(),
+            self.palettes.colors.len(),
+        )
     }
 
     /// Exact frame lookup; an absent frame is not substituted or wrapped.
@@ -1223,8 +1253,9 @@ fn entity_pairs<'a>(
 /// alone adds the scenario-start crate CellAnim remaps
 /// (`startup_crate_anim_remap_keys`), whose AnimObjects do not exist yet.
 pub(crate) struct EntityAtlasCoverage<'r> {
-    /// Deploy targets, pre-loaded in every house colour.
-    pub(crate) extra_buildings: Vec<&'r str>,
+    /// Deploy targets and Ares SHP water images, pre-loaded in every house
+    /// colour.
+    pub(crate) extra_types: Vec<&'r str>,
     /// Live AnimClass palette variants.
     pub(crate) anim_remap_keys: HashSet<AnimRemapKey>,
     /// Terrain tile animations, drawn from the theater ISO palette.
@@ -1239,8 +1270,10 @@ impl<'r> EntityAtlasCoverage<'r> {
         rules: Option<&'r RuleSet>,
         house_colors: &HouseColorMap,
     ) -> Self {
+        let mut extra_types = deployable_building_types(rules);
+        extra_types.extend(ares_shp_water_image_types(rules));
         Self {
-            extra_buildings: deployable_building_types(rules),
+            extra_types,
             anim_remap_keys: collect_anim_remap_base_keys(sim, house_colors),
             cell_drawer_type_ids: sim
                 .resolved_terrain()
@@ -1277,6 +1310,29 @@ pub(crate) fn deployable_building_types(rules: Option<&RuleSet>) -> Vec<&str> {
                 .any(|r| r.eq_ignore_ascii_case(&target_obj.id))
         {
             result.push(&target_obj.id);
+        }
+    }
+    result
+}
+
+/// SHP VehicleTypes another type names as its `WaterImage=` in a game Ares
+/// plays. `UnitClass_DrawSHP_WaterType` (hook `0x0073C5FC`) draws one the
+/// moment its owner enters water, so the atlas loads it before any object of
+/// that type exists; a voxel water image has no SHP to load.
+pub(crate) fn ares_shp_water_image_types(rules: Option<&RuleSet>) -> Vec<&str> {
+    let Some(rules) = rules.filter(|rules| rules.ares()) else {
+        return Vec::new();
+    };
+    let mut result: Vec<&str> = Vec::new();
+    for object in rules.all_objects() {
+        if let Some(water) = object.water_image().and_then(|name| rules.object(name))
+            && !rules
+                .art()
+                .resolve_metadata_entry(&water.id, &water.image)
+                .is_some_and(|art| art.voxel)
+            && !result.iter().any(|id| id.eq_ignore_ascii_case(&water.id))
+        {
+            result.push(&water.id);
         }
     }
     result
@@ -1912,11 +1968,21 @@ fn insert_object_keys(
                 }
             }
             // A `Turret=yes` SHP Unit draws its turret from the same SHP:
-            // thirty-two frames from `WalkFrames * 8`. The draw picks one from
-            // the turret heading, so all of them stay resident.
+            // thirty-two frames from `WalkFrames * 8`, or with Ares from
+            // `WalkFrames * Facings` (`UnitClass_DrawSHP_FacingsB`). The draw
+            // picks one from the turret heading, so all of them stay resident.
             if let Some(turret) = seq_set.and_then(|set| set.shp_vehicle_turret()) {
-                for slot in 0..turret.facings {
-                    insert(turret.start_frame.saturating_add(slot));
+                let start = match rules.filter(|rules| rules.ares()) {
+                    Some(rules) => rules
+                        .object(type_str)
+                        .and_then(|object| rules.unit_shp_read_state_of(object))
+                        .and_then(|art| art.ares_turret_start_frame()),
+                    None => Some(turret.start_frame),
+                };
+                if let Some(start) = start {
+                    for slot in 0..crate::rules::art_data::SHP_TURRET_FACING_FRAMES {
+                        insert(start.saturating_add(slot));
+                    }
                 }
             }
         }
@@ -1994,20 +2060,20 @@ fn insert_new_object_keys(
         .collect();
     let mut sources = HashMap::new();
     let mut frame_sets: HashMap<&str, Vec<u16>> = HashMap::new();
+    let water_images = ares_shp_water_image_types(rules);
     for (type_str, color_idx) in new_objects {
         let category = categories
             .get(type_str.as_str())
             .copied()
             .unwrap_or_else(|| {
-                if rules
+                use crate::rules::object_type::ObjectCategory;
+                match rules
                     .and_then(|rules| rules.object(type_str))
-                    .is_some_and(|object| {
-                        object.category == crate::rules::object_type::ObjectCategory::Infantry
-                    })
+                    .map(|object| object.category)
                 {
-                    EntityCategory::Infantry
-                } else {
-                    EntityCategory::Structure
+                    Some(ObjectCategory::Infantry) => EntityCategory::Infantry,
+                    Some(ObjectCategory::Vehicle) => EntityCategory::Unit,
+                    _ => EntityCategory::Structure,
                 }
             });
         let infantry_frames = if category == EntityCategory::Infantry {
@@ -2103,6 +2169,27 @@ fn insert_new_object_keys(
                     }
                 }
                 let shadow_start = raw_count / 2;
+                // An Ares water image is drawn with its owner's facing count
+                // and turret block (`UnitClass_DrawSHP_ChangeType1`,
+                // `FacingsA`/`FacingsB`), which its own blocks need not
+                // match: keep its whole body half resident.
+                if category == EntityCategory::Unit
+                    && water_images
+                        .iter()
+                        .any(|water| water.eq_ignore_ascii_case(type_str))
+                {
+                    for frame in 0..shadow_start {
+                        let key = ShpSpriteKey {
+                            palette_context: ShpPaletteContext::Legacy,
+                            type_id: type_str.as_str().into(),
+                            facing: 0,
+                            frame,
+                            house_color: *color_idx,
+                        };
+                        needed.insert(key.clone());
+                        body_keys.push(key);
+                    }
+                }
                 // Techno7064C2..7064CD adds half the physical SHP count
                 // to the selected body frame. Infantry51958A calls this same
                 // Techno draw; retain its companions too, including nonempty
@@ -2413,6 +2500,9 @@ pub(crate) fn prepare_sprite_atlas(
     // effects, so a building on the map at load gets the same frames as one
     // that appears later, and the effect keeps the presentation count.
     let mut building_anim_counts: HashMap<String, (u16, u16)> = HashMap::new();
+    let mut hd_images = previous_atlas
+        .map(|atlas| atlas.hd_images.clone())
+        .unwrap_or_default();
     if let Some(art_reg) = art {
         for (type_id, house_color) in &new_objects {
             let rules_image: String = rules
@@ -2490,6 +2580,7 @@ pub(crate) fn prepare_sprite_atlas(
                         source.found_name.clone(),
                     );
                     object_shp_frame_counts.insert(name.clone(), count);
+                    hd_images.insert(name.clone());
                     for frame in 0..count {
                         needed.insert(ShpSpriteKey {
                             palette_context: building_art_palette_context(entry),
@@ -2503,7 +2594,18 @@ pub(crate) fn prepare_sprite_atlas(
             }
         }
     }
+    for (type_id, _) in &new_objects {
+        if rules
+            .and_then(|rules| rules.object(type_id))
+            .is_some_and(|object| {
+                object.category == crate::rules::object_type::ObjectCategory::Infantry
+            })
+        {
+            hd_images.insert(type_id.to_ascii_uppercase());
+        }
+    }
     for (anim_type, (count, _)) in building_anim_counts {
+        hd_images.insert(anim_type.clone());
         active_anim_frame_counts.entry(anim_type).or_insert(count);
     }
 
@@ -2619,6 +2721,53 @@ pub(crate) fn prepare_sprite_atlas(
         }
     }
 
+    // Step 1c'': Firestorm's `[AudioVisual] WebbedInfantry=` image, every
+    // frame, for each infantry type with a `Struggle=` record: Firestorm 2.0
+    // `InfantryClass::Get_Image_Data` 0x004D9030 draws a struggling man from
+    // it (docs/ts-webs.md). Absent without webs.
+    if let Some(webbed) = rules.and_then(|rules| rules.general.webbed_infantry.as_deref()) {
+        let upper = webbed.to_ascii_uppercase();
+        for (type_id, color) in &new_objects {
+            let struggles = rules
+                .and_then(|rules| {
+                    rules.animation_sequence_in_category(
+                        crate::rules::object_type::ObjectCategory::Infantry,
+                        type_id,
+                    )
+                })
+                .and_then(|set| set.infantry_action(crate::rules::infantry_sequence::DO_STRUGGLE))
+                .is_some();
+            if !struggles {
+                continue;
+            }
+            let count = match object_shp_frame_counts.get(&upper) {
+                Some(&count) => count,
+                None => {
+                    let candidates =
+                        effect_anim_shp_candidates(webbed, art, theater_ext, theater_name);
+                    let Some((file, data)) = find_shp(asset_manager, &candidates) else {
+                        break;
+                    };
+                    let Ok(count) = ShpFile::frame_count_from_bytes(&data) else {
+                        break;
+                    };
+                    object_shp_frame_counts.insert(upper.clone(), count);
+                    shp_files.insert((ShpImageKind::Object, upper.clone()), file.to_string());
+                    count
+                }
+            };
+            for frame in 0..count {
+                needed.insert(ShpSpriteKey {
+                    palette_context: ShpPaletteContext::Legacy,
+                    type_id: upper.as_str().into(),
+                    facing: 0,
+                    frame,
+                    house_color: *color,
+                });
+            }
+        }
+    }
+
     // Step 1d: Pre-load world effect SHPs (warp animations, explosions, etc.)
     // once, at map load. Names come from rules.ini [General]
     // WarpIn=/WarpOut=/WarpAway= — NOT hardcoded. These use anim.pal (effect
@@ -2729,7 +2878,7 @@ pub(crate) fn prepare_sprite_atlas(
     let mut parachutes: Vec<&str> = Vec::new();
     if let Some(rules) = rules.filter(|_| previous_atlas.is_none()) {
         parachutes.extend(rules.general.parachute_shp.as_deref());
-        if crate::rules::NPATCH_ENABLED {
+        if rules.npatch() {
             parachutes.extend(rules.general.vehicle_parachute.as_deref());
         }
     }
@@ -3112,6 +3261,7 @@ pub(crate) fn prepare_sprite_atlas(
             active_anim_frame_counts,
             object_shp_frame_counts,
             building_type_bounds,
+            hd_images,
             shp_files,
             projectile_files,
             new_objects,
@@ -3327,6 +3477,7 @@ pub(crate) struct ShpAtlasUpload {
     active_anim_frame_counts: HashMap<String, u16>,
     object_shp_frame_counts: HashMap<String, u16>,
     building_type_bounds: HashMap<String, [i32; 4]>,
+    hd_images: HashSet<String>,
     shp_files: HashMap<(ShpImageKind, String), String>,
     projectile_files: HashMap<String, (String, u16)>,
     new_objects: HashSet<(String, HouseColorIndex)>,
@@ -3406,6 +3557,7 @@ impl ShpAtlasUpload {
             active_anim_frame_counts,
             object_shp_frame_counts,
             building_type_bounds,
+            hd_images,
             shp_files,
             projectile_files,
             new_objects,
@@ -3420,6 +3572,7 @@ impl ShpAtlasUpload {
         atlas.active_anim_frame_counts = active_anim_frame_counts;
         atlas.object_shp_frame_counts = object_shp_frame_counts;
         atlas.building_type_bounds = building_type_bounds;
+        atlas.hd_images = hd_images;
         atlas.shp_files = shp_files;
         atlas.projectile_files = projectile_files;
         for (type_id, color) in new_objects {

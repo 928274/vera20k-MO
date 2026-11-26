@@ -54,6 +54,11 @@ use common_body::techno_after_acquisition;
 use common_body::techno_common_post;
 use common_body::techno_common_steps;
 use common_body::unit_techno_bracket;
+pub(super) use common_body::{
+    allied_target_drops, behind_indicator_cell, behind_indicator_coord, combat_damage_heals,
+    house_heal_frame, house_heals, illegal_target_drop_frame, off_mission_clear_drops, stage_step,
+    target_reach_asks,
+};
 pub(crate) use foot_patrol::PatrolPost;
 mod mission_handlers;
 mod scan_batch;
@@ -411,6 +416,11 @@ impl Simulation {
         ctx: &mut ObjectAiCtx<'_>,
     ) -> ObjectAiOutcome {
         let mut outcome = ObjectAiOutcome::visited();
+        // BulletClass::AI opens with ObjectClass::AI, which Ares'
+        // `ObjectClass_Update_AlphaLight` (`0x005F3E70`, `10047730`) heads.
+        if rules.ares() {
+            self.update_alpha_shape(id, ObjectKind::Projectile, rules);
+        }
         // Ares hook 46670F (1001AC10), at the wait test (0x0046670F).
         if rules.ares()
             && let Some(bullet) = self.projectiles.get(id)
@@ -589,6 +599,7 @@ impl Simulation {
                 &request,
                 &mut ctx.effects,
             );
+            self.waves.return_damage_cells(request);
         }
         let context =
             self.wave_update_context(self.waves.get(id).expect("represented Wave"), rules);
@@ -609,6 +620,7 @@ impl Simulation {
                 &request,
                 &mut ctx.effects,
             );
+            self.waves.return_damage_cells(request);
         }
         if !result.alive {
             let retired = self.retire_non_entity_object(
@@ -694,7 +706,11 @@ impl Simulation {
             }
             Some(ObjectKind::Terrain) => {
                 // TerrainClass::AI @ 0x0071C730 calls ObjectClass::AI first
-                // (`0x0071C738`).
+                // (`0x0071C738`), whose entry Ares hooks
+                // (`ObjectClass_Update_AlphaLight`).
+                if rules.ares() {
+                    self.update_alpha_shape(id, ObjectKind::Terrain, rules);
+                }
                 self.object_ai_sounds(id, rules, &mut ctx.effects);
                 if let Err(error) = crate::sim::terrain_spawn::tick_terrain_object_ai(
                     self,
