@@ -588,11 +588,15 @@ fn disable_parallel_ai_queues_serializes_war_factory_production() {
 /// releases the slot.
 #[test]
 fn parallel_ai_queues_gate_and_category_forbid_control_a_second_factory() {
+    // Upstream's later `serial_ai_queues_act()` joins Ares' serial mode to an
+    // Ares game (`ImmuneToAbduction=` marks one); MO's precedence assertion
+    // needs that gate set, otherwise the Phobos chain is simply inert.
     let (mut f, weap_1, weap_2) = ai_limit_fixture(
         "\n[GlobalControls]\nAllowParallelAIQueues=no\nForbidParallelAIQueues.Vehicle=yes",
-        "",
+        "ImmuneToAbduction=yes",
     );
     assert!(!f.rules.parallel_ai_queues().allows_parallel());
+    assert!(f.rules.serial_ai_queues_act());
     ai_limit_visit(&mut f, weap_1);
     ai_limit_visit(&mut f, weap_2);
     assert!(

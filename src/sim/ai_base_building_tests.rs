@@ -1002,7 +1002,7 @@ fn ares_power_plants_draw_uniformly_by_default() {
     let (rules, mut sim, owner) = ares_power_plant_scene(false, false);
     let radar = rules.object("RADAR").expect("consumer type");
     for (answer, expected) in [(0, "PLANT"), (1, "UPGRADE")] {
-        sim.scenario_rng = SimRng::answering(0, 1, answer);
+        *sim.scenario_rng = SimRng::answering(0, 1, answer);
         let mut expected_rng = sim.scenario_rng.clone();
         expected_rng.next_range_i32_inclusive(0, 1);
         assert_eq!(
@@ -1025,7 +1025,7 @@ fn ares_power_plants_draw_uniformly_by_default() {
 fn the_aggressive_power_upgrades_key_prefers_an_upgrade() {
     let _ares = crate::rules::ares_switch::read_ares_way(true);
     let (rules, mut sim, owner) = ares_power_plant_scene(true, false);
-    sim.scenario_rng = SimRng::answering(0, 1, 0);
+    *sim.scenario_rng = SimRng::answering(0, 1, 0);
     let mut expected_rng = sim.scenario_rng.clone();
     expected_rng.next_range_i32_inclusive(0, 1);
     let radar = rules.object("RADAR").expect("consumer type");

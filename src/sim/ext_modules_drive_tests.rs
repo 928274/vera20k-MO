@@ -193,7 +193,7 @@ fn visible_differs_between_the_owner_and_an_unscouted_house() {
     install(
         &mut scene,
         ModuleSource::Map,
-        &once_module(&(queries.concat() + &find_calls(&[1, 1, 1]))),
+        &once_module(&(queries.concat() + find_calls(&[1, 1, 1]).as_str())),
     );
     scene.tick();
     assert_eq!(scene.sim().ext_modules().status()[0].1, None);
@@ -267,7 +267,7 @@ fn engage_answers_for_the_viewpoint_shooter() {
     install(
         &mut scene,
         ModuleSource::Map,
-        &once_module(&(queries.concat() + &find_calls(&[2, 1, 1]) + &direct)),
+        &once_module(&(queries.concat() + find_calls(&[2, 1, 1]).as_str() + direct.as_str())),
     );
     scene.tick();
     assert_eq!(scene.sim().ext_modules().status()[0].1, None);

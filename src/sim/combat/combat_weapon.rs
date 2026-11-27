@@ -1896,6 +1896,7 @@ mod tests {
             land_type: LandType::Clear.as_index(),
             tile_in_water_set: false,
             bridge_flag: false,
+            webbable: false,
         };
         for (ammo, expected) in [(2, 0), (1, 1), (0, 1)] {
             let attacker = AttackerFacts {
@@ -1928,6 +1929,7 @@ mod tests {
             land_type: LandType::Clear.as_index(),
             tile_in_water_set: false,
             bridge_flag: false,
+            webbable: false,
         };
         let weapon = |index: i32| match index {
             0 => rules.weapon("CANNON"),

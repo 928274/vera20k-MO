@@ -4223,7 +4223,8 @@ fn held_build_limit_two_building_accepts_a_second_queued_copy() {
         "GAPOWR",
         &mut crate::sim::world::FrameEffects::default(),
         false,
-    ));
+    )
+    .is_ok());
     let type_id = sim.interner.get("GAPOWR").unwrap();
     assert_eq!(
         sim.houses[&owner]
@@ -4256,7 +4257,8 @@ fn held_build_limit_two_building_accepts_a_second_queued_copy() {
         "GAPOWR",
         &mut crate::sim::world::FrameEffects::default(),
         false,
-    ));
+    )
+    .is_ok());
     assert_eq!(
         sim.production
             .factories()
