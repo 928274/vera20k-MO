@@ -402,9 +402,6 @@ impl App {
             crate::render::locomotor_visual::set_high_terrain_building_lift(
                 config.graphics.high_terrain_building_lift,
             );
-            crate::render::locomotor_visual::set_smooth_slope_z(
-                config.graphics.smooth_slope_z,
-            );
         }
         let startup_files = StartupFiles {
             config_file: GameConfig::path(),

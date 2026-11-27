@@ -238,10 +238,6 @@ pub struct GraphicsConfig {
     /// their tile row (`locomotor_visual::building_terrain_correction`). Off
     /// by default: the original game draws them 1-2 px lower.
     pub high_terrain_building_lift: bool,
-    /// VERA presentation option: converge a grounded unit's drawn height across
-    /// a ramp-cell step instead of snapping it (`drawn_z_leptons`). On by
-    /// default; the simulation coordinate is never changed.
-    pub smooth_slope_z: bool,
 }
 
 impl Default for GraphicsConfig {
@@ -250,7 +246,6 @@ impl Default for GraphicsConfig {
             extra_animations: true,
             translucent_fog: false,
             high_terrain_building_lift: false,
-            smooth_slope_z: true,
         }
     }
 }
@@ -481,9 +476,6 @@ impl GameConfig {
                 }
                 ("graphics", "high_terrain_building_lift") => {
                     parse_bool(value).map(|on| graphics.high_terrain_building_lift = on)
-                }
-                ("graphics", "smooth_slope_z") => {
-                    parse_bool(value).map(|on| graphics.smooth_slope_z = on)
                 }
                 ("gameplay", "input_delay_ticks") => {
                     parse_u32(value).map(|ticks| gameplay.input_delay_ticks = ticks)
@@ -1073,18 +1065,6 @@ extra_animations = false
         )
         .unwrap();
         assert!(config.graphics.high_terrain_building_lift);
-    }
-
-    #[test]
-    fn smooth_slope_z_defaults_on_and_is_an_explicit_graphics_option() {
-        let defaults =
-            GameConfig::parse("[paths]\nra2_dir = 'retail'\n").expect("minimal config loads");
-        assert!(defaults.graphics.smooth_slope_z);
-        let off = GameConfig::parse(
-            "[paths]\nra2_dir = 'retail'\n[graphics]\nsmooth_slope_z = false\n",
-        )
-        .expect("the option parses");
-        assert!(!off.graphics.smooth_slope_z);
     }
 
     #[test]
