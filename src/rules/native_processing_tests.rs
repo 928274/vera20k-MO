@@ -4706,6 +4706,7 @@ fn cold_start_and_process_bind_all_238_custom_armors_identically() {
         .bits(),
         "Versus.<custom armor> still reaches the last custom index"
     );
+}
 
 /// Original RA2 stores the 36 moved type references (incl. Parachute) under
 /// [AudioVisual]; YR moved them to [General]. The RA2 launch profile must read
