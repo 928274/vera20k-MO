@@ -37,6 +37,7 @@ use crate::app::match_runtime::state::MatchState;
 use crate::app::persistence::PersistenceState;
 use crate::app::process_assets::ProcessAssets;
 use crate::app::renderer_state::RendererState;
+use crate::assets::asset_manager::MediaArchiveMode;
 use crate::util::ares_launch::AresSetting;
 use crate::util::config::PathsConfig;
 use crate::util::file_system;
@@ -218,6 +219,7 @@ impl Mods {
     pub(crate) fn select_resources(
         &mut self,
         base: &IniRootConfig,
+        media_mode: MediaArchiveMode,
         setting: AresSetting,
         kratos: crate::util::kratos_launch::KratosSetting,
     ) -> (
@@ -228,6 +230,7 @@ impl Mods {
         match resources_for(
             self.active.as_ref(),
             base,
+            media_mode,
             setting,
             kratos,
             &self.ra2_dir,
@@ -444,6 +447,7 @@ fn base_resources(base: &IniRootConfig, ra2_dir: &Path) -> ResourceConfig {
 pub(crate) fn resources_for(
     active: Option<&ActiveMod>,
     base: &IniRootConfig,
+    media_mode: MediaArchiveMode,
     setting: AresSetting,
     kratos: crate::util::kratos_launch::KratosSetting,
     ra2_dir: &Path,
@@ -456,10 +460,13 @@ pub(crate) fn resources_for(
     String,
 > {
     let resources = match active {
-        Some(active) => {
-            crate::assets::asset_manager::mod_resources(&active.dir, &active.definition, base)
-                .map_err(|error| format!("{}: {error}", active.title))?
-        }
+        Some(active) => crate::assets::asset_manager::mod_resources_for_media(
+            &active.dir,
+            &active.definition,
+            base,
+            media_mode,
+        )
+        .map_err(|error| format!("{}: {error}", active.title))?,
         None => base_resources(base, ra2_dir),
     };
     let setting = resources
@@ -1240,6 +1247,7 @@ mod tests {
         let mut startup = begin(&config.paths, None, false);
         let (selected, ares, _) = startup.select_resources(
             &config.ini,
+            MediaArchiveMode::STOCK_DIGITAL,
             AresSetting::Auto,
             crate::util::kratos_launch::KratosSetting::Auto,
         );
@@ -1351,6 +1359,7 @@ mod tests {
         let mut selected = begin(&paths, None, false);
         let (resources, setting, _) = selected.select_resources(
             &base,
+            MediaArchiveMode::STOCK_DIGITAL,
             AresSetting::Off,
             crate::util::kratos_launch::KratosSetting::Auto,
         );
@@ -1369,6 +1378,7 @@ mod tests {
         let (resources, setting, _) = resources_for(
             selected.as_ref(),
             &base,
+            MediaArchiveMode::STOCK_DIGITAL,
             AresSetting::Auto,
             crate::util::kratos_launch::KratosSetting::Auto,
             &paths.ra2_dir,
@@ -1383,6 +1393,7 @@ mod tests {
         assert_eq!(
             original.select_resources(
                 &base,
+                MediaArchiveMode::STOCK_DIGITAL,
                 AresSetting::Auto,
                 crate::util::kratos_launch::KratosSetting::Auto
             ),
@@ -1398,6 +1409,7 @@ mod tests {
             resources_for(
                 selected.as_ref(),
                 &base,
+                MediaArchiveMode::STOCK_DIGITAL,
                 AresSetting::Auto,
                 crate::util::kratos_launch::KratosSetting::Auto,
                 &paths.ra2_dir,
