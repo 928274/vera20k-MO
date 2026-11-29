@@ -1705,20 +1705,20 @@ mod tests {
         };
         for owned in [true, false] {
             assert_eq!(
-                visual_character(0, 0, 1, false, false, owned, true, screen(true)),
+                visual_character(0, 0, 1, false, false, owned, true, true, screen(true)),
                 0,
                 "a decloaked (state-0) unit is opaque even under a sensor grid (owned={owned})"
             );
         }
         for state in [1, 3] {
             assert_eq!(
-                visual_character(state, 0, 1, false, false, false, true, screen(true)),
+                visual_character(state, 0, 1, false, false, false, true, true, screen(true)),
                 0,
                 "state {state} at progress 0 is opaque (the CloakingSpeed window)"
             );
         }
         assert_eq!(
-            visual_character(2, 0, 1, false, false, false, true, screen(true)),
+            visual_character(2, 0, 1, false, false, false, true, true, screen(true)),
             3,
             "a fully cloaked sensed unit keeps its 50% ghost"
         );
@@ -1758,6 +1758,7 @@ mod tests {
                 false,
                 false,
                 false,
+                true,
                 true,
                 screen(true),
             )

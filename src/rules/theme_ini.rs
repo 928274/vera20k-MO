@@ -313,7 +313,7 @@ mod tests {
             side_name: None,
             available: false,
         }];
-        scan_catalog_availability(&mut entries, &assets);
+        scan_catalog_availability(&mut entries, &assets, &mut Default::default());
         assert!(
             entries[0].available,
             "an AUD-only MO track must be selectable by Theme AI"

@@ -4130,7 +4130,7 @@ mod tests {
         });
 
         assert_eq!(
-            unit_render_slope_state(None, None, &record, 0, EntityDrawBand::Ground, [0.0; 2], true),
+            unit_render_slope_state(None, &record, 0, EntityDrawBand::Ground, [0.0; 2], true),
             UnitRenderSlopeState::Transition {
                 from_slope: 0,
                 to_slope: 3,
@@ -4140,7 +4140,7 @@ mod tests {
             "a tilting type keeps the locomotor's transition"
         );
         let level =
-            unit_render_slope_state(None, None, &record, 0, EntityDrawBand::Ground, [0.0; 2], false);
+            unit_render_slope_state(None, &record, 0, EntityDrawBand::Ground, [0.0; 2], false);
         assert_eq!(
             level,
             UnitRenderSlopeState::Stable(0),
@@ -4344,9 +4344,6 @@ mod tests {
         assert_eq!(
             unit_render_slope_state(
                 Some(&terrain),
-                Some(&crate::map::resolved_terrain::NativeCellQuery::isolated(
-                    &terrain
-                )),
                 &record,
                 0,
                 EntityDrawBand::Ground,

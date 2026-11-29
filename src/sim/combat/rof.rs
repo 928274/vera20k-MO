@@ -337,6 +337,7 @@ mod tests {
         let weapon = WeaponType::from_ini_section("GUN", ini.section("GUN").unwrap());
         let rof = |range: PartialIntPair| {
             let query = RofQuery {
+                npatch: false,
                 building_ammo: None,
                 weapon: Some(&weapon),
                 live: LiveParticles::default(),
@@ -619,6 +620,7 @@ mod npatch_tests {
             house_rof: NativeF64Bits::ONE,
             ae_rof: 1.0,
             attached_rof: None,
+            rof_random_delay: None,
             rof_ability: ability,
             veteran_rof: 0.8,
             occupants: None,

@@ -1443,6 +1443,7 @@ mod tests {
         let (resources, setting, _) = resources_for(
             None,
             &base,
+            MediaArchiveMode::STOCK_DIGITAL,
             AresSetting::Auto,
             crate::util::kratos_launch::KratosSetting::Auto,
             dir.path(),
@@ -1460,6 +1461,7 @@ mod tests {
             resources_for(
                 None,
                 &base,
+                MediaArchiveMode::STOCK_DIGITAL,
                 AresSetting::Auto,
                 crate::util::kratos_launch::KratosSetting::Auto,
                 stock.path(),
