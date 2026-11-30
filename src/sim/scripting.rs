@@ -123,6 +123,22 @@ pub struct BulletHit {
     pub impact: (i32, i32, i32),
 }
 
+/// MO hook: the combat receiver's per-shot script event. One per shot, not
+/// per cluster: the DynamicPatcher scripts poll their own bullets leaving
+/// the active array, which is this same "the shot went off" moment.
+pub(crate) fn record_bullet_hit(
+    world: &mut crate::sim::world::Simulation,
+    detonation: &crate::sim::projectile::ProjectileDetonation,
+) {
+    if let Some(projectile) = detonation.payload.projectile_type() {
+        world.script_bullet_hits.push(BulletHit {
+            owner: detonation.source_id,
+            projectile,
+            impact: (detonation.impact.x, detonation.impact.y, detonation.impact.z),
+        });
+    }
+}
+
 /// A script's per-entity state. Opaque bytes: stage 0 native scripts choose
 /// their own encoding, stage 2 WASM modules own theirs. The host only promises
 /// byte-for-byte persistence and deterministic iteration order.

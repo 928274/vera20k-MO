@@ -4593,18 +4593,7 @@ pub(crate) fn commit_projectile_detonations_inline(
             .payload
             .projectile_type()
             .and_then(|projectile| world.interner.projectile_type(projectile, rules));
-        // One script event per shot, not per cluster: the DynamicPatcher
-        // scripts poll their own bullets leaving the active array, which is
-        // this same "the shot went off" moment.
-        if let Some(projectile) = detonation.payload.projectile_type() {
-            world
-                .script_bullet_hits
-                .push(crate::sim::scripting::BulletHit {
-                    owner: detonation.source_id,
-                    projectile,
-                    impact: (detonation.impact.x, detonation.impact.y, detonation.impact.z),
-                });
-        }
+        crate::sim::scripting::record_bullet_hit(world, detonation);
         // A death weapon and a Phobos instant AttachEffect shot both skip the
         // BulletClass cluster loop and its draws.
         let single_detonation = matches!(
