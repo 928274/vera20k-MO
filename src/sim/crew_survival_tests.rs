@@ -2824,3 +2824,142 @@ fn ares_fatal_aircraft_parachutes_crew_and_honors_explicit_no_crash() {
         "Crashable=no skips the falling wreck and reaches UnInit now"
     );
 }
+
+/// MO fix regression: the Ares `100464C0` positive-chance escape skips
+/// gamemd's passenger `Can_Enter_Cell` gate (`0x00737FE3..0x0073802E`), so
+/// a transport killed over water left its Foot passengers standing on water.
+/// The zone gate (`0x0082A594`) now refuses their unlimbo and the death arm
+/// takes them, as the native no-Ares escape does.
+#[test]
+fn ares_passenger_escape_over_water_dies_rather_than_standing_on_it() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    use crate::sim::passenger::{BoardingArm, board_passenger};
+    let (mut sim, rules, overlays) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[Countries]\n0=Americans\n1=Russians\n\
+         [Sides]\nGDI=Americans\nNod=Russians\n\
+         [Americans]\nSide=GDI\n[Russians]\nSide=Nod\n\
+         [General]\nAlliedCrew=CREW\n\
+         [InfantryTypes]\n2=CREW\n3=RIDER\n\
+         [CREW]\nStrength=100\nSpeedType=Foot\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
+         [RIDER]\nStrength=100\nSpeedType=Foot\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
+         [VehicleTypes]\n0=HULL\n\
+         [HULL]\nStrength=300\nPassengers=2\n\
+         Survivor.PilotChance=0\nSurvivor.PassengerChance=100\n\
+         [Warheads]\n0=ESCAPEWH\n[ESCAPEWH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+    );
+    for (name, side) in [("Americans", 0), ("Russians", 1)] {
+        let owner = sim.interner.intern(name);
+        sim.houses
+            .register(HouseState::new(owner, side, None, false, 0, 10));
+    }
+    let hull = spawn(&mut sim, &rules, "HULL", "Russians", 16, 15);
+    let rider = spawn(&mut sim, &rules, "RIDER", "Americans", 17, 15);
+    assert!(board_passenger(
+        &mut sim,
+        &rules,
+        rider,
+        hull,
+        BoardingArm::InfantryTransport,
+        Some(&overlays),
+        &mut Default::default()
+    ));
+    // Drown the whole map: every cell the ±128 escape offset can reach is
+    // water, so a zone-gated placement has nowhere to stand. Install a fresh
+    // grid so a death-chain RecalcAttributes has no tile catalog to restore
+    // the cells to clear land.
+    let cells: Vec<_> = sim
+        .resolved_terrain
+        .as_ref()
+        .unwrap()
+        .cells()
+        .iter()
+        .cloned()
+        .map(|mut cell| {
+            cell.zone_type = crate::map::resolved_terrain::zone_class::WATER;
+            cell.land_type = crate::sim::pathfinding::passability::LandType::Water.as_index();
+            cell.base_land_type = cell.land_type;
+            cell
+        })
+        .collect();
+    sim.install_resolved_terrain_for_new_map(
+        crate::map::resolved_terrain::ResolvedTerrainGrid::from_cells(33, 33, cells),
+    );
+    assert!(rules.ares(), "the Ares escape arm must be the one under test");
+    let warhead = sim.interner.intern("ESCAPEWH");
+    let hit = EntityDamageEvent::direct_receiver(
+        hull,
+        100_000,
+        0,
+        RAD_NO_ATTACKER,
+        None,
+        warhead,
+        ReceiverCallFlags {
+            ignore_defenses: false,
+            arg6: true,
+        },
+    );
+    sim.commit_noncombat_aoe_hits(&rules, Some(&overlays), &[hit], &mut Default::default());
+    let passenger = sim.entities().get(rider);
+    assert!(
+        sim.substrate.pending_delete.contains_object(&rider)
+            || passenger.is_none_or(|rider| !rider.is_object_alive()),
+        "the surviving passenger dies over water instead of standing on it"
+    );
+}
+
+/// The same escape over land still places the passenger: only the cells the
+/// survivor's zone cannot pass refuse the unlimbo, so a shore-side kill is
+/// unaffected by the water gate.
+#[test]
+fn ares_passenger_escape_over_land_still_places_the_passenger() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    use crate::sim::passenger::{BoardingArm, board_passenger};
+    let (mut sim, rules, overlays) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[Countries]\n0=Americans\n1=Russians\n\
+         [Sides]\nGDI=Americans\nNod=Russians\n\
+         [Americans]\nSide=GDI\n[Russians]\nSide=Nod\n\
+         [General]\nAlliedCrew=CREW\n\
+         [InfantryTypes]\n2=CREW\n3=RIDER\n\
+         [CREW]\nStrength=100\nSpeedType=Foot\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
+         [RIDER]\nStrength=100\nSpeedType=Foot\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
+         [VehicleTypes]\n0=HULL\n\
+         [HULL]\nStrength=300\nPassengers=2\n\
+         Survivor.PilotChance=0\nSurvivor.PassengerChance=100\n\
+         [Warheads]\n0=ESCAPEWH\n[ESCAPEWH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+    );
+    for (name, side) in [("Americans", 0), ("Russians", 1)] {
+        let owner = sim.interner.intern(name);
+        sim.houses
+            .register(HouseState::new(owner, side, None, false, 0, 10));
+    }
+    let hull = spawn(&mut sim, &rules, "HULL", "Russians", 16, 15);
+    let rider = spawn(&mut sim, &rules, "RIDER", "Americans", 17, 15);
+    assert!(board_passenger(
+        &mut sim,
+        &rules,
+        rider,
+        hull,
+        BoardingArm::InfantryTransport,
+        Some(&overlays),
+        &mut Default::default()
+    ));
+    // The escape area stays clear ground: the ±128 offset from the cell
+    // centre lands on a neighbour the survivor's Normal zone can pass.
+    let warhead = sim.interner.intern("ESCAPEWH");
+    let hit = EntityDamageEvent::direct_receiver(
+        hull,
+        100_000,
+        0,
+        RAD_NO_ATTACKER,
+        None,
+        warhead,
+        ReceiverCallFlags {
+            ignore_defenses: false,
+            arg6: true,
+        },
+    );
+    sim.commit_noncombat_aoe_hits(&rules, Some(&overlays), &[hit], &mut Default::default());
+    let passenger = sim.entities().get(rider).expect("escaped");
+    assert!(passenger.is_object_alive() && !passenger.lifecycle.in_limbo());
+    assert!(passenger.passenger_role().inside_transport().is_none());
+}

@@ -83,6 +83,34 @@ impl Simulation {
         let cell = NativeCellIdentity::Real(index);
         let query = NativeCellQuery::canonical(terrain);
         let on_bridge = query.flags(cell) & 0x100 != 0;
+        // MO fix: Ares's positive-chance escape rolls its dice without
+        // gamemd's own passenger gate (the passenger's `Can_Enter_Cell`,
+        // `0x00737FE3..0x0073802E`, which refuses water to a Foot and takes
+        // the passenger along), and Ares 0.2's `EjectSurvivor` (`10044690`)
+        // only dies on a `Put` failure its `PlaceInfantryInCell` chain never
+        // triggers on flat water, so a transport killed over water left its
+        // surviving passengers standing on the water (reported on the
+        // AmphibiousDestroyer carriers; the `Put` gate is the native
+        // no-Ares semantics). The escape keeps its native chain but refuses
+        // the unlimbo when the survivor's `MovementZone` cannot pass the
+        // cell (matrix `0x0082A594`): the caller's death arm takes it, as
+        // gamemd's escape does. A bridge deck stays outside the gate, like
+        // the native bridge arms.
+        let survivor_zone = self
+            .substrate
+            .entities
+            .get(id)
+            .and_then(|entity| self.entity_object_type(entity, rules))
+            .map(|object| object.movement_zone);
+        if let Some(zone) = survivor_zone
+            && !on_bridge
+            && !crate::sim::pathfinding::passability::is_passable_for_zone(
+                terrain.cells()[index].zone_type,
+                zone,
+            )
+        {
+            return false;
+        }
         let retained = query.coord(cell);
         let Some((_, _, ground)) = crate::sim::cell_kernel::native_cell_own_coords(cell, &query)
         else {
