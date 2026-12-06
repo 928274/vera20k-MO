@@ -301,3 +301,33 @@ fn production_laser_pixels_match_original_software_surface() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// MO regression: weapons that set only LaserInnerColor (NeonwaspCutter is
+/// one) leave `outer` None, and the high-detail `outer.is_none()` arm used
+/// to drop the whole beam. The centre line must still draw.
+#[test]
+fn an_inner_only_laser_keeps_its_centre_line_at_high_detail() {
+    let beam = LaserDraw {
+        from: ProjectileCoord::new(0, 0, 0),
+        to: ProjectileCoord::new(256, 0, 0),
+        z_adjust: 0,
+        width: 0,
+        supported: false,
+        color: LaserDrawColor::Explicit {
+            inner: [92, 235, 175],
+            outer: None,
+        },
+        age: 0,
+        duration: 14,
+        fade_start: NativeF32Bits::ONE,
+        fade_end: NativeF32Bits::POSITIVE_ZERO,
+    };
+    let mut high = Vec::new();
+    beam.lines([0, 0], true, |line| high.push(line));
+    assert_eq!(high.len(), 1, "the inner-only beam keeps its centre line");
+    assert_eq!(high[0].blend, SurfaceLineBlend::Add([92, 235, 175]));
+    let mut low = Vec::new();
+    beam.lines([0, 0], false, |line| low.push(line));
+    assert_eq!(low.len(), 1, "low detail is unchanged");
+    assert_eq!((high[0].from, high[0].to), (low[0].from, low[0].to));
+}

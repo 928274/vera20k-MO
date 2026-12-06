@@ -150,6 +150,13 @@ impl LaserDraw {
                 // retail object fires them; house-colour lasers take the
                 // Special arm (0x005509F0), and this stock DiskLaser's
                 // outer color is the nonzero 80/0/88.
+                //
+                // MO breaks that premise: plenty of its weapons set only
+                // LaserInnerColor (the WASP's NeonwaspCutter is one), so this
+                // arm is live in every match. The unported AA branches only add
+                // per-channel masks and interpolated Z; drawing the centre line
+                // keeps the beam visible instead of dropping it whole.
+                line(from, to, inner);
                 return;
             }
             // General detail0 draws center/A/B without fade; detail!=0
