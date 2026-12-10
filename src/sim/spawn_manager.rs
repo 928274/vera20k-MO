@@ -1516,10 +1516,41 @@ impl SpawnHost for WorldSpawn<'_, '_> {
                 let (rx, ry) = adjacent_cell(owner.position.rx(), owner.position.ry(), direction);
                 Some(crate::sim::components::NavTargetRef::cell(rx, ry))
             }
-            // The NavCom is the owner itself, so the child heads for the
-            // owner's vt+0x4C: a moving carrier's destination, a standing
-            // one's center.
-            SpawnDestination::Owner => Some(TargetKind::Entity(self.owner_id).into()),
+            // `Assign_Destination(owner, 1)` would hand an airborne owner to
+            // `AircraftClass::Assign_Destination` (@0x0041AA80), whose
+            // `IsHighFlying` (vt+0x54) gate clears the returning child's
+            // NavCom. Ares' SpawnManagerClass_Update_SpawnHigh
+            // (`0x006B783B`, Ares.dll `10049CC0`) instead asks the owner's
+            // `GetHeight` (vt+0x1C8, `0x005F5F40`); while it is airborne it
+            // hands the child the owner's `GetCell` (vt+0x1BC), that is a
+            // Cell destination rather than the owner object. A grounded
+            // carrier keeps the native object destination.
+            SpawnDestination::Owner => {
+                let owner_cell = if rules.ares() {
+                    self.sim
+                        .substrate
+                        .entities
+                        .get(self.owner_id)
+                        .filter(|owner| {
+                            crate::sim::movement::air_movement::current_fly_height(
+                                owner,
+                                self.sim.resolved_terrain.as_ref(),
+                            ) > 0
+                        })
+                        .map(|owner| {
+                            crate::sim::components::NavTargetRef::cell(
+                                owner.position.rx(),
+                                owner.position.ry(),
+                            )
+                        })
+                } else {
+                    None
+                };
+                Some(
+                    owner_cell
+                        .unwrap_or_else(|| TargetKind::Entity(self.owner_id).into()),
+                )
+            }
         };
         self.sim
             .assign_aircraft_destination(child, destination, rules, self.context.effects());

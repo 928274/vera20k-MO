@@ -3103,3 +3103,381 @@ fn ares_own_detach_all_keeps_the_docked_missile() {
             .object_alive()
     );
 }
+
+/// The MO Quetzal (`QUETZ`, a hovering Jumpjet vehicle carrier) and its drone
+/// (`SEEKERD`, a Fighter/Landable aircraft with `Ammo=1`), with the core keys
+/// of the real `rulesmo.ini` sections.
+fn hovering_carrier_rules() -> RuleSet {
+    let text = "\
+[General]
+CurleyShuffle=no
+
+[Clear]
+Foot=100%
+Track=100%
+Wheel=100%
+Float=0%
+Hover=100%
+Amphibious=100%
+FloatBeach=100%
+
+[VehicleTypes]
+0=QUETZ
+
+[AircraftTypes]
+0=SEEKERD
+
+[BuildingTypes]
+0=TARGET
+
+[QUETZ]
+Name=Quetzal
+Strength=510
+Armor=heavy
+Speed=18
+Sight=20
+SpeedType=Hover
+BalloonHover=yes
+MovementZone=Fly
+JumpjetSpeed=18
+JumpjetClimb=24
+JumpJetAccel=12
+JumpjetTurnRate=6
+JumpjetHeight=750
+HoverAttack=yes
+CanPassiveAquire=no
+OpportunityFire=yes
+Primary=SeekerLauncher
+Spawns=SEEKERD
+SpawnsNumber=1
+SpawnRegenRate=250
+SpawnReloadRate=50
+NoSpawnAlt=no
+Locomotor={92612C46-F71F-11d1-AC9F-006008055BB5}
+
+[SEEKERD]
+Name=Quetzal Eyes
+Strength=200
+Armor=light
+Speed=25
+Sight=0
+FlightLevel=825
+Fighter=yes
+Spawned=yes
+Landable=yes
+Ammo=1
+Primary=SeekerBomb
+MovementZone=Fly
+GuardRange=30
+Locomotor={4A582746-9839-11d1-B709-00A024DDAFD1}
+
+[TARGET]
+Name=Target
+Strength=5000
+Armor=heavy
+Foundation=1x1
+
+[SeekerLauncher]
+Damage=1
+ROF=150
+Range=12
+Spawner=yes
+Projectile=InvisibleQuetz
+MinimumRange=0.5
+Speed=10
+Warhead=Special
+OmniFire=yes
+
+[SeekerBomb]
+Damage=200
+ROF=50
+Range=4
+Projectile=SeekerBombP
+Speed=20
+Warhead=Special
+
+; The real rulesmo.ini [SeekerBombP]: a visible SHP projectile, unlike the
+; `Invisible` projectile an earlier fixture used. `Image=SEEKP` names the
+; artmo.ini [SEEKP] section, and ROT=1 is the retail strafing-bomb rotation.
+[SeekerBombP]
+Arm=2
+Shadow=no
+Proximity=yes
+Ranged=yes
+Image=SEEKP
+ROT=1
+AA=no
+AG=yes
+FlakScatter=yes
+
+[SEEKP]
+Normalized=no
+
+[Special]
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
+";
+    RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(&text))
+        .expect("hovering carrier rules should parse")
+}
+
+/// One Quetzal/drone sortie over a flat 65x65 map, with the measurements the
+/// Ares flying-carrier hooks decide: the drone's launch Z, the bullets' fire
+/// Z, and the NavCom the recall installs.
+struct HoveringCarrierSortie {
+    sim: Simulation,
+    carrier: u64,
+    drone: u64,
+    bomb_frames: Vec<u32>,
+    bomb_heights: Vec<i32>,
+    launch_height: Option<i32>,
+    recall_nav_coms: Vec<crate::sim::components::NavTargetRef>,
+}
+
+/// The manager is aimed at a distant target every frame, the sim advances, and
+/// every `SeekerBomb` fired by the docked drone is collected, so two complete
+/// sorties can be checked.
+fn hovering_carrier_sortie() -> HoveringCarrierSortie {
+    hovering_carrier_sortie_in_game(true)
+}
+
+/// `ares` selects the game's Rules reader: an Ares game plays the two
+/// `SpawnHigh` hooks, a stock game keeps `AircraftClass::Put` and
+/// `SpawnManagerClass::Update` as shipped.
+fn hovering_carrier_sortie_in_game(ares: bool) -> HoveringCarrierSortie {
+    let _ares = crate::rules::ares_switch::read_ares_way(ares);
+    let rules = hovering_carrier_rules();
+    assert_eq!(
+        rules.ares(),
+        ares,
+        "the fixture must model the intended game"
+    );
+    let mut sim = Simulation::new();
+    sim.session.set_map_width_for_test(65);
+    sim.session.set_map_height_for_test(65);
+    sim.install_resolved_terrain_for_new_map(
+        crate::map::resolved_terrain::test_retail_clear_grid(65, 65),
+    );
+    sim.install_playfield_from_map_header(&crate::map::map_file::MapHeader {
+        theater: "TEMPERATE".into(),
+        fill: "Clear".into(),
+        level: 0,
+        width: 32,
+        height: 32,
+        local_left: 2,
+        local_top: 2,
+        local_width: 28,
+        local_height: 24,
+    });
+    assert!(sim.rebuild_dynamic_navigation(&rules));
+    let quetz = sim
+        .spawn_object("QUETZ", "Americans", 20, 20, 0, &rules)
+        .expect("spawn QUETZ");
+    let target = sim
+        .spawn_object("TARGET", "Yuri", 30, 20, 0, &rules)
+        .expect("spawn TARGET");
+    // The real Quetzal hovers at its JumpjetHeight; simulate the airborne
+    // owner before the sortie.
+    if let Some(entity) = sim.substrate.entities.get_mut(quetz) {
+        entity.position.put_z(750);
+    }
+    let drone = sim
+        .substrate
+        .entities
+        .get(quetz)
+        .and_then(|e| e.spawn_manager.as_ref())
+        .and_then(|m| m.slots.iter().find_map(|s| s.spawn))
+        .expect("a docked drone");
+    let seeker_bomb = sim.interner.intern("SeekerBomb");
+    let mut sortie = HoveringCarrierSortie {
+        sim,
+        carrier: quetz,
+        drone,
+        bomb_frames: Vec::new(),
+        bomb_heights: Vec::new(),
+        launch_height: None,
+        recall_nav_coms: Vec::new(),
+    };
+    let mut docked = true;
+    for _ in 0..900 {
+        if let Some(manager) = sortie
+            .sim
+            .substrate
+            .entities
+            .get_mut(quetz)
+            .and_then(|e| e.spawn_manager.as_mut())
+        {
+            manager.set_target(Some(TargetKind::Entity(target)));
+        }
+        sortie.sim.fire_events.clear_for_test();
+        sortie
+            .sim
+            .advance_tick(&[], Some(&rules), None, None, 67);
+        let frame = sortie.sim.session.binary_frame();
+        // The drone leaves limbo at the launch coordinate's Z. Ares'
+        // AircraftClass_Put_SpawnHigh keeps that Z; without it the native
+        // AircraftClass::Put recomputes it from the ground (z=0 here).
+        if let Some(entity) = sortie.sim.substrate.entities.get(drone) {
+            let now_docked = entity.in_limbo();
+            if docked && !now_docked && sortie.launch_height.is_none() {
+                sortie.launch_height = Some(
+                    crate::sim::movement::ground_pose::position_world_coord(&entity.position).z,
+                );
+            }
+            docked = now_docked;
+        }
+        // Ares' SpawnManagerClass_Update_SpawnHigh installs a Cell NavCom on
+        // the recall, not the airborne owner object.
+        let returning = sortie
+            .sim
+            .substrate
+            .entities
+            .get(quetz)
+            .and_then(|e| e.spawn_manager.as_ref())
+            .is_some_and(|m| m.slots.iter().any(|s| s.state == SpawnSlotState::ComingHome));
+        if returning
+            && let Some(nav) = sortie
+                .sim
+                .substrate
+                .entities
+                .get(drone)
+                .and_then(|e| e.navigation.nav_com())
+        {
+            sortie.recall_nav_coms.push(nav);
+        }
+        for event in sortie
+            .sim
+            .fire_events
+            .iter()
+            .filter(|e| e.weapon_id == seeker_bomb)
+        {
+            assert_eq!(event.attacker_id, drone, "only the drone fires");
+            sortie.bomb_frames.push(frame);
+            sortie.bomb_heights.push(event.fire_coord.z);
+        }
+    }
+    sortie
+}
+
+/// `AircraftClass_Put_SpawnHigh` (`0x00414338`, Ares.dll `10048C10`) makes a
+/// spawned aircraft keep the Put coordinate's Z. Before the hook was ported
+/// the drone appeared at ground level and its bombs had no falling arc.
+#[test]
+fn a_spawned_drone_launches_at_its_carriers_altitude() {
+    let sortie = hovering_carrier_sortie();
+    let carrier = sortie
+        .sim
+        .substrate
+        .entities
+        .get(sortie.carrier)
+        .expect("the carrier");
+    let carrier_z =
+        crate::sim::movement::ground_pose::position_world_coord(&carrier.position).z;
+    assert!(carrier_z > 0, "the carrier still hovers: z={carrier_z}");
+    let launch = sortie.launch_height.expect("the drone must leave limbo");
+    assert!(
+        launch >= carrier_z / 2,
+        "Ares keeps the launch coordinate's Z: launch={launch}, carrier={carrier_z}"
+    );
+    assert!(
+        sortie.bomb_heights.iter().all(|&z| z > 0),
+        "bombs must start their falling arc above the ground: {:?}",
+        sortie.bomb_heights
+    );
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let rules = hovering_carrier_rules();
+    let bomb = rules
+        .projectile("SeekerBombP")
+        .expect("the real bomb projectile");
+    assert!(
+        !bomb.inviso,
+        "SeekerBombP is a visible SHP projectile, not Inviso"
+    );
+    assert_eq!(
+        bomb.image.as_deref(),
+        Some("SEEKP"),
+        "the real Image= names the drawn SHP"
+    );
+}
+
+/// `SpawnManagerClass_Update_SpawnHigh` (`0x006B783B`, Ares.dll `10049CC0`)
+/// aims a flying carrier's recalled spawn at the owner's Cell rather than the
+/// airborne owner object, so `Assign_Destination`'s `IsHighFlying` gate never
+/// clears the NavCom and a second sortie can launch.
+#[test]
+fn a_flying_carrier_recalls_its_drone_to_its_cell() {
+    let sortie = hovering_carrier_sortie();
+    assert!(
+        !sortie.recall_nav_coms.is_empty(),
+        "the drone must be recalled at least once"
+    );
+    let owner = sortie
+        .sim
+        .substrate
+        .entities
+        .get(sortie.carrier)
+        .expect("the carrier");
+    let (rx, ry) = (owner.position.rx(), owner.position.ry());
+    let wrong = sortie.recall_nav_coms.iter().find(|nav| {
+        !matches!(
+            nav,
+            crate::sim::components::NavTargetRef::Cell { rx: x, ry: y }
+                if *x == rx && *y == ry
+        )
+    });
+    assert!(
+        wrong.is_none(),
+        "Ares hands the recall the owner's Cell ({rx},{ry}), not the owner \
+         object: {wrong:?} out of {} recalls",
+        sortie.recall_nav_coms.len()
+    );
+    assert!(
+        sortie.bomb_frames.len() >= 10,
+        "two complete sorties must fire: {:?}",
+        sortie.bomb_frames
+    );
+    assert!(
+        sortie.bomb_frames.last().is_some_and(|&frame| frame > 600),
+        "a second sortie must launch after the recall: {:?}",
+        sortie.bomb_frames
+    );
+    let drone = sortie
+        .sim
+        .substrate
+        .entities
+        .get(sortie.drone)
+        .expect("the drone");
+    let drone_z =
+        crate::sim::movement::ground_pose::position_world_coord(&drone.position).z;
+    assert!(
+        drone_z > 0,
+        "the drone stays airborne instead of landing: z={drone_z}"
+    );
+}
+
+/// Both hooks are Ares-only. A stock game still runs the native
+/// `AircraftClass::Put` (`MissileSpawn` alone keeps the launch Z) and the
+/// native object destination.
+#[test]
+fn a_stock_game_keeps_the_native_ground_launch() {
+    let sortie = hovering_carrier_sortie_in_game(false);
+    let launch = sortie.launch_height.expect("the drone must leave limbo");
+    // Native Put leaves the small ground Z (20 here), not the carrier's 750.
+    assert!(
+        launch < 100,
+        "without Ares, AircraftClass::Put recomputes Z from the ground: z={launch}"
+    );
+    assert!(
+        sortie
+            .recall_nav_coms
+            .iter()
+            .all(|nav| !matches!(nav, crate::sim::components::NavTargetRef::Cell { .. })),
+        "a stock game never installs the Ares Cell destination: {:?}",
+        sortie.recall_nav_coms
+    );
+    assert!(
+        sortie.bomb_frames.len() < 10,
+        "a stock game keeps the native high-flying gate, so only the first \
+         sortie fires: {:?}",
+        sortie.bomb_frames
+    );
+}

@@ -53,6 +53,13 @@ impl Simulation {
             self.foot_null_destination(id, rules, Some(rules.overlay_registry()), frame_effects);
             return;
         };
+        // `AircraftClass::Assign_Destination @ 0x0041AA80` asks the target's
+        // vt+0x54 (`ObjectClass::IsHighFlying @ 0x005F6B90`) and hands Foot a
+        // NULL destination when it answers true (`0x0041AA95..0x0041AAAE`).
+        // A flying carrier does not reach this gate: Ares'
+        // SpawnManagerClass_Update_SpawnHigh (`0x006B783B`, Ares.dll
+        // `10049CC0`) aims its recalled spawns at the owner's Cell, not at the
+        // airborne owner object (`spawn_manager::set_destination`).
         let high = requested.object_id().is_some_and(|target| {
             self.substrate.entities.get(target).is_some_and(|e| {
                 air_movement::is_high_flying(

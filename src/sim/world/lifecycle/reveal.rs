@@ -102,7 +102,18 @@ impl Simulation {
                 )
             })
             .flatten();
-        if aircraft_type.is_some_and(|object| object.missile_spawn) {
+        // `AircraftClass::Put @ 0x00414338` loads `al = Type->MissileSpawn`
+        // (type `+0xD68`); `test al,al; jne 0x0041438F` then keeps the Put
+        // coordinate's Z instead of replacing it with the floor or
+        // FlightLevel. Ares' AircraftClass_Put_SpawnHigh (`0x00414338`,
+        // Ares.dll `10048C10`) widens that flag to
+        // `MissileSpawn || SpawnOwner != NULL` (object `+0x2D4`), so a
+        // spawned aircraft keeps the launch coordinate's Z. A hovering
+        // carrier therefore launches its drone at its own altitude rather
+        // than at ground level. A game without Ares keeps the native flag.
+        let spawned_aircraft = context.rules().ares()
+            && entity.seldom.spawn_owner_id.owner().is_some();
+        if aircraft_type.is_some_and(|object| object.missile_spawn) || spawned_aircraft {
             return position
                 .exact_z_leptons()
                 .or(entity.position.exact_z_leptons());
