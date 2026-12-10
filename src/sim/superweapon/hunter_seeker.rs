@@ -109,6 +109,34 @@ pub(super) fn launch(
             sim.discard_constructed_limbo(id, rules, effects);
             continue;
         }
+        // The hunter is a Fly that Put leaves on the ground plane (Cell2Coord's
+        // Z=0). Native reaches its FlightLevel through the MoveTo take-off
+        // transaction, which sets `taking_off` and the height target; a hunter
+        // never issues a Move: `ares_hunter_seeker_update_target` writes its
+        // destination directly. Without that transaction its height target
+        // stays 0, `step_height` never sees `height < target_height`, and the
+        // drone slides along the ground next to the factory instead of
+        // climbing. Begin the take-off here, as Unlimbo's first MoveTo would.
+        let interner = &sim.interner;
+        let flight_level = sim
+            .substrate
+            .entities
+            .get(id)
+            .map(|entity| {
+                crate::sim::movement::air_movement::type_flight_level(
+                    entity,
+                    Some((rules, interner)),
+                )
+            })
+            .unwrap_or(rules.general.flight_level);
+        if let Some(locomotor) = sim
+            .substrate
+            .entities
+            .get_mut(id)
+            .and_then(|entity| entity.locomotor.as_mut())
+        {
+            locomotor.begin_fly_takeoff(flight_level);
+        }
         sim.acquire_hunter_seeker_target(id, rules, effects);
         // 100722F5 loads Area Guard (0xB); a non-harvester (UnitType+0xE0E,
         // `Harvester=`) switches to Attack at1007230C; vt+0x1E8 at10072323.

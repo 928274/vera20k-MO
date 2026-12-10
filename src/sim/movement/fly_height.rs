@@ -515,8 +515,13 @@ impl FlyRuntime {
 
     /// Ares 3.0 1004DA90 (hook 0x4CD9C8): a HunterSeeker's
     /// MovingDestination (`+0x1C`) follows its Target every frame.
+    ///
+    /// The hunter got here without a MoveTo, so `moving` (`+0x34`) is set
+    /// here the way `retain_destination` sets it: otherwise the horizontal
+    /// step has a destination it never travels to.
     pub(crate) fn hunt_destination(&mut self, at: DriveCoord) {
         self.destination = [at.x, at.y, at.z];
+        self.moving = true;
     }
 
     /// Process4CD664..4CD67F, before its power/health branches. The effective

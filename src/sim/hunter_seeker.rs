@@ -520,17 +520,26 @@ impl crate::sim::world::Simulation {
 
     /// GetWeapon(0) (vt+0x3F8) at the hunter's veterancy: Damage and Warhead.
     fn hunter_seeker_weapon(
-        &self,
+        &mut self,
         id: u64,
         rules: &crate::rules::ruleset::RuleSet,
     ) -> Option<(i32, InternedId)> {
-        let entity = self.substrate.entities.get(id)?;
-        let object = self.interner.object_type(entity.type_ref(), rules)?;
-        let weapon =
-            crate::sim::combat::combat_weapon::primary_for_tier(object, entity.veterancy.rank())
-                .and_then(|weapon| rules.weapon(weapon))?;
-        let warhead = self.interner.get(weapon.warhead.as_deref()?)?;
-        Some((weapon.damage, warhead))
+        let (damage, warhead_name) = {
+            let entity = self.substrate.entities.get(id)?;
+            let object = self.interner.object_type(entity.type_ref(), rules)?;
+            let weapon = crate::sim::combat::combat_weapon::primary_for_tier(
+                object,
+                entity.veterancy.rank(),
+            )
+            .and_then(|weapon| rules.weapon(weapon))?;
+            (weapon.damage, weapon.warhead.as_deref()?.to_owned())
+        };
+        // The hunter never fires its weapon, so nothing else interns its
+        // Warhead: a `get` here would leave `SeekerWH` unknown and the
+        // detonation would silently do nothing — the drone touches its Target
+        // and neither the Target nor the drone takes the Damage.
+        let warhead = self.interner.intern(&warhead_name);
+        Some((damage, warhead))
     }
 
     /// `ReceiveDamage(&damage, 0, warhead, attacker, true, true, NULL)`.
@@ -630,6 +639,119 @@ mod tests {
             height_at(&mut sim, 50, None),
             HunterSeekerHeight::Stock,
             "without a Target the hook does nothing"
+        );
+    }
+
+    /// The whole hunt, frame by frame, with MO's own numbers: the hunter flies
+    /// at its Target until the Ares FlyLocomotionClass_sub_4CEFB0_HunterSeeker
+    /// (1004DC30) height block sees it inside `HunterSeekerDetonateProximity`
+    /// and detonates.
+    ///
+    /// A hunter never fires its weapon, so no shot interns its Warhead, and
+    /// GetWeapon(0)'s `SeekerWH` stayed unknown: the detonation found no
+    /// Damage/Warhead pair and returned, leaving the drone to touch its Target
+    /// and sit beside it without exploding. The frame walk fails on that —
+    /// reaching the Target is not enough, the Target has to lose Health.
+    #[test]
+    fn ares_hunter_seeker_closes_on_its_target_and_detonates() {
+        let _ares = crate::rules::ares_switch::read_ares_way(true);
+        let rules = RuleSet::from_ini(&IniFile::from_str(
+            "[General]\n\
+             HunterSeekerDetonateProximity=150\n\
+             HunterSeekerDescendProximity=700\n\
+             HunterSeekerAscentSpeed=80\n\
+             HunterSeekerDescentSpeed=6\n\
+             HunterSeekerEmergeSpeed=6\n\
+             [VehicleTypes]\n0=HUNT\n1=PREY\n\
+             [HUNT]\nHunterSeeker=yes\nStrength=250\nSpeed=28\nFlightLevel=400\n\
+             Armor=none\nLocomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\n\
+             Primary=Seeker\n\
+             [PREY]\nStrength=400\nSpeed=4\nArmor=none\n\
+             [Seeker]\nDamage=200\nROF=100\nRange=3\nProjectile=InvisibleHigh\n\
+             Speed=100\nWarhead=SeekerWH\n\
+             [SeekerWH]\nCellSpread=.3\nVerses=3%,3%,3%,3%,3%,3%,3%,3%,3%,3%,3%\n",
+        ))
+        .unwrap();
+        let mut sim = Simulation::new();
+        let hunter = sim.spawn_object("HUNT", "A", 10, 10, 0, &rules).unwrap();
+        let prey = sim.spawn_object("PREY", "B", 18, 10, 0, &rules).unwrap();
+        {
+            use crate::map::resolved_terrain::{ResolvedTerrainGrid, test_flat_cell};
+            let cells = (0..64)
+                .flat_map(|ry| (0..64).map(move |rx| test_flat_cell(rx, ry)))
+                .collect();
+            sim.install_resolved_terrain_for_new_map(ResolvedTerrainGrid::from_cells(64, 64, cells));
+        }
+        let entity = sim.substrate.entities.get_mut(hunter).unwrap();
+        entity
+            .attack_target
+            .set_for_test(Some(TargetKind::Entity(prey)));
+        // The launch's Put leaves the drone at Cell2Coord's Z=0 and its
+        // take-off transaction raises it; put the frame walk in that airborne
+        // state directly, as the fly_process fixture does.
+        entity.set_in_playfield(true);
+        entity
+            .position
+            .set_exact_z_leptons_for_test(Some(400 as i32));
+        if let Some(state) = entity
+            .locomotor
+            .as_mut()
+            .and_then(|locomotor| locomotor.fly_runtime_mut())
+        {
+            state.resume_hunt(400);
+        }
+        sim.substrate
+            .entities
+            .get_mut(prey)
+            .unwrap()
+            .set_in_playfield(true);
+        let start = sim.session.binary_frame();
+        let mut closest = i32::MAX;
+        let mut hit = false;
+        let mut hit_at = 0;
+        for step in 0..600u32 {
+            sim.session.set_binary_frame_for_test(start + step);
+            let before = sim.substrate.entities.get(prey).unwrap().health.current();
+            let _ = sim
+                .tick_air_movement_with_cell_lists_one(
+                    hunter,
+                    &rules,
+                    None,
+                    &mut crate::sim::world::FrameEffects::default(),
+                )
+                .unwrap();
+            let terrain = sim.resolved_terrain.as_ref();
+            if let (Some(hunter), Some(prey)) = (
+                sim.substrate.entities.get(hunter),
+                sim.substrate.entities.get(prey),
+            ) {
+                let own = crate::sim::movement::ground_pose::object_get_coords(hunter, terrain);
+                let at = crate::sim::movement::ground_pose::object_get_coords(prey, terrain);
+                closest = closest.min(crate::sim::cell_kernel::native_xy_distance(
+                    own.x.wrapping_sub(at.x),
+                    own.y.wrapping_sub(at.y),
+                ));
+            }
+            if !hit && sim.substrate.entities.get(prey).unwrap().health.current() < before {
+                hit = true;
+                hit_at = step;
+            }
+            if hit && step >= hit_at + 8 {
+                break;
+            }
+        }
+        assert!(
+            hit,
+            "the hunter never hit its target; closest approach {closest} leptons"
+        );
+        // 1004DC30's detonation damages the hunter too, and the crash takes it
+        // out: a drone left alive beside the Target has not detonated.
+        assert!(
+            sim.substrate
+                .entities
+                .get(hunter)
+                .is_none_or(|hunter| hunter.health.current() <= 0),
+            "the hunter touched its target and survived"
         );
     }
 
