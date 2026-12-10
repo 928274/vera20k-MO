@@ -402,6 +402,21 @@ pub fn anim_class_roots(rules: &RuleSet) -> Vec<String> {
         {
             insert(name);
         }
+        // Ares hook 467E59 (10036960): a bullet whose warhead sets
+        // `PreImpactAnim=` waits on an ordinary AnimClass constructed at its
+        // impact (`superweapon::nuke::await_impact_anim`). Neither a weapon
+        // nor `AnimList=` names that type, so without this root its SHP never
+        // binds and the constructor is refused: the anim, its `Next=`
+        // successor and both `Report=` sounds never run, leaving only the
+        // warhead's explosion. MO's Quetzal depends on
+        // [SeekerBombWH] PreImpactAnim=HURRCHAR -> [HURRCHAR] Next=SEEKBOMB.
+        if ares_way
+            && let Some(name) = warhead
+                .ares_combat()
+                .and_then(|combat| combat.pre_impact_anim())
+        {
+            insert(name);
+        }
         // Ares `InfDeathAnim=` replaces the death-table arm with a literal
         // AnimClass built at the victim's cell, so it is an ordinary
         // construction root and needs the same physical bounds. A warhead may
@@ -1091,6 +1106,87 @@ Wall=yes
             "the bound canopy carries the SHP's physical frame bounds"
         );
         assert!(rules.art().scheduler_anim_types().contains("VEHCHUTE"));
+    }
+
+    /// Ares `PreImpactAnim=` is the only producer that names its AnimClass:
+    /// MO's `[SeekerBombWH] PreImpactAnim=HURRCHAR` waits on that anim, and
+    /// `[HURRCHAR] Next=SEEKBOMB` draws the diagonal shell and plays its
+    /// `Report=`. Without a binding root, neither type has physical SHP
+    /// bounds, so the waiting bullet's constructor is refused and the whole
+    /// chain (including both sounds) silently disappears.
+    #[test]
+    fn ares_pre_impact_anim_roots_the_charge_and_its_next_shell() {
+        let _ares = crate::rules::ares_switch::read_ares_way(true);
+        let root = TestRoot::new();
+        for (name, frames) in [
+            ("HURRCHAR.SHP", 4),
+            ("SEEKBOMB.SHP", 24),
+            ("SEEKEXP.SHP", 8),
+        ] {
+            std::fs::write(root.path().join(name), shp_with_undecodable_pixels(frames))
+                .expect("write the anim SHP");
+        }
+        let assets = AssetManager::from_loose_root_for_test(root.path());
+        let ini = IniFile::from_str(
+            "[Animations]\n0=HURRCHAR\n1=SEEKBOMB\n2=SEEKEXP\n\
+             [Warheads]\n0=SeekerBombWH\n\
+             [SeekerBombWH]\nPreImpactAnim=HURRCHAR\nAnimList=SEEKEXP\n",
+        );
+        let art = IniFile::from_str(
+            "[HURRCHAR]\nRate=400\nNext=SEEKBOMB\nReport=QuetzacoatlCharge\n\
+             [SEEKBOMB]\nRate=900\nReport=SpaceBarrageFlyby\n\
+             [SEEKEXP]\nRate=300\n",
+        );
+        let mut rules = RuleSet::from_ini_with_fixed_art_and_sounds_for_test(
+            &ini,
+            &art,
+            &["QuetzacoatlCharge", "SpaceBarrageFlyby"],
+        )
+        .expect("the Ares warhead reads its pre-impact anim");
+        rules.install_art_data(ArtRegistry::from_ini(&art));
+        assert!(rules.ares(), "the fixture must model an Ares game");
+        assert_eq!(
+            rules
+                .warhead("SeekerBombWH")
+                .expect("the warhead")
+                .ares_combat()
+                .and_then(|combat| combat.pre_impact_anim()),
+            Some("HURRCHAR")
+        );
+        let roots = anim_class_roots(&rules);
+        assert!(
+            roots.iter().any(|name| name == "HURRCHAR"),
+            "the waiting anim must be a binding root: {roots:?}"
+        );
+        // Bind from the waiting anim alone: `bind_anim_class_assets` follows
+        // `Next=`, so the shell is reached even where no other root names it.
+        rules.bind_anim_class_assets(&["HURRCHAR".to_owned()], &assets, "TEM", "TEMPERATE");
+        for (name, frames) in [("HURRCHAR", 4), ("SEEKBOMB", 24)] {
+            assert_eq!(
+                rules
+                    .art()
+                    .anim_runtime_config(name)
+                    .and_then(|config| config.raw_shp_frame_count),
+                Some(frames),
+                "{name} carries its SHP's physical frame bounds"
+            );
+        }
+        assert!(
+            rules
+                .art()
+                .anim_runtime_config("SEEKBOMB")
+                .and_then(|config| config.start_sound.as_deref())
+                .is_some_and(|sound| sound.eq_ignore_ascii_case("SpaceBarrageFlyby")),
+            "the Next successor retains the Report= its Start plays"
+        );
+        assert!(
+            rules
+                .art()
+                .anim_runtime_config("HURRCHAR")
+                .and_then(|config| config.start_sound.as_deref())
+                .is_some_and(|sound| sound.eq_ignore_ascii_case("QuetzacoatlCharge")),
+            "the waiting anim retains its own Report="
+        );
     }
 
     #[test]

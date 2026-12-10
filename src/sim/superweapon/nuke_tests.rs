@@ -1551,3 +1551,141 @@ fn retail_nuke_wait_and_flash_survive_save_and_load() {
     assert!(sim.projectiles.get(id).is_none(), "detonated");
     assert_eq!(sim.session.lighting().nuke_flash_for_test().0, 0);
 }
+
+/// MO's Quetzal shell: `[SeekerBombWH] PreImpactAnim=HURRCHAR` waits on an
+/// ordinary AnimClass, and `[HURRCHAR] Next=SEEKBOMB` draws the diagonal
+/// shell. Ares' impact hook is the only producer naming HURRCHAR, so if it is
+/// not an AnimClass asset-binding root the constructor is refused, the bullet
+/// waits on no anim, and both `Report=` sounds disappear with the picture.
+#[test]
+fn ares_pre_impact_anim_constructs_the_waiting_shell_and_plays_its_report() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+
+    struct SHPRoot(std::path::PathBuf);
+    impl SHPRoot {
+        fn new(names: &[(&str, u16)]) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "vera20k-seekshell-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&path).expect("create SHP root");
+            for &(name, frames) in names {
+                let mut data = vec![0_u8; 8 + usize::from(frames) * 24];
+                data[6..8].copy_from_slice(&frames.to_le_bytes());
+                data[12..14].copy_from_slice(&1_u16.to_le_bytes());
+                data[14..16].copy_from_slice(&1_u16.to_le_bytes());
+                std::fs::write(path.join(name), data).expect("write SHP");
+            }
+            Self(path)
+        }
+    }
+    impl Drop for SHPRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = SHPRoot::new(&[
+        ("HURRCHAR.SHP", 4),
+        ("SEEKBOMB.SHP", 24),
+        ("SEEKEXP.SHP", 8),
+    ]);
+    let assets = crate::assets::asset_manager::AssetManager::from_loose_root_for_test(&root.0);
+    let ini = IniFile::from_str(
+        "[Animations]\n0=HURRCHAR\n1=SEEKBOMB\n2=SEEKEXP\n\
+         [Warheads]\n0=SeekerBombWH\n\
+         [SeekerBombWH]\nPreImpactAnim=HURRCHAR\nAnimList=SEEKEXP\n",
+    );
+    let art = IniFile::from_str(
+        "[HURRCHAR]\nRate=400\nNext=SEEKBOMB\nReport=QuetzacoatlCharge\n\
+         [SEEKBOMB]\nRate=900\nReport=SpaceBarrageFlyby\n\
+         [SEEKEXP]\nRate=300\n",
+    );
+    let mut rules = RuleSet::from_ini_with_fixed_art_and_sounds_for_test(
+        &ini,
+        &art,
+        &["QuetzacoatlCharge", "SpaceBarrageFlyby"],
+    )
+    .expect("the Ares warhead reads its pre-impact anim");
+    rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art));
+    assert!(rules.ares_form(), "the fixture must model an Ares game");
+    // Bind exactly the roots production hands the loader; `Next=` reaches the
+    // shell from the waiting anim, so it needs no root of its own.
+    // Bind exactly the roots production hands the loader. The rules-level
+    // regression asserts HURRCHAR's membership; here the observable is the
+    // constructor and its sound, so an unrooted waiting anim must fail below.
+    let roots = crate::rules::effect_asset_catalog::anim_class_roots(&rules);
+    rules.bind_anim_class_assets(&roots, &assets, "TEM", "TEMPERATE");
+    assert_eq!(
+        rules
+            .art()
+            .anim_runtime_config("SEEKBOMB")
+            .and_then(|config| config.raw_shp_frame_count),
+        Some(24),
+        "the Next successor binds through the waiting anim"
+    );
+
+    let mut sim = Simulation::with_seed(17);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+    let at = ProjectileCoord::new(8 * 256 + 128, 8 * 256 + 128, 0);
+    let id = sim.substrate.allocate_stable_id();
+    let mut spawn = nuke_spawn(&mut sim.interner, "SeekerBombWH", at, None);
+    spawn.target = ProjectileTarget::Cell { rx: 8, ry: 8 };
+    spawn.initial_target_position = at;
+    sim.admit_projectile(id, spawn);
+    let admitted = sim.projectiles.get(id).unwrap().position();
+    sim.sound_events.clear_for_test();
+
+    let impact = {
+        let interner = &sim.interner;
+        let ares_ball = |warhead, nuke_sw| {
+            super::nuke::ares_nuke_ball(&rules, interner, warhead, nuke_sw)
+        };
+        let context = NukeImpactContext::new(interner, &|| true).with_ares(&ares_ball);
+        sim.projectiles
+            .get_mut(id)
+            .unwrap()
+            .nuke_impact(
+                &context,
+                sim.resolved_terrain.as_ref(),
+                &SharedCellDummy::fresh(),
+                admitted,
+            )
+            .expect("Ares' PreImpactAnim makes the bullet wait")
+    };
+    super::nuke::impact(&mut sim, &rules, impact);
+
+    let anim = sim
+        .projectiles
+        .get(id)
+        .unwrap()
+        .awaited_anim()
+        .expect("the bound waiting anim is constructed");
+    assert_eq!(
+        sim.interner.resolve(sim.anim(anim).unwrap().type_id()),
+        "HURRCHAR"
+    );
+    assert!(
+        sim.sound_events.iter().any(|event| matches!(
+            event,
+            SimSoundEvent::AnimationStarted { sound_id, .. }
+                if sound_id.name_in(&rules).eq_ignore_ascii_case("QuetzacoatlCharge")
+        )),
+        "the waiting anim plays its Report: {:?}",
+        sim.sound_events
+    );
+    assert!(
+        rules
+            .art()
+            .anim_runtime_config("SEEKBOMB")
+            .and_then(|config| config.start_sound.as_deref())
+            .is_some_and(|sound| sound.eq_ignore_ascii_case("SpaceBarrageFlyby")),
+        "the Next successor plays its own Report when the chain switches"
+    );
+}
