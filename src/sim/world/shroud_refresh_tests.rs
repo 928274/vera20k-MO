@@ -1586,3 +1586,54 @@ fn a_rejected_owner_still_enters_the_client_map_once() {
         "a computer house opens no client map"
     );
 }
+
+/// MO: Ares 0.6 swaps `MapClass::RevealArea @ 0x005678E0`'s fixed retail
+/// spiral table (last ring 10) for a `CellSpreadEnumerator` whose `Max` is
+/// `0x100` (`Ares-Docs/new/sight.html`), so `Sight > 10` lights an octagon.
+/// `reveal_uncached_object_sight`/`update_object_sight_in_view_source` must
+/// pass `VisionConfig::reveal_radius_max()` to the walk, not the retail 10:
+/// `-X theirs` of upstream v0.4.8's `object_sight.rs` had pinned every caller
+/// to `MAX_SIGHT_RANGE` and made the extended cap invisible in play.
+fn extended_sight_walk(ares: bool) -> Vec<(u16, u16)> {
+    use crate::rules::ini_parser::IniFile;
+    let _ares = crate::rules::ares_switch::read_ares_way(ares);
+    let rules = crate::rules::ruleset::RuleSet::from_ini(&IniFile::from_str(
+        "[General]\n[VehicleTypes]\n0=TANK\n[InfantryTypes]\n[BuildingTypes]\n\
+         [AircraftTypes]\n[TANK]\nStrength=300\nSight=6\n",
+    ))
+    .expect("sight-cap fixture rules");
+    assert_eq!(rules.ares(), ares, "the fixture's Ares answer");
+    let mut sim = Simulation::with_seed(7);
+    let player = sim.interner.intern("Player");
+    sim.session.set_current_house_for_test(Some(player));
+    sim.houses
+        .register(HouseState::new(player, 0, None, true, 0, 10));
+    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+    sim.fog = vision::FogState::new(32, 32);
+    let id = sim
+        .spawn_object("TANK", "Player", 16, 16, 0, &rules)
+        .expect("the sight source");
+    let ((), trace) = trace_reveal_calls(|| {
+        sim.refresh_object_sight(id, &rules, 15, &mut FrameEffects::default());
+    });
+    trace.walks.into_iter().flatten().collect()
+}
+
+#[test]
+fn ares_extended_sight_reaches_past_the_retail_spiral_cap() {
+    let cells = extended_sight_walk(true);
+    assert!(
+        cells.contains(&(31, 16)),
+        "a radius-15 Ares octagon reaches the cell 15 out along an axis"
+    );
+}
+
+#[test]
+fn retail_sight_still_stops_at_the_spiral_table_cap() {
+    let cells = extended_sight_walk(false);
+    assert!(
+        !cells.contains(&(31, 16)),
+        "the retail spiral table ends at ring 10"
+    );
+    assert!(cells.contains(&(26, 16)), "ring 10 is still walked");
+}

@@ -767,7 +767,10 @@ fn walk_source_sight_at(
 ) {
     // Non-retail negative radii retain their raw cache but walk no cells.
     // Native567A63 instead indexes before its count table; that out-of-table
-    // traversal is not reproduced. Ordinary positive radii clamp at10.
+    // traversal is not reproduced. MO: the positive clamp follows the game's
+    // Ares way (`CellSpreadEnumerator::Max` = 0x100, Ares-Docs sight.html),
+    // not the retail spiral table's fixed 10; `VisionConfig::reveal_radius_max`
+    // is the shared authority `sight_admission` and this walk both use.
     let _ = reveal_area(
         object_placement_scope_depth,
         occupancy,
@@ -784,7 +787,7 @@ fn walk_source_sight_at(
         &[viewer],
         (origin.0, origin.1),
         origin.2,
-        radius.clamp(0, i32::from(vision::MAX_SIGHT_RANGE)) as u16,
+        radius.clamp(0, i32::from(config.reveal_radius_max())) as u16,
         heights,
         final_pass,
         config,
@@ -1095,7 +1098,7 @@ pub fn reveal_uncached_object_sight(
                 &viewers,
                 cell,
                 location.z,
-                radius.clamp(0, i32::from(vision::MAX_SIGHT_RANGE)) as u16,
+                radius.clamp(0, i32::from(config.reveal_radius_max())) as u16,
                 Some(&heights),
                 final_pass,
                 &config,
@@ -1207,7 +1210,9 @@ pub fn reveal_uncached_object_sight(
             &[viewer],
             (geometry.origin.0, geometry.origin.1),
             geometry.origin.2,
-            geometry.radius.clamp(0, i32::from(vision::MAX_SIGHT_RANGE)) as u16,
+            geometry
+                .radius
+                .clamp(0, i32::from(config.reveal_radius_max())) as u16,
             Some(&heights),
             false,
             &config,
@@ -1223,7 +1228,9 @@ pub fn reveal_uncached_object_sight(
             only_viewer.and_then(|_| {
                 config.area_origin(
                     (geometry.origin.0, geometry.origin.1),
-                    geometry.radius.clamp(0, i32::from(vision::MAX_SIGHT_RANGE)) as u16,
+                    geometry
+                        .radius
+                        .clamp(0, i32::from(config.reveal_radius_max())) as u16,
                     geometry.origin.2,
                 )
             })
