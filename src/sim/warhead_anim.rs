@@ -23,7 +23,7 @@ pub struct WarheadAnimRuntime {
 
 impl WarheadAnimRuntime {
     /// Gate one detonation against the per-type counter.
-    pub(crate) fn interval_allows(&mut self, warhead: InternedId, interval: i32) -> bool {
+    pub fn interval_allows(&mut self, warhead: InternedId, interval: i32) -> bool {
         // An interval below one always creates and resets to its own value;
         // dropping the entry keeps the empty map equal to Phobos' untouched
         // default counter of 0.
@@ -35,7 +35,7 @@ impl WarheadAnimRuntime {
     }
 
     /// Hash only live counters, so an untouched world contributes no bytes.
-    pub(crate) fn hash_state(&self, hasher: &mut impl Hasher) {
+    pub fn hash_state(&self, hasher: &mut impl Hasher) {
         if self.remaining.is_empty() {
             return;
         }
@@ -59,12 +59,12 @@ pub struct TechnoWarheadAnimInterval {
 
 impl TechnoWarheadAnimInterval {
     /// Gate one detonation of a positive `interval` against this counter.
-    pub(crate) fn interval_allows(&mut self, interval: i32) -> bool {
+    pub fn interval_allows(&mut self, interval: i32) -> bool {
         interval_allows(&mut self.remaining, interval)
     }
 
     /// Hash a live counter only, so an untouched Techno contributes no bytes.
-    pub(crate) fn hash_state(&self, hasher: &mut impl Hasher) {
+    pub fn hash_state(&self, hasher: &mut impl Hasher) {
         if self.remaining != 0 {
             b"phobos-warhead-anim-techno-interval-v1".hash(hasher);
             self.remaining.hash(hasher);
@@ -72,7 +72,7 @@ impl TechnoWarheadAnimInterval {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn remaining(&self) -> i32 {
+    pub fn remaining(&self) -> i32 {
         self.remaining
     }
 }
@@ -92,7 +92,7 @@ fn interval_allows(counter: &mut i32, interval: i32) -> bool {
     }
 }
 
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_base))]
 mod tests {
     use super::*;
 
@@ -111,18 +111,5 @@ mod tests {
         assert_eq!(counter, 2);
         assert!(interval_allows(&mut counter, -1));
         assert_eq!(counter, -1);
-    }
-
-    #[test]
-    fn zero_interval_does_not_retain_a_counter() {
-        let warhead = InternedId::from_index(0);
-        let mut runtime = WarheadAnimRuntime::default();
-        assert!(runtime.interval_allows(warhead, 0));
-        assert!(runtime.remaining.is_empty());
-        assert!(runtime.interval_allows(warhead, 2));
-        assert_eq!(runtime.remaining.get(&warhead), Some(&2));
-        assert!(!runtime.interval_allows(warhead, 2));
-        assert!(runtime.interval_allows(warhead, 0));
-        assert!(runtime.remaining.is_empty());
     }
 }

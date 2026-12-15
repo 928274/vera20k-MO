@@ -29,8 +29,12 @@ pub(crate) const ABSOLUTE_TIMEOUT_MAX_SECONDS: u32 = 900;
 pub(crate) const FRAME_FILE_NAME: &str = "frame.bgra";
 pub(crate) const MANIFEST_FILE_NAME: &str = "capture.json";
 
-const ENVIRONMENT_DENYLIST: [&str; 18] = [
+const ENVIRONMENT_DENYLIST: [&str; 22] = [
     "RA2_QUICKPLAY",
+    "RA2_QUICKPLAY_AI_COUNT",
+    "RA2_QUICKPLAY_AI_DIFFICULTY",
+    "RA2_QUICKPLAY_HOLD",
+    "RA2_HOLD_MATCH_START",
     "RA2_DEV_SKIRMISH_SHELL",
     "RA2_DEBUG_SPAWN_UNITS",
     "RA2_DEBUG_SPAWN_MARCH",
@@ -611,6 +615,9 @@ impl TacticalOptions {
             tiberium_grows: self.tiberium_grows,
             multi_engineer: self.multi_engineer,
             harvester_truce: self.harvester_truce,
+            no_harvester_auto_attack: false,
+            upgrade_crate_limit: 0,
+            extra_upgrade_crates: false,
             ally_change_allowed: self.ally_change_allowed,
             bans: Default::default(),
             teams: None,

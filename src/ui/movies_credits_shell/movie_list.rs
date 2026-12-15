@@ -61,11 +61,37 @@ pub struct MovieListLayout {
 }
 
 pub fn compute_movie_list_layout(screen_w: u32, screen_h: u32) -> MovieListLayout {
+    compute_list_layout(&MOVIE_LIST_PAGE, screen_w, screen_h)
+}
+
+pub fn compute_list_layout(page: &MenuPageSpec, screen_w: u32, screen_h: u32) -> MovieListLayout {
     MovieListLayout {
-        page: menu_page::compute_layout(&MOVIE_LIST_PAGE, screen_w, screen_h),
+        page: menu_page::compute_layout(page, screen_w, screen_h),
         list: dlu_rect(80, 79, 266, 187),
         prompt: dlu_rect(80, 45, 266, 24),
     }
+}
+
+/// VERA's wide page (`[VERA] WideMainMenu=`): the panel as
+/// [`menu_page::compute_wide_layout`] docks it, the list and prompt moved by
+/// whole authored pixels to the middle of the space left of it. None in a
+/// window no wider than 4:3.
+pub fn compute_wide_movie_list_layout(screen_w: u32, screen_h: u32) -> Option<MovieListLayout> {
+    compute_wide_list_layout(&MOVIE_LIST_PAGE, screen_w, screen_h)
+}
+
+pub fn compute_wide_list_layout(
+    spec: &MenuPageSpec,
+    screen_w: u32,
+    screen_h: u32,
+) -> Option<MovieListLayout> {
+    let page = menu_page::compute_wide_layout(spec, screen_w, screen_h)?;
+    let authored = compute_list_layout(spec, 800, 600);
+    Some(MovieListLayout {
+        list: page.wide_content(authored.list),
+        prompt: page.wide_content(authored.prompt),
+        page,
+    })
 }
 
 vera20k_gui::scaled_rects!(MovieListLayout { page, list, prompt });
@@ -83,11 +109,15 @@ impl MovieListLayout {
 /// `0x129`'s widgets but its list ([`build_family_list`]): the column's
 /// buttons and the prompt.
 pub fn movie_list_nodes() -> NodeSpec {
+    list_nodes(&MOVIE_LIST_PAGE, MOVIE_LIST_PROMPT_KEY)
+}
+
+pub fn list_nodes(page: &MenuPageSpec, prompt: &str) -> NodeSpec {
     let centred = Value::Int(ShellAlign::H_CENTER.0.into());
-    MOVIE_LIST_PAGE.nodes().child(
+    page.nodes().child(
         NodeSpec::new(NodeKind::Text)
             .id(MOVIE_LIST_PROMPT.into())
-            .label(MOVIE_LIST_PROMPT_KEY)
+            .label(prompt)
             .with(Prop::Align, centred),
     )
 }
@@ -394,6 +424,40 @@ mod tests {
             layout.page.button_rect(0x0686),
             Some(RectPx::new(644, 535, 156, 42))
         );
+    }
+
+    /// The wide list keeps its size, rows and place beside the 4:3 page's
+    /// movie area, left of a panel that stands where Movies & Credits has it.
+    #[test]
+    fn the_wide_list_stays_centred_beside_the_docked_panel() {
+        for (w, h) in [(1280, 720), (1366, 768), (1920, 1080), (1920, 1200)]
+            .into_iter()
+            .chain([(2560, 1440), (3440, 1440), (3840, 2160)])
+        {
+            let wide = compute_wide_movie_list_layout(w, h).unwrap();
+            let parent = crate::ui::movies_credits_shell::MOVIES_CREDITS_PAGE;
+            let parent = menu_page::compute_wide_layout(&parent, w, h).unwrap();
+            assert!(wide.page.is_wide(), "{w}x{h}");
+            assert_eq!(wide.page.right_panel, parent.right_panel, "{w}x{h}");
+            assert_eq!(wide.page.lower_strip, parent.lower_strip, "{w}x{h}");
+            assert_eq!(wide.page.status_help, parent.status_help, "{w}x{h}");
+
+            let page = crate::ui::shell::geom::fit_window(w, h, compute_movie_list_layout);
+            let step = wide.page.scale.factor().ceil() as i32 + 1;
+            for (placed, centred) in [(wide.list, page.list), (wide.prompt, page.prompt)] {
+                assert!((placed.x - centred.x).abs() <= step, "{w}x{h}");
+                assert!((placed.w - centred.w).abs() <= 1, "{w}x{h}");
+                assert_eq!((placed.y, placed.h), (centred.y, centred.h), "{w}x{h}");
+                assert!(placed.x + placed.w < wide.page.right_panel.top.x, "{w}x{h}");
+            }
+            // Its frame and rows derive from whole authored pixels.
+            let authored = wide.page.scale.base_rect(wide.list);
+            assert_eq!((authored.w, authored.h), (399, 304), "{w}x{h}");
+            assert_eq!(wide.page.scale.scale_rect(authored), wide.list, "{w}x{h}");
+        }
+        for (w, h) in [(640, 480), (800, 600), (1024, 768), (1280, 1024)] {
+            assert!(compute_wide_movie_list_layout(w, h).is_none(), "{w}x{h}");
+        }
     }
 
     fn files(progress: MovieProgress) -> Vec<&'static str> {

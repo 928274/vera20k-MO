@@ -198,7 +198,7 @@ fn inspect_family(
 mod tests {
     use super::*;
     use crate::assets::asset_manager::test_support::TestDirectory;
-    use crate::map::source::test_support::make_new_format_mix_bytes;
+    use crate::assets::mix_archive::test_support::make_new_format_mix_bytes;
 
     #[test]
     fn discovery_uses_real_loose_and_numbered_archive_winners() {

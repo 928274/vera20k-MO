@@ -120,7 +120,7 @@ fn built_in_scheme(name: &str) -> Option<ColorSchemeEntry> {
 ///
 /// `Default` is YR's own: the eight-priority table and no extra colours.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+    Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize,
 )]
 pub struct SkirmishColorMode {
     unlimited: bool,
@@ -135,6 +135,25 @@ pub struct SkirmishColorMode {
     extra_entries: [u8; MAX_EXTRA_COLORS],
     #[serde(default)]
     extra_count: u8,
+}
+
+impl std::hash::Hash for SkirmishColorMode {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash as _;
+        self.unlimited.hash(state);
+        // MO: `mo_color_order` joins the hash only when authored, so a stock
+        // game's configuration hash stays upstream's. v0.4.8 folds this
+        // struct whole into `RuleSet::simulation_config_hash`
+        // (`b"skirmish-colors-v1"`); a fork-only field written even as
+        // `false` would shift that digest and make every released player
+        // save fail its rules-hash check. A MO rules load (MENTAL_OMEGA)
+        // still hashes differently, as its colour table really differs.
+        if self.mo_color_order {
+            self.mo_color_order.hash(state);
+        }
+        self.extra_entries.hash(state);
+        self.extra_count.hash(state);
+    }
 }
 
 impl SkirmishColorMode {
@@ -272,7 +291,7 @@ impl SkirmishColorMode {
     /// Read the mode from one rules load. A listed name the rules `[Colors]`
     /// leaves out is appended to `schemes` from the built-in definitions, so
     /// every consumer of the scheme list sees it.
-    pub(crate) fn from_ini(ini: &IniFile, schemes: &mut Vec<ColorSchemeEntry>) -> Self {
+    pub fn from_ini(ini: &IniFile, schemes: &mut Vec<ColorSchemeEntry>) -> Self {
         // Phobos reads the key with the native ReadBool semantics and its
         // Phobos reads the key with the native ReadBool semantics and its
         // constructor default of false. Its hook owns every colour index.
@@ -372,6 +391,33 @@ mod tests {
         assert_eq!(mode.entry_for_priority(7), 8, "Orange");
         assert_eq!(mode.scheme_index_for_priority(6), 15);
         assert_eq!(SkirmishColorMode::VANILLA.entry_for_priority(6), 8);
+    }
+
+    /// v0.4.8 folds `SkirmishColorMode` whole into
+    /// `RuleSet::simulation_config_hash` (`b"skirmish-colors-v1"`), which a
+    /// released player save compares on load. MO's extra colour-order field
+    /// may only enter that digest when authored: a stock game keeps upstream's
+    /// field sequence, while a MO rules load really does differ.
+    #[test]
+    fn an_unauthored_mo_color_order_leaves_the_stock_config_hash_alone() {
+        use std::hash::{Hash, Hasher};
+
+        use crate::util::state_hasher::StateHasher;
+
+        let digest = |mode: SkirmishColorMode| {
+            let mut hasher = StateHasher::new();
+            mode.hash(&mut hasher);
+            hasher.finish()
+        };
+        let stock = {
+            let mut hasher = StateHasher::new();
+            false.hash(&mut hasher);
+            [0u8; MAX_EXTRA_COLORS].hash(&mut hasher);
+            0u8.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(digest(SkirmishColorMode::VANILLA), stock);
+        assert_ne!(digest(SkirmishColorMode::MENTAL_OMEGA), stock);
     }
 
     #[cfg(feature = "phobos")]

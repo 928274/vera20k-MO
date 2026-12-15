@@ -17,19 +17,7 @@ use crate::sim::movement::slope_transition::SlopeTransitionState;
 ///
 /// Affects occupancy checks, rendering, and targeting. Ground units block
 /// ground cells; air units occupy the air layer and can fly over obstacles.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum MovementLayer {
-    /// Standard ground surface.
-    Ground,
-    /// Elevated bridge deck above the ground/water layer.
-    Bridge,
-    /// Airborne (aircraft, jumpjets at altitude).
-    Air,
-    /// Burrowed underground (tunnel units).
-    Underground,
-}
+pub use crate::sim::sim_geo::MovementLayer;
 
 /// Derived test view of Fly height versus target ([`LocomotorState::air_phase`]).
 /// This is neither serialized controller state nor native takeoff/landing flags.
@@ -290,7 +278,7 @@ impl LocomotorState {
 
     pub(crate) fn fly_runtime(&self) -> Option<&super::fly_height::FlyRuntime> {
         match (self.kind, &self.runtime_payload) {
-            (LocomotorKind::Fly, LocomotorRuntimePayload::Fly(state)) => Some(state),
+            (LocomotorKind::Fly, LocomotorRuntimePayload::Fly(state)) => Some(state.as_ref()),
             _ => None,
         }
     }
@@ -309,7 +297,7 @@ impl LocomotorState {
 
     pub(crate) fn fly_runtime_mut(&mut self) -> Option<&mut super::fly_height::FlyRuntime> {
         match (self.kind, &mut self.runtime_payload) {
-            (LocomotorKind::Fly, LocomotorRuntimePayload::Fly(state)) => Some(state),
+            (LocomotorKind::Fly, LocomotorRuntimePayload::Fly(state)) => Some(state.as_mut()),
             _ => None,
         }
     }
@@ -323,14 +311,14 @@ impl LocomotorState {
 
     pub fn rocket_runtime(&self) -> Option<&super::rocket_movement::RocketRuntime> {
         match (self.kind, &self.runtime_payload) {
-            (LocomotorKind::Rocket, LocomotorRuntimePayload::Rocket(state)) => Some(state),
+            (LocomotorKind::Rocket, LocomotorRuntimePayload::Rocket(state)) => Some(state.as_ref()),
             _ => None,
         }
     }
 
     pub fn rocket_runtime_mut(&mut self) -> Option<&mut super::rocket_movement::RocketRuntime> {
         match (self.kind, &mut self.runtime_payload) {
-            (LocomotorKind::Rocket, LocomotorRuntimePayload::Rocket(state)) => Some(state),
+            (LocomotorKind::Rocket, LocomotorRuntimePayload::Rocket(state)) => Some(state.as_mut()),
             _ => None,
         }
     }
@@ -407,14 +395,18 @@ impl LocomotorState {
     /// The active Hover object's state.
     pub(crate) fn hover_runtime(&self) -> Option<&super::hover::HoverRuntime> {
         match (self.kind, &self.runtime_payload) {
-            (LocomotorKind::Hover, LocomotorRuntimePayload::Hover(runtime)) => Some(runtime),
+            (LocomotorKind::Hover, LocomotorRuntimePayload::Hover(runtime)) => {
+                Some(runtime.as_ref())
+            }
             _ => None,
         }
     }
 
     pub(crate) fn hover_runtime_mut(&mut self) -> Option<&mut super::hover::HoverRuntime> {
         match (self.kind, &mut self.runtime_payload) {
-            (LocomotorKind::Hover, LocomotorRuntimePayload::Hover(runtime)) => Some(runtime),
+            (LocomotorKind::Hover, LocomotorRuntimePayload::Hover(runtime)) => {
+                Some(runtime.as_mut())
+            }
             _ => None,
         }
     }
@@ -422,7 +414,9 @@ impl LocomotorState {
     /// The active Tunnel object's state.
     pub fn tunnel_runtime(&self) -> Option<&super::tunnel_movement::TunnelRuntime> {
         match (self.kind, &self.runtime_payload) {
-            (LocomotorKind::Tunnel, LocomotorRuntimePayload::Tunnel(runtime)) => Some(runtime),
+            (LocomotorKind::Tunnel, LocomotorRuntimePayload::Tunnel(runtime)) => {
+                Some(runtime.as_ref())
+            }
             _ => None,
         }
     }
@@ -432,7 +426,9 @@ impl LocomotorState {
         &mut self,
     ) -> Option<&mut super::tunnel_movement::TunnelRuntime> {
         match (self.kind, &mut self.runtime_payload) {
-            (LocomotorKind::Tunnel, LocomotorRuntimePayload::Tunnel(runtime)) => Some(runtime),
+            (LocomotorKind::Tunnel, LocomotorRuntimePayload::Tunnel(runtime)) => {
+                Some(runtime.as_mut())
+            }
             _ => None,
         }
     }
@@ -441,12 +437,14 @@ impl LocomotorState {
     /// reach this crate's `pub(crate)` writer.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_tunnel_runtime_for_test(&mut self, runtime: super::tunnel_movement::TunnelRuntime) {
-        self.runtime_payload = LocomotorRuntimePayload::Tunnel(runtime);
+        self.runtime_payload = LocomotorRuntimePayload::Tunnel(Box::new(runtime));
     }
 
     pub(crate) fn teleport_runtime(&self) -> Option<&super::teleport_movement::TeleportRuntime> {
         match (self.kind, &self.runtime_payload) {
-            (LocomotorKind::Teleport, LocomotorRuntimePayload::Teleport(runtime)) => Some(runtime),
+            (LocomotorKind::Teleport, LocomotorRuntimePayload::Teleport(runtime)) => {
+                Some(runtime.as_ref())
+            }
             _ => None,
         }
     }
@@ -455,7 +453,9 @@ impl LocomotorState {
         &mut self,
     ) -> Option<&mut super::teleport_movement::TeleportRuntime> {
         match (self.kind, &mut self.runtime_payload) {
-            (LocomotorKind::Teleport, LocomotorRuntimePayload::Teleport(runtime)) => Some(runtime),
+            (LocomotorKind::Teleport, LocomotorRuntimePayload::Teleport(runtime)) => {
+                Some(runtime.as_mut())
+            }
             _ => None,
         }
     }
@@ -544,16 +544,20 @@ impl LocomotorState {
 
     pub fn jumpjet_runtime(&self) -> Option<&super::jumpjet_movement::JumpjetRuntime> {
         match (self.active_kind(), &self.runtime_payload) {
-            (LocomotorKind::Jumpjet, LocomotorRuntimePayload::Jumpjet(state)) => Some(state),
+            (LocomotorKind::Jumpjet, LocomotorRuntimePayload::Jumpjet(state)) => {
+                Some(state.as_ref())
+            }
             _ => None,
         }
     }
 
-    pub(crate) fn jumpjet_runtime_mut(
+    pub fn jumpjet_runtime_mut(
         &mut self,
     ) -> Option<&mut super::jumpjet_movement::JumpjetRuntime> {
         match (self.kind, &mut self.runtime_payload) {
-            (LocomotorKind::Jumpjet, LocomotorRuntimePayload::Jumpjet(state)) => Some(state),
+            (LocomotorKind::Jumpjet, LocomotorRuntimePayload::Jumpjet(state)) => {
+                Some(state.as_mut())
+            }
             _ => None,
         }
     }
@@ -789,7 +793,7 @@ impl LocomotorState {
     }
 
     /// The suspended object a piggyback displaced, with any stash of its own.
-    pub(crate) fn piggyback(&self) -> &Option<StashedLocomotor> {
+    pub fn piggyback(&self) -> &Option<StashedLocomotor> {
         &self.piggyback
     }
 
@@ -904,7 +908,7 @@ impl LocomotorState {
     }
 
     /// The type's `MovementZone=`.
-    pub(crate) fn movement_zone(&self) -> MovementZone {
+    pub fn movement_zone(&self) -> MovementZone {
         self.movement_zone
     }
 

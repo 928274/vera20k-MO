@@ -2,7 +2,8 @@ name: Release
 
 # Downloadable builds of the game for players who do not compile it: one
 # installer per platform and nothing else (a Windows setup program, a macOS disk
-# image each for Apple Silicon and Intel Macs, and a Linux AppImage). This
+# image each for Apple Silicon and Intel Macs, and a Linux AppImage each for
+# x64 and ARM64 PCs). This
 # project changes too fast for every main commit to be a release, so there are
 # two kinds, both started by hand (and
 # nightly.yml starts a dev build of main each day that main has changed):
@@ -164,7 +165,7 @@ jobs:
             echo "| tag | \`$tag\` |"
             echo "| publish | \`$publish\` |"
           } >> "$GITHUB_STEP_SUMMARY"
-      # Once for all four installers: about.toml names every target, so the
+      # Once for all five installers: about.toml names every target, so the
       # notices are the same on any runner (v0.2.5's Apple Silicon and Intel
       # Mac images hold byte-identical ones). Here, before the builds, a crate
       # with an unrecognized or GPL-incompatible license stops the release
@@ -203,12 +204,24 @@ jobs:
             target: windows-x64
             rust-target: x86_64-pc-windows-msvc
             program: vera20k.exe
+            lto: fat
           # The oldest supported Ubuntu runner, so the build also runs on
           # distributions with an older glibc.
           - os: ubuntu-22.04
             target: linux-x64
             rust-target: x86_64-unknown-linux-gnu
             program: vera20k
+            lto: fat
+          # 64-bit ARM Linux, such as a Raspberry Pi 5 or Asahi Linux on an
+          # Apple Silicon Mac, on the oldest supported Ubuntu ARM runner for
+          # the same reason. Use thin LTO (with codegen-units = 1 and full PGO)
+          # to keep the instrumented pass within the 16 GiB hosted runner's
+          # memory limit (fat LTO hit exit 143 / runner shutdown on 48075671502).
+          - os: ubuntu-22.04-arm
+            target: linux-arm64
+            rust-target: aarch64-unknown-linux-gnu
+            program: vera20k
+            lto: thin
           # Apple Silicon jobs here use macos-15, not macos-latest (macOS 26),
           # which dropped this job unstarted ("not acquired by Runner of type
           # hosted") in four of five attempts on 2026-11-03 and 04. The oldest
@@ -217,12 +230,14 @@ jobs:
             target: macos-arm64
             rust-target: aarch64-apple-darwin
             program: vera20k
+            lto: fat
           # Intel Macs, built and started on GitHub's last Intel image, which
           # it supports until about August 2027.
           - os: macos-15-intel
             target: macos-x64
             rust-target: x86_64-apple-darwin
             program: vera20k
+            lto: fat
     steps:
       # The program embeds text files (shaders, the capture contract); keep
       # their LF bytes instead of the Windows runner's CRLF checkout.
@@ -276,6 +291,7 @@ jobs:
         env:
           VERA20K_COMMIT: ${{ needs.prepare.outputs.sha }}
           VERA20K_LANGUAGE_FOLDER: '1'
+          CARGO_PROFILE_SHIPPING_LTO: ${{ matrix.lto }}
         run: python .github/release/pgo.py ${{ matrix.rust-target }}
       - name: Package
         id: package
@@ -296,14 +312,14 @@ jobs:
           # The files the platform's installer takes from this folder.
           cp "dist/pgo-optimized/${{ matrix.program }}" config.toml.example LICENSE-GPL \
             dist/THIRD_PARTY_LICENSES.html "dist/$name/"
-          cp maps/Arctic_Circle_16_Ice_Passages.map "dist/$name/Maps/"
-          cp Terrain/vera_ice.mix Terrain/vera_ice_tiles.ini "dist/$name/Terrain/"
+          cp data/Maps/Arctic_Circle_16_Ice_Passages.map "dist/$name/Maps/"
+          cp data/Terrain/vera_ice.mix data/Terrain/vera_ice_tiles.ini "dist/$name/Terrain/"
           python - "dist/$name/${{ matrix.program }}" <<'PYTHON'
           from pathlib import Path
           import sys
           program = Path(sys.argv[1]).read_bytes()
           for name in ('vera_ice.mix', 'vera_ice_tiles.ini'):
-              if (Path('Terrain') / name).read_bytes() in program:
+              if (Path('data/Terrain') / name).read_bytes() in program:
                   sys.exit(f'{name} is still embedded in the game executable')
           PYTHON
           bash .github/release/languages.sh "dist/$name"
@@ -456,7 +472,7 @@ jobs:
           }
           foreach ($file in 'vera_ice.mix', 'vera_ice_tiles.ini') {
             $path = "Terrain\$file"
-            if ((Get-FileHash (Join-Path $app $path)).Hash -ne (Get-FileHash $path).Hash) {
+            if ((Get-FileHash (Join-Path $app $path)).Hash -ne (Get-FileHash "data\$path").Hash) {
               throw "setup did not install the release's $path"
             }
           }
@@ -464,7 +480,7 @@ jobs:
           $map = Join-Path $app "Maps\$mapFile"
           $receipt = Join-Path $app 'Maps\.Arctic_Circle_16_Ice_Passages.installed'
           if (-not (Test-Path $receipt -PathType Leaf)) { throw 'setup did not record the installed map' }
-          if ((Get-FileHash $map).Hash -ne (Get-FileHash "maps\$mapFile").Hash) {
+          if ((Get-FileHash $map).Hash -ne (Get-FileHash "data\Maps\$mapFile").Hash) {
             throw 'setup did not install the release skirmish map'
           }
           $config = Read-Config
@@ -494,7 +510,7 @@ jobs:
           $code = Install $second
           if ($code -ne 0) { Get-Content $log; throw "upgrade failed with exit code $code" }
           if ((Get-Content $map) -ne 'player edits') { throw 'upgrade overwrote an edited map' }
-          if ((Get-FileHash $tileIni).Hash -ne (Get-FileHash 'Terrain\vera_ice_tiles.ini').Hash) {
+          if ((Get-FileHash $tileIni).Hash -ne (Get-FileHash 'data\Terrain\vera_ice_tiles.ini').Hash) {
             throw 'upgrade left the previous terrain definition in place'
           }
           if (Test-Path $droppedLanguage) { throw 'upgrade kept a language the release dropped' }
@@ -618,9 +634,9 @@ jobs:
           test -f "$mount/.background.tiff"
           test -f "$mount/.DS_Store"
           map=Arctic_Circle_16_Ice_Passages.map
-          cmp "maps/$map" "$app/Contents/Resources/Maps/$map"
+          cmp "data/Maps/$map" "$app/Contents/Resources/Maps/$map"
           for file in vera_ice.mix vera_ice_tiles.ini; do
-            cmp "Terrain/$file" "$app/Contents/Resources/Terrain/$file"
+            cmp "data/Terrain/$file" "$app/Contents/Resources/Terrain/$file"
           done
           test -f "$app/Contents/Resources/README.txt"
           test -f "$app/Contents/Resources/VERA20K.icns"
@@ -678,9 +694,9 @@ jobs:
           test "$(readlink "$root/AppRun")" = usr/bin/vera20k
           cmp "$root/usr/bin/vera20k" dist/pgo-optimized/vera20k
           map=Arctic_Circle_16_Ice_Passages.map
-          cmp "maps/$map" "$root/usr/share/vera20k/Maps/$map"
+          cmp "data/Maps/$map" "$root/usr/share/vera20k/Maps/$map"
           for file in vera_ice.mix vera_ice_tiles.ini; do
-            cmp "Terrain/$file" "$root/usr/share/vera20k/Terrain/$file"
+            cmp "data/Terrain/$file" "$root/usr/share/vera20k/Terrain/$file"
           done
           test -f "$root/usr/share/doc/vera20k/README.txt"
           test -f "$root/vera20k.png"
@@ -782,7 +798,11 @@ jobs:
     needs: [prepare, test]
     if: inputs.promote == ''
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # Room for the Intel Mac leg (below), which has no timing on Apple Silicon
+    # yet; the Apple Silicon leg has taken up to 44 minutes (47566381962).
+    # It holds nothing up: in a first run, the Mac builds and signing that the
+    # update test also waits for have ended 45 to 89 minutes after this job.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -793,11 +813,19 @@ jobs:
           - os: ubuntu-22.04
             target: linux-x64
             program: vera20k
+          - os: ubuntu-22.04-arm
+            target: linux-arm64
+            program: vera20k
           - os: macos-15
             target: macos-arm64
             program: vera20k
-          - os: macos-15-intel
+          # Intel Macs' programs are built here for Intel on Apple Silicon, and
+          # the update test runs them on Intel. From 2 to 9 December 2026 the
+          # Intel runner took 30 to 55 minutes to build them and timed out on
+          # 48075671502; Apple Silicon took 18 to 42 for its own two.
+          - os: macos-15
             target: macos-x64
+            rust-target: x86_64-apple-darwin
             program: vera20k
     steps:
       - name: Check out with LF line endings
@@ -807,7 +835,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
+          targets: ${{ matrix.rust-target }}
+      # The Intel Mac leg adds its target to the cache key: rust-cache keys on
+      # the runner's OS and CPU, which both Mac legs share.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.rust-target }}
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
@@ -818,12 +851,14 @@ jobs:
           sudo apt-get install -y libasound2-dev pkg-config
       # update-programs/ gathers what the update test takes from this job: the
       # throwaway signing key, the programs and the newest release's installer.
+      # A leg with a rust-target builds for it, into its own target folder.
       - name: Build the older test program
         shell: bash
         env:
           VERA20K_COMMIT: ${{ needs.prepare.outputs.sha }}
           VERA20K_UPDATE_URL: http://127.0.0.1:47311/
           VERA20K_UPDATE_UNATTENDED: '1'
+          RUST_TARGET: ${{ matrix.rust-target }}
         run: |
           set -euo pipefail
           key="$(python -m tools.update_test key update-programs/key)"
@@ -833,9 +868,10 @@ jobs:
           path = pathlib.Path("Cargo.toml")
           path.write_text(re.sub(r'(?m)^version = ".*"$', 'version = "0.0.1"', path.read_text(), count=1), newline="\n")
           PY
-          VERA20K_UPDATE_KEY="$key" cargo build --profile fast -p vera20k --no-default-features --bin vera20k
+          VERA20K_UPDATE_KEY="$key" cargo build --profile fast -p vera20k --no-default-features --bin vera20k \
+            ${RUST_TARGET:+--target "$RUST_TARGET"}
           mkdir -p update-programs/older
-          cp "target/fast/${{ matrix.program }}" update-programs/older/
+          cp "target/${RUST_TARGET:+$RUST_TARGET/}fast/${{ matrix.program }}" update-programs/older/
       - name: Fetch the newest release to update from
         id: previous
         shell: bash
@@ -862,7 +898,7 @@ jobs:
             echo "::notice::This build raises updater-version from $theirs to $ours; $tag offers it as a download by hand."
             exit 0
           fi
-          # Releases before the first Intel Mac build have no macos-x64 installer.
+          # Releases before the first Intel Mac and ARM64 Linux builds lack their installers.
           if [ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq \
               "[.assets[].name | select(startswith(\"vera20k-${tag#v}-${{ matrix.target }}\"))] | length")" = 0 ]; then
             echo "::notice::$tag has no ${{ matrix.target }} installer, so no player updates from it."
@@ -881,20 +917,22 @@ jobs:
         env:
           VERA20K_UPDATE_URL: http://127.0.0.1:47311/
           VERA20K_UPDATE_UNATTENDED: '1'
+          RUST_TARGET: ${{ matrix.rust-target }}
         run: |
           set -euo pipefail
           VERA20K_COMMIT="$(git rev-parse --short=7 HEAD)" VERA20K_UPDATE_KEY="$TEST_UPDATE_KEY" \
             cargo build --profile fast -p vera20k --no-default-features --bin vera20k \
-            --target-dir "$GITHUB_WORKSPACE/target"
+            --target-dir "$GITHUB_WORKSPACE/target" ${RUST_TARGET:+--target "$RUST_TARGET"}
       # One tar file, since an artifact drops the programs' executable bit.
       - name: Pack the test programs
         shell: bash
         env:
           TAG: ${{ steps.previous.outputs.tag }}
+          RUST_TARGET: ${{ matrix.rust-target }}
         run: |
           set -euo pipefail
           if [ -n "$TAG" ]; then
-            cp "target/fast/${{ matrix.program }}" update-programs/newest-release/
+            cp "target/${RUST_TARGET:+$RUST_TARGET/}fast/${{ matrix.program }}" update-programs/newest-release/
             echo "$TAG" > update-programs/newest-release/tag
           fi
           tar -cf update-programs.tar update-programs
@@ -938,6 +976,9 @@ jobs:
             program: vera20k.exe
           - os: ubuntu-22.04
             target: linux-x64
+            program: vera20k
+          - os: ubuntu-22.04-arm
+            target: linux-arm64
             program: vera20k
           - os: macos-15
             target: macos-arm64
@@ -1038,7 +1079,7 @@ jobs:
         # not the build's 22.04: rust-cache keys on the OS family, not its
         # version, so a cache saved on the newer image could hand 22.04 build
         # scripts linked against a glibc it lacks.
-        os: [windows-latest, ubuntu-latest, macos-15, macos-15-intel]
+        os: [windows-latest, ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel]
     uses: ./.github/workflows/test.yml
     with:
       os: ${{ matrix.os }}
@@ -1080,9 +1121,9 @@ jobs:
           filter: blob:none
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          # Only the final installers: Windows, Linux and the signed Intel Mac
-          # image, not Mac staging or failure diagnostics. The next step adds
-          # the signed Apple Silicon image.
+          # Only the final installers: Windows, x64 Linux and the signed Intel
+          # Mac image, not Mac staging or failure diagnostics. The next steps
+          # add the signed Apple Silicon image and the ARM64 Linux AppImage.
           pattern: '*-x64'
           path: dist
           merge-multiple: true
@@ -1090,21 +1131,26 @@ jobs:
         with:
           name: macos-arm64
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-arm64
+          path: dist
       - name: Check the installers
         shell: bash
         run: |
           set -euo pipefail
           # `gh release create TAG dist/*` uploads every match, so dist/ must hold
-          # exactly the four installers, as regular files.
+          # exactly the five installers, as regular files.
           cd dist
           ls -l
           for pattern in 'vera20k-*-windows-x64-*-setup.exe' 'vera20k-*-macos-arm64-*.dmg' \
-            'vera20k-*-macos-x64-*.dmg' 'vera20k-*-linux-x64-*.AppImage'; do
+            'vera20k-*-macos-x64-*.dmg' 'vera20k-*-linux-x64-*.AppImage' \
+            'vera20k-*-linux-arm64-*.AppImage'; do
             test "$(find . -maxdepth 1 -type f -name "$pattern" | wc -l)" -eq 1 \
               || { echo "!! dist/ needs exactly one $pattern" >&2; exit 1; }
           done
-          test "$(find . -mindepth 1 | wc -l)" -eq 4 \
-            || { echo '!! dist/ holds more than the four installers' >&2; exit 1; }
+          test "$(find . -mindepth 1 | wc -l)" -eq 5 \
+            || { echo '!! dist/ holds more than the five installers' >&2; exit 1; }
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/vera20k-*
@@ -1223,12 +1269,13 @@ jobs:
           # and nothing else: an asset added to the dev build by hand fails here
           # rather than reach players.
           ls -l
-          if [ "$(find . -mindepth 1 | wc -l)" -ne 4 ]; then
-            echo "!! $FROM must hold exactly its four installers" >&2
+          if [ "$(find . -mindepth 1 | wc -l)" -ne 5 ]; then
+            echo "!! $FROM must hold exactly its five installers" >&2
             exit 1
           fi
           shopt -s nullglob
-          for kind in 'windows-x64 -setup.exe' 'macos-arm64 .dmg' 'macos-x64 .dmg' 'linux-x64 .AppImage'; do
+          for kind in 'windows-x64 -setup.exe' 'macos-arm64 .dmg' 'macos-x64 .dmg' 'linux-x64 .AppImage' \
+            'linux-arm64 .AppImage'; do
             read -r platform ext <<< "$kind"
             found=(vera20k-"$version"-"$platform"-"$stamp"-*"$ext")
             if [ "${#found[@]}" -ne 1 ]; then

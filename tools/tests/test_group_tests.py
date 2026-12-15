@@ -9,6 +9,9 @@ CORE_MANIFEST = '''
 [package]
 name = "vera20k-core"
 
+[lib]
+path = "core_lib.rs"
+
 [package.metadata.test-groups]
 sim = ["sim"]
 sim-combat = ["sim::combat"]
@@ -23,7 +26,7 @@ tests-sim-world = []
 tests-rules = []
 '''
 SOURCES = {
-    'Cargo.toml': '[package]\nname = "vera20k"\n',
+    'Cargo.toml': '[package]\nname = "vera20k"\n\n[workspace]\nmembers = ["src"]\n',
     'src/Cargo.toml': CORE_MANIFEST,
     'src/lib.rs': 'mod app;\n',
     'src/core_lib.rs': 'pub mod rules;\npub mod sim;\n',
@@ -96,6 +99,36 @@ class TestGroupTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no test group'):
             group_tests.lend(self.root, 'sim::ammo::tests', 'combat')
 
+    def test_split_crates_are_read_from_workspace_members(self):
+        (self.root / 'Cargo.toml').write_text(
+            '[package]\nname = "vera20k"\n\n[workspace]\nmembers = ["src", "src/util"]\n', encoding='utf-8')
+        files = {
+            'src/util/Cargo.toml': ('[package]\nname = "vera20k-util"\nbuild = "../groups_build.rs"\n\n'
+                                    '[lib]\npath = "lib.rs"\n\n[package.metadata.test-groups]\nutil = ["util"]\n\n'
+                                    '[features]\ntest-focus = []\ntests-util = []\n'),
+            # A root on one line, attribute first, still declares its module.
+            'src/util/lib.rs': '#[path = "mod.rs"] pub mod util;\n',
+            'src/util/mod.rs': '#[cfg(test)]\nmod tests {}\n',
+            'src/groups_build.rs': '#[cfg(test)]\nmod tests {}\n',
+        }
+        for name, text in files.items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(text, encoding='utf-8')
+        crate = group_tests.load(self.root)['vera20k-util']
+        self.assertEqual(crate.top_modules, frozenset({'util'}))
+        self.assertEqual((crate.manifest, crate.crate_root, crate.build_script, crate.library),
+                         ('src/util/Cargo.toml', 'src/util/lib.rs', 'src/groups_build.rs', 'vera20k_util'))
+        modules = [mod.module for mod in group_tests.test_modules(self.root, group_tests.load(self.root))]
+        self.assertIn('util::tests', modules)
+        group_tests.tag(self.root)
+        self.assertEqual(group_tests.problems(self.root), [])
+
+        # A crate Cargo reaches only as a path dependency is no member the tools read.
+        (self.root / 'Cargo.toml').write_text(
+            '[package]\nname = "vera20k"\n\n[workspace]\nmembers = ["src"]\n', encoding='utf-8')
+        self.assertIn('src/util/Cargo.toml: lists test groups but is not in [workspace] members',
+                      group_tests.problems(self.root))
+
     def test_a_long_borrower_list_is_written_the_way_rustfmt_writes_it(self):
         terms = ['test', 'any(tests_sim_world_c_o, tests_sim_world_a_b, tests_sim_world_p_s, tests_sim_world_t_z)']
         self.assertEqual(group_tests.attribute(terms, ''), (
@@ -108,6 +141,46 @@ class TestGroupTests(unittest.TestCase):
             '        tests_sim_world_t_z\n'
             '    )\n'
             '))]'))
+
+    def test_tag_preserves_crlf_offsets_without_corrupting_file(self):
+        path = self.root / 'src/sim/ammo.rs'
+        path.write_bytes(b'pub fn a() {}\r\npub fn b() {}\r\n#[cfg(test)]\r\nmod tests {}\r\n')
+        group_tests.tag(self.root)
+        self.assertEqual(
+            path.read_bytes(),
+            b'pub fn a() {}\r\npub fn b() {}\r\n#[cfg(all(test, tests_sim))]\r\nmod tests {}\r\n',
+        )
+
+    def test_nested_split_crate_with_path_modules_owns_only_its_declared_files(self):
+        (self.root / 'Cargo.toml').write_text(
+            '[package]\nname = "vera20k"\n\n[workspace]\nmembers = ["src", "src/sim/base"]\n',
+            encoding='utf-8',
+        )
+        files = {
+            'src/sim/base/Cargo.toml': (
+                '[package]\nname = "vera20k-sim-base"\nbuild = "../../groups_build.rs"\n\n'
+                '[lib]\npath = "lib.rs"\n\n[package.metadata.test-groups]\n'
+                'sim-base = ["sim"]\n\n[features]\ntest-focus = []\ntests-sim-base = []\n'
+            ),
+            'src/sim/base/lib.rs': '#[path = ".."]\npub mod sim {\n    pub mod rng;\n}\n',
+            'src/sim/rng.rs': '#[cfg(test)]\n#[path = "rng_extra_tests.rs"]\nmod tests;\n',
+            'src/sim/rng_extra_tests.rs': '#[cfg(test)]\nmod inner {}\n',
+            'src/sim/base_plan.rs': '#[cfg(test)]\nmod tests {}\n',
+            'src/sim/mod.rs': 'pub mod ammo;\npub mod base_plan;\n',
+            'src/groups_build.rs': 'fn main() {}\n',
+        }
+        for name, text in files.items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(text, encoding='utf-8')
+        crates = group_tests.load(self.root)
+        by_file = {
+            mod.path.relative_to(self.root).as_posix(): mod.package
+            for mod in group_tests.test_modules(self.root, crates)
+        }
+        self.assertEqual(by_file['src/sim/rng.rs'], 'vera20k-sim-base')
+        self.assertEqual(by_file['src/sim/rng_extra_tests.rs'], 'vera20k-sim-base')
+        self.assertEqual(by_file['src/sim/base_plan.rs'], 'vera20k-core')
+        self.assertEqual(by_file['src/sim/ammo.rs'], 'vera20k-core')
 
 
 if __name__ == '__main__':

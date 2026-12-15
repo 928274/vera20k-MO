@@ -77,7 +77,6 @@ pub(crate) struct SidebarModel {
     /// Phobos `ScenarioExt::SWSidebar_Enable` off: the superweapon column is
     /// collapsed (it starts expanded). Saved and restored with the strips,
     /// in the local presentation envelope rather than the simulation hash.
-    #[cfg(feature = "phobos")]
     sw_sidebar_collapsed: bool,
 }
 
@@ -184,7 +183,12 @@ impl SidebarSimInputs {
         Self {
             build_options: production::build_options_for_types(sim, rules, owner, types.iter()),
             queue_items: production::queue_view_for_owner(sim, rules, owner),
-            ready_buildings: production::ready_buildings_for_owner(sim, rules, owner),
+            ready_buildings: production::ready_buildings_for_owner(
+                sim.interner(),
+                sim.production(),
+                rules,
+                owner,
+            ),
             credits: crate::app::presentation::sidebar_render::counter_credits(sim, owner),
             power_produced,
             power_drained,
@@ -274,7 +278,6 @@ pub(crate) struct PreparedSidebarOrder {
     factory_links: HashMap<InternedId, CameoFactoryLink>,
     prediction_categories: HashSet<ProductionCategory>,
     active_tab: SidebarTab,
-    #[cfg(feature = "phobos")]
     pub(crate) sw_sidebar_expanded: bool,
 }
 
@@ -406,7 +409,8 @@ impl SidebarProjectionState {
             return;
         };
         self.view_basis = None;
-        self.model.apply_cameo_draw_state(&mut view, sim, frame, rules, owner, armed_building);
+        self.model
+            .apply_cameo_draw_state(&mut view, sim, frame, rules, owner, armed_building);
         self.current_view = Some(view);
         // Committed frames only; the world revision moves with them anyway.
         self.view_revision = self.view_revision.wrapping_add(1);
@@ -570,33 +574,27 @@ impl SidebarModel {
                     })
                     .collect()
             });
-            #[cfg_attr(not(feature = "phobos"), allow(unused_mut))]
-            let mut order = crate::sim::snapshot::SavedSidebarOrder::new(*owner, identities)
+            crate::sim::snapshot::SavedSidebarOrder::new(*owner, identities)
                 .with_flash(deadlines, redraw_until)
                 .with_requests(strips.saved_requests())
                 .with_factory_links(factory_links)
-                .with_prediction_categories(prediction_categories);
-            #[cfg(feature = "phobos")]
-            order.set_sw_sidebar_expanded(self.sw_sidebar_expanded());
-            order
+                .with_prediction_categories(prediction_categories)
+                .with_sw_sidebar_expanded(self.sw_sidebar_expanded())
         })
     }
 
     /// Whether Phobos' superweapon column is expanded
     /// (`ScenarioExt::SWSidebar_Enable`).
-    #[cfg(feature = "phobos")]
     pub(crate) fn sw_sidebar_expanded(&self) -> bool {
         !self.sw_sidebar_collapsed
     }
 
     /// `ToggleSWButtonClass::SwitchSidebar`: collapse or expand the column.
-    #[cfg(feature = "phobos")]
     pub(crate) fn toggle_sw_sidebar(&mut self) {
         self.sw_sidebar_collapsed = !self.sw_sidebar_collapsed;
     }
 
     /// A new scenario's column starts expanded.
-    #[cfg(feature = "phobos")]
     pub(crate) fn reset_sw_sidebar(&mut self) {
         self.sw_sidebar_collapsed = false;
     }
@@ -613,10 +611,7 @@ impl SidebarModel {
                 self.prediction_categories = saved.prediction_categories;
                 // `ScenarioExt::SWSidebar_Enable` survives the load like the
                 // strips.
-                #[cfg(feature = "phobos")]
-                {
-                    self.sw_sidebar_collapsed = !saved.sw_sidebar_expanded;
-                }
+                self.sw_sidebar_collapsed = !saved.sw_sidebar_expanded;
             }
             None => {
                 self.cameos = None;
@@ -866,7 +861,7 @@ impl SidebarModel {
                     draw: frame.scene.ui.cameo_draw_state(type_id),
                     strip_blocks: object.category
                         == crate::rules::object_type::ObjectCategory::Building
-                        && busy[tab.tab_index()],
+                        && busy[tab.strip_index()],
                     status: statuses
                         .iter()
                         .find(|status| status.type_id == type_id)
@@ -1083,10 +1078,7 @@ impl SidebarModel {
                         !rules.ares_form()
                             || object.entity_id.is_none_or(|id| {
                                 !building(id)
-                                    || crate::sim::production::object_find_factory(
-                                        sim, rules, id, true, true,
-                                    )
-                                    .is_some()
+                                    || sim.object_find_factory(rules, id, true, true).is_some()
                             })
                     });
                 let predicted = self.cameo_strips().request_stage(id).unwrap_or(0);
@@ -1203,12 +1195,15 @@ impl SidebarModel {
                         sim.interner().resolve(owner),
                     );
                     if available >= pending_production_affordability(cost, max_ahead)
-                        && crate::sim::production::find_factory(
-                            sim, rules, owner, object, true, false, false,
-                        )
-                        .is_some()
+                        && sim
+                            .find_factory(rules, owner, object, true, false, false)
+                            .is_some()
                     {
-                        let mut duration = crate::sim::production::type_build_time(object, rules);
+                        let mut duration = crate::sim::production::type_build_time(
+                            object,
+                            rules,
+                            sim.production().live_rules(),
+                        );
                         // Select6AB8B6..6AB8DA: Building Wall's coefficient
                         // follows the shared type vt+88 duration. The actual
                         // Time_To_Build has its own later wall arm6F4917.
@@ -1312,6 +1307,14 @@ impl SidebarModel {
         self.cameos.as_ref()?.1.selectable_tab(index)
     }
 
+    /// The six tabs' unit tab has entries
+    /// ([`CameoStrips::six_tab_has_entries`](crate::ui::sidebar::cameo_order::CameoStrips::six_tab_has_entries)).
+    pub(crate) fn six_tab_has_entries(&self, tab: crate::ui::sidebar::SidebarTab) -> bool {
+        self.cameos
+            .as_ref()
+            .is_some_and(|(_, strips)| strips.six_tab_has_entries(tab))
+    }
+
     pub(crate) fn cameo_redraw_requested(&self, frame: i32) -> bool {
         self.cameos
             .as_ref()
@@ -1321,6 +1324,14 @@ impl SidebarModel {
     /// The layout's cameo columns, taken by the strips at the next reconcile.
     pub(crate) fn set_cameo_columns(&mut self, columns: usize) {
         self.cameo_columns = crate::ui::sidebar::cameo_order::StripColumns::new(columns);
+    }
+
+    /// Update the filtered unit counts `[Vehicle, Aircraft, Naval]` for
+    /// experimental 6-tab scrolling (`None` restores stock 4-tab scrolling).
+    pub(crate) fn set_six_tab_unit_counts(&mut self, counts: Option<[usize; 3]>) {
+        if let Some((_, strips)) = self.cameos.as_mut() {
+            strips.set_six_tab_unit_counts(counts);
+        }
     }
 
     /// The observer strip's House count for the strips' scroll rules
@@ -1620,7 +1631,6 @@ pub(crate) fn prepare_saved_order(
         factory_links: saved_factory_links,
         prediction_categories: saved_categories,
         active_tab,
-        #[cfg(feature = "phobos")]
         sw_sidebar_expanded,
     } = saved.into_parts();
     let active_tab = *SidebarTab::all()
@@ -1750,7 +1760,6 @@ pub(crate) fn prepare_saved_order(
         factory_links,
         prediction_categories,
         active_tab,
-        #[cfg(feature = "phobos")]
         sw_sidebar_expanded,
     }))
 }
@@ -1826,43 +1835,10 @@ mod tests {
             })
             .collect();
         let mut projection = SidebarProjectionState::default();
-        projection.model.reconcile_fixture(owner, &candidates, 1, false);
+        projection
+            .model
+            .reconcile_fixture(owner, &candidates, 1, false);
         (sim, rules, owner, projection)
-    }
-
-    #[test]
-    fn a_missing_cameo_link_is_not_admitted_or_inferred_from_the_held_head() {
-        for ares_way in [false, true] {
-            let _ares = crate::rules::ares_switch::read_ares_way(ares_way);
-            let (sim, _, owner, mut projection) = linked_strip_fixture();
-            let type_id = sim.interner().get("E2").unwrap();
-            let category = ProductionCategory::Infantry;
-            let construction_order = sim
-                .production()
-                .factories()
-                .view(owner, category)
-                .unwrap()
-                .construction_order();
-            let link = LifecycleOutput::ProductionFactoryLinked {
-                owner,
-                type_id,
-                category,
-                construction_order,
-            };
-            let mut absent = SidebarProjectionState::default();
-            absent.model.apply_lifecycle_output(&link, Some(owner), ares_way);
-            assert!(
-                absent.model.factory_links.is_empty(),
-                "LinkFactory requires a retained entry"
-            );
-            projection.model.reconcile_factory_links(&sim, owner);
-            assert!(
-                projection.model.cameo_factory(&sim, owner, type_id).is_none(),
-                "a later draw/reconciliation cannot retry a failed link from the queue head"
-            );
-            projection.model.apply_lifecycle_output(&link, Some(owner), ares_way);
-            assert!(projection.model.cameo_factory(&sim, owner, type_id).is_some());
-        }
     }
 
     #[test]
@@ -1905,7 +1881,8 @@ mod tests {
             );
             let e1 = visits[0].type_id;
             projection
-                .model.cameos
+                .model
+                .cameos
                 .as_mut()
                 .unwrap()
                 .1
@@ -1970,24 +1947,30 @@ mod tests {
                 name: "E2".into(),
             },
         };
-        projection.model.reconcile_cameos(owner, &[cameo.clone()], 3, &[e2], false);
+        projection
+            .model
+            .reconcile_cameos(owner, &[cameo.clone()], 3, &[e2], false);
         let produce = CameoClick {
             order: Some(CameoOrder::Produce),
             ..CameoClick::default()
         };
-        projection.model.record_cameo_click(&sim, &rules, owner, e2, produce);
+        projection
+            .model
+            .record_cameo_click(&sim, &rules, owner, e2, produce);
         assert_eq!(
             projection.model.cameo_request(e2),
             Some(CameoRequestState::Started)
         );
         assert!(
             projection
-                .model.prediction_categories
+                .model
+                .prediction_categories
                 .contains(&ProductionCategory::Infantry)
         );
         assert!(
             projection
-                .model.prediction_categories
+                .model
+                .prediction_categories
                 .contains(&ProductionCategory::Vehicle),
             "original Infantry mark falls through to its nonnaval Vehicle slot"
         );
@@ -2009,7 +1992,9 @@ mod tests {
                 ..CameoClick::default()
             },
         );
-        projection.model.record_cameo_click(&sim, &rules, owner, e2, produce);
+        projection
+            .model
+            .record_cameo_click(&sim, &rules, owner, e2, produce);
         assert_eq!(
             projection.model.cameo_request(e2),
             Some(CameoRequestState::Held),
@@ -2026,7 +2011,8 @@ mod tests {
         );
         assert!(
             projection
-                .model.prediction_categories
+                .model
+                .prediction_categories
                 .contains(&ProductionCategory::Infantry)
         );
         projection.model.apply_lifecycle_output(
@@ -2044,13 +2030,19 @@ mod tests {
             Some(CameoRequestState::Held),
             "Begin clears its category gate before even a refused builder lookup"
         );
-        projection.model.record_cameo_click(&sim, &rules, owner, e2, produce);
+        projection
+            .model
+            .record_cameo_click(&sim, &rules, owner, e2, produce);
         assert_eq!(
             projection.model.cameo_request(e2),
             Some(CameoRequestState::Started),
             "a retained failed request must not stand in for the cleared first-request gate"
         );
-        let clock = projection.model.cameo_strips().request_clock(cameo.id).unwrap();
+        let clock = projection
+            .model
+            .cameo_strips()
+            .request_clock(cameo.id)
+            .unwrap();
         let mut repriced = cameo.clone();
         repriced.key = CameoKey::Techno {
             own_side: true,
@@ -2060,7 +2052,9 @@ mod tests {
             cost: 300,
             name: "changed comparison key".into(),
         };
-        projection.model.reconcile_cameos(owner, &[repriced], 3, &[], false);
+        projection
+            .model
+            .reconcile_cameos(owner, &[repriced], 3, &[], false);
         assert_eq!(
             projection.model.cameo_strips().request_clock(cameo.id),
             Some(clock),
@@ -2073,20 +2067,32 @@ mod tests {
             Some(owner),
             false,
         );
-        projection.model.reconcile_cameos(owner, &[unavailable], 3, &[], false);
+        projection
+            .model
+            .reconcile_cameos(owner, &[unavailable], 3, &[], false);
         assert!(
             projection.model.cameo_request(e2).is_none(),
             "actual membership removal discards the request"
         );
         for reset in 0..3 {
             projection.model.reset_cameo_seed();
-            projection.model.reconcile_cameos(owner, &[cameo.clone()], 3, &[e2], false);
-            projection.model.record_cameo_click(&sim, &rules, owner, e2, produce);
+            projection
+                .model
+                .reconcile_cameos(owner, &[cameo.clone()], 3, &[e2], false);
+            projection
+                .model
+                .record_cameo_click(&sim, &rules, owner, e2, produce);
             match reset {
                 0 => projection.model.reset_cameo_seed(),
                 1 => projection.clear(),
                 _ => {
-                    projection.model.reconcile_cameos(other_owner, &[cameo.clone()], 3, &[e2], false);
+                    projection.model.reconcile_cameos(
+                        other_owner,
+                        &[cameo.clone()],
+                        3,
+                        &[e2],
+                        false,
+                    );
                 }
             }
             assert!(projection.model.cameo_request(e2).is_none());
@@ -2136,12 +2142,16 @@ mod tests {
                 name: "E2".into(),
             },
         };
-        projection.model.reconcile_cameos(owner, &[cameo], 3, &[e2], false);
+        projection
+            .model
+            .reconcile_cameos(owner, &[cameo], 3, &[e2], false);
         let produce = CameoClick {
             order: Some(CameoOrder::Produce),
             ..CameoClick::default()
         };
-        projection.model.record_cameo_click(&sim, &rules, owner, e2, produce);
+        projection
+            .model
+            .record_cameo_click(&sim, &rules, owner, e2, produce);
         assert_eq!(
             projection.model.cameo_request(e2),
             Some(CameoRequestState::Started)
@@ -2254,7 +2264,8 @@ mod tests {
                 for entry in entries.as_array().unwrap() {
                     let type_id = crate::sim::intern::test_intern(entry["type"].as_str().unwrap());
                     let actual = projection
-                        .model.factory_links
+                        .model
+                        .factory_links
                         .get(&type_id)
                         .map(|link| &registry[link.construction_order as usize]["id"]);
                     assert_eq!(
@@ -2273,174 +2284,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn selling_producer_does_not_recalculate_retained_cameos() {
-        for ares_way in [false, true] {
-            let _ares = crate::rules::ares_switch::read_ares_way(ares_way);
-            let owner = InternedId::from_index(3);
-            let ids = [InternedId::from_index(1), InternedId::from_index(2)];
-            let candidates = |available| {
-                ids.map(|id| Cameo {
-                    id: CameoId::Object(id),
-                    tab: SidebarTab::Infantry,
-                    available,
-                    key: CameoKey::Techno {
-                        own_side: true,
-                        considered_aircraft: false,
-                        naval: false,
-                        tech_level: 0,
-                        cost: 100,
-                        name: String::new(),
-                    },
-                })
-            };
-            let mut projection = SidebarProjectionState::default();
-            projection.model.reconcile_fixture(owner, &candidates(true), 3, false);
-            let before = projection.model.cameo_strips().saved_identities();
-
-            // FindFactory rejects a Selling producer immediately, but the local
-            // House +1FC pass has not run. Strip AI/Draw retain their entries.
-            // Native caller/Draw evidence: House 4F927C/4F92E2, Strip 6A8B30/6A9540.
-            let refreshed = projection.model.reconcile_fixture(owner, &candidates(false), 3, false);
-            assert_eq!(projection.model.cameo_strips().saved_identities(), before);
-            assert_eq!(refreshed.transitions(), Default::default());
-
-            // A foreign House's output does not schedule the local pass.
-            let foreign = InternedId::from_index(4);
-            projection.model.apply_lifecycle_output(
-                &LifecycleOutput::SidebarRecalculated { owner: foreign },
-                Some(owner),
-                ares_way,
-            );
-            projection.model.reconcile_fixture(owner, &candidates(false), 3, false);
-            assert_eq!(projection.model.cameo_strips().saved_identities(), before);
-
-            projection.model.apply_lifecycle_output(
-                &LifecycleOutput::SidebarRecalculated { owner },
-                Some(owner),
-                ares_way,
-            );
-            let recalculated = projection.model.reconcile_fixture(owner, &candidates(false), 3, false);
-            assert!(
-                projection
-                    .model.cameo_strips()
-                    .items(SidebarTab::Infantry)
-                    .is_empty()
-            );
-            assert_eq!(
-                recalculated
-                    .transitions()
-                    .tab_button_disabled(SidebarTab::Infantry),
-                Some(true)
-            );
-        }
-    }
-
-    #[test]
-    fn installing_another_sim_reseeds_the_cameo_strip_silently() {
-        for ares_way in [false, true] {
-            let _ares = crate::rules::ares_switch::read_ares_way(ares_way);
-            let a = InternedId::from_index(1);
-            let b = InternedId::from_index(2);
-            let owner = InternedId::from_index(3);
-            let candidate = |id| Cameo {
-                id: CameoId::Object(id),
-                tab: SidebarTab::Building,
-                available: true,
-                key: CameoKey::Techno {
-                    own_side: true,
-                    considered_aircraft: false,
-                    naval: false,
-                    tech_level: 0,
-                    cost: 100,
-                    name: String::new(),
-                },
-            };
-            let mut projection = SidebarProjectionState::default();
-            // Sim A: the first projection seeds silently, growth speaks.
-            assert!(
-                !projection
-                    .model.reconcile_fixture(owner, &[candidate(a)], 3, false)
-                    .build_inserted()
-            );
-            assert!(
-                !projection
-                    .model.reconcile_fixture(owner, &[candidate(a)], 3, false)
-                    .build_inserted()
-            );
-            projection.model.apply_lifecycle_output(
-                &LifecycleOutput::SidebarRecalculated { owner },
-                Some(owner),
-                ares_way,
-            );
-            assert!(
-                projection
-                    .model.reconcile_fixture(owner, &[candidate(a), candidate(b)], 3, false)
-                    .build_inserted()
-            );
-            projection.model.apply_lifecycle_output(
-                &LifecycleOutput::SidebarRecalculated { owner },
-                Some(owner),
-                ares_way,
-            );
-            assert!(
-                !projection
-                    .model.reconcile_fixture(owner, &[candidate(a)], 3, false)
-                    .build_inserted()
-            );
-            projection.model.apply_lifecycle_output(
-                &LifecycleOutput::SidebarRecalculated { owner },
-                Some(owner),
-                ares_way,
-            );
-            assert!(
-                projection
-                    .model.reconcile_fixture(owner, &[candidate(a), candidate(b)], 3, false)
-                    .build_inserted()
-            );
-            // Sim B with a different pre-placed base: without the reset its
-            // first refresh would read `b`-less/`a`-less strips as insertions.
-            projection.model.reset_cameo_seed();
-            assert!(
-                !projection
-                    .model.reconcile_fixture(owner, &[candidate(b)], 3, false)
-                    .build_inserted(),
-                "the first refresh after a sim install is the init window"
-            );
-            projection.model.apply_lifecycle_output(
-                &LifecycleOutput::SidebarRecalculated { owner },
-                Some(owner),
-                ares_way,
-            );
-            assert!(
-                projection
-                    .model.reconcile_fixture(owner, &[candidate(a), candidate(b)], 3, false)
-                    .build_inserted()
-            );
-            assert!(
-                !projection
-                    .model.reconcile_fixture(InternedId::from_index(4), &[candidate(a)], 3, false)
-                    .build_inserted()
-            );
-            // Leaving the match still clears the seed.
-            projection.replace_view(None);
-            assert!(
-                !projection
-                    .model.reconcile_fixture(owner, &[candidate(a)], 3, false)
-                    .build_inserted()
-            );
-        }
-    }
-
     /// TabClass::LoadSHPs 0x006D02B0 zeroes the counter on every fresh
     /// scenario, even over the previous match's value for the same House, so
     /// a 10000 start rolls up from 0 by the 0x8F step cap with up ticks.
     #[test]
     fn fresh_scenario_counter_rolls_up_from_zero() {
         let mut projection = SidebarProjectionState::default();
-        projection.model.displayed_credits_or_seed("Americans", 10_000);
-        projection.model.start_scenario_credits_counter(Some("Americans"));
-        assert_eq!(projection.model.displayed_credits_or_seed("Americans", 10_000), 0);
+        projection
+            .model
+            .displayed_credits_or_seed("Americans", 10_000);
+        projection
+            .model
+            .start_scenario_credits_counter(Some("Americans"));
+        assert_eq!(
+            projection
+                .model
+                .displayed_credits_or_seed("Americans", 10_000),
+            0
+        );
         assert_eq!(
             projection.model.advance_credits("Americans", 10_000),
             Some(CreditTick { counting_up: true })

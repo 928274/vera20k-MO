@@ -10,7 +10,6 @@ pub(crate) mod building_anim;
 pub(crate) mod combat_lights;
 pub(crate) mod control_links;
 pub(crate) mod detail;
-#[cfg(feature = "phobos")]
 pub(crate) mod digital_display;
 pub(crate) mod display_members;
 pub(crate) mod electric_bolts;
@@ -32,7 +31,11 @@ pub(crate) mod line_trails;
 pub(crate) mod observer_strip;
 pub(crate) mod outcome_banner;
 pub(crate) mod overlay_index;
-#[cfg(feature = "phobos")]
+#[cfg_attr(
+    not(target_os = "android"),
+    expect(dead_code, reason = "only the Android touch HUD and the Phobos placement ghost use it")
+)]
+pub(crate) mod placement_geometry;
 pub(crate) mod placement_preview;
 pub(crate) mod radial_indicators;
 pub(crate) mod radiation_beams;
@@ -46,9 +49,7 @@ pub(crate) mod sidebar_render;
 pub(crate) mod sidebar_surface;
 pub(crate) mod sidebar_text;
 pub(crate) mod state;
-#[cfg(feature = "phobos")]
 pub(crate) mod sw_sidebar;
-#[cfg(feature = "phobos")]
 pub(crate) mod sw_sidebar_build;
 pub(crate) mod super_timer_groups;
 pub(crate) mod super_timers;
@@ -67,6 +68,9 @@ mod ammo_pip_tests;
 
 #[cfg(all(test, tests_app_presentation))]
 mod spawn_pip_tests;
+
+#[cfg(all(test, tests_app_presentation_render))]
+mod renderer_tests;
 
 #[cfg(all(test, tests_app_presentation))]
 mod absorber_pip_tests;

@@ -127,11 +127,11 @@ pub struct BulletHit {
 /// per cluster: the DynamicPatcher scripts poll their own bullets leaving
 /// the active array, which is this same "the shot went off" moment.
 pub(crate) fn record_bullet_hit(
-    world: &mut crate::sim::world::Simulation,
+    hits: &mut Vec<BulletHit>,
     detonation: &crate::sim::projectile::ProjectileDetonation,
 ) {
     if let Some(projectile) = detonation.payload.projectile_type() {
-        world.script_bullet_hits.push(BulletHit {
+        hits.push(BulletHit {
             owner: detonation.source_id,
             projectile,
             impact: (detonation.impact.x, detonation.impact.y, detonation.impact.z),

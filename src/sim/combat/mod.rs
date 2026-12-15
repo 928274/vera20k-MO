@@ -30,24 +30,24 @@ mod ares_warhead_effects;
 mod attack_target;
 pub(crate) mod base_defense_response;
 pub mod burst;
-pub(crate) mod cell_spread;
-pub(crate) mod combat_aoe;
+pub mod cell_spread;
+pub mod combat_aoe;
 pub(crate) mod combat_targeting;
 pub mod combat_weapon;
-#[cfg(feature = "phobos")]
 pub(crate) mod crit;
-#[cfg(all(test, tests_sim_combat_a_c, feature = "phobos"))]
+#[cfg(all(test, tests_sim_combat_a_c))]
 mod crit_tests;
 pub(crate) mod damage;
 mod damage_incoming;
-pub(crate) mod destruction_effects;
 mod death_plan;
+pub mod destruction_effects;
+pub use destruction_effects::aircraft_death_explosion;
 pub(crate) mod detonation_anim;
 mod effects;
 pub mod electric_bolt;
 pub mod fire_coord;
 pub mod fire_error;
-pub(crate) mod fire_error_world;
+pub mod fire_error_world;
 mod fire_plan;
 pub mod gattling;
 pub(crate) mod greatest_threat;
@@ -56,6 +56,8 @@ pub(crate) mod inviso_scatter;
 pub mod laser;
 pub mod line_of_fire;
 mod object_health;
+pub(crate) mod parallel_bullets;
+pub(crate) mod parallel_fire;
 pub(crate) mod parasite;
 #[cfg(feature = "phobos")]
 mod phobos_airburst;
@@ -76,14 +78,14 @@ pub(crate) mod threat_range;
 mod unit_damage_response;
 pub mod veterancy;
 pub mod world_fire;
-pub(crate) mod world_receiver;
+pub mod world_receiver;
 
-#[cfg(test)] // shared by test groups
-pub(crate) mod receiver_fixture;
+#[cfg(any(test, feature = "test-support"))] // shared by test groups
+pub mod receiver_fixture;
 
 #[cfg(all(test, tests_sim_combat_a_c))]
 mod aegis_launch_tests;
-#[cfg(all(test, tests_sim_combat_a_c, feature = "phobos"))]
+#[cfg(all(test, tests_sim_combat_a_c))]
 mod airstrike_target_tests;
 #[cfg(all(test, tests_sim_combat_a_c))]
 mod ares_armor_tests;
@@ -98,8 +100,6 @@ mod bridge_cluster_tests;
 #[cfg(all(test, tests_sim_combat_a_c))]
 mod bridge_launch_tests;
 #[cfg(all(test, tests_sim_combat_a_c))]
-mod bridge_live_chain_tests;
-#[cfg(all(test, tests_sim_combat_a_c))]
 mod combat_cloak_damage_tests;
 #[cfg(all(test, tests_sim_combat_a_c))]
 mod combat_cloak_fire_tests;
@@ -112,11 +112,15 @@ mod electric_bolt_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod fire_particles_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
+mod fire_plan_tests;
+#[cfg(all(test, tests_sim_combat_d_z))]
 mod fireat_launch_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod garrison_oracle_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod homing_shipyard_tests;
+#[cfg(all(test, tests_sim_combat_d_z))]
+mod kratos_warhead_money_tests;
 // Phobos `ROF.RandomDelay` (`0x006FD0B5`) redraws the full-rearm jitter, so
 // this stock golden only holds without the capability.
 #[cfg(all(test, tests_sim_combat_d_z, not(feature = "phobos")))]
@@ -131,15 +135,13 @@ mod laser_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod mirage_disguise_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
-mod open_topped_fire_tests;
-#[cfg(all(test, tests_sim_combat_d_z))]
 mod prone_damage_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod radiation_beam_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
-mod record_kill_tests;
-#[cfg(all(test, tests_sim_combat_d_z))]
 mod railgun_tests;
+#[cfg(all(test, tests_sim_combat_d_z))]
+mod record_kill_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod screen_shake_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
@@ -151,9 +153,9 @@ mod unit_damage_response_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod walk_attack_tests;
 
-pub use attack_target::{TarCom, TargetKind};
 pub use attack_target::object_distance_to;
-pub(crate) use attack_target::{resolve_target_coords, target_present};
+pub use attack_target::{TarCom, TargetKind};
+pub(crate) use attack_target::{resolve_target_coords, resolved_target_coords, target_present};
 pub(crate) use combat_targeting::build_attacker_snapshot;
 pub(crate) use detonation_anim::projectile_impact_cell;
 pub(crate) use effects::DeathEffects;
@@ -165,22 +167,24 @@ pub use in_range::can_fire_at_target;
 pub use in_range::{MaplessTarget, can_fire_at_target_in_query, mapless_in_range};
 pub use object_health::{Health, health_category};
 pub(crate) use projectile_delivery::{FiredBullet, admit_fired_bullet, admit_techno_fired_bullet};
-pub(crate) use receiver_call::{
+pub use receiver_call::{
     BaseDefenseResponseCallSite, EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags,
     receiver_divisors,
 };
 pub use receiver_call::{DamageWriteback, TerrainDamageEvent};
 pub(crate) use receiver_health::BerserkState;
-pub(crate) use record_kill::{KillCallback, KillRecord, KillSource};
+pub use record_kill::{KillCallback, KillRecord, KillSource};
 pub use techno_death::FatalLifecycleStage;
 pub(crate) use techno_death::{
     death_announcement_event, death_arm_explodes, death_weapon_detonation, select_death_sound,
 };
 pub(crate) use threat_posed::live_threat_posed;
+pub use threat_range::PhobosTargetType;
 /// The threat mask an acquisition callsite pushes into
 /// `TechnoClass::Greatest_Threat @ 0x006F8DF0`. Re-exported because the mask
 /// is chosen by the mission handlers in `sim/world/`, not inside `combat/`.
 pub use threat_range::ScanMission;
+pub use threat_range::ThreatOrder;
 pub(crate) use world_fire::estimated_damage_on;
 
 // Shared between combat's children, which reach them through `super::`.
@@ -211,8 +215,8 @@ pub(crate) use effects::ReceiverStageTrace;
 use effects::tiberium_reduction_amount;
 #[cfg(any(test, feature = "test-support"))]
 use receiver_call::infantry_prone_raw_damage;
-#[cfg(test)]
-pub(crate) use receiver_fixture::{
+#[cfg(any(test, feature = "test-support"))]
+pub use receiver_fixture::{
     BaseDefenseResponseTraceEntry, FixtureTrace, commit_area_damage_receivers,
     commit_damage_events, emit_projectile_detonations, handle_entity_deaths, resolve_attacker_fire,
     tick_combat, tick_combat_with_fog, tick_combat_with_fog_and_main_rng,
@@ -223,6 +227,7 @@ use techno_death::fire_death_weapon_payload;
 use std::collections::BTreeSet;
 
 use self::combat_targeting::{AttackerSnapshot, GarrisonSnapshot};
+#[cfg(test)]
 use self::combat_weapon::WeaponSlot;
 use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
@@ -275,6 +280,9 @@ use crate::util::native_x87::{NativeF32Bits, NativeF64Bits, X87Chop53};
 use super::game_entity::GameEntity;
 #[cfg(any(test, feature = "test-support"))]
 use super::occupancy::OccupancyGrid;
+pub(crate) use projectile_delivery::ares_inviso_obstacle;
+pub(crate) use projectile_delivery::ares_shrapnel_flak_placement;
+pub(crate) use techno_death::building_death_announcement;
 
 /// One Unit's post-Foot Facing slot output for this tick — the write half of
 /// `UnitClass::Facing_Update @ 0x00736990` plus the `Fire_At_Target @
@@ -360,7 +368,7 @@ impl BuildingShot {
 
 /// What the receiver fixture's combat pass (`world_fire::tick_combat`) did:
 /// its observations plus one consuming deferred-consequence packet.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub struct CombatTickResult {
     /// Test adapter observations of actual inline AnimStore construction.
     pub(crate) fixture_anims: Vec<receiver_fixture::ConstructedAnimObservation>,
@@ -375,7 +383,7 @@ pub struct CombatTickResult {
 /// Never stored on `Simulation`, serialized or hashed. Hosts destructure all
 /// fields so adding an output requires an explicit delivery decision.
 #[derive(Default)]
-pub(crate) struct CombatEmit {
+pub struct CombatEmit {
     /// One receiver-ordered consequence accumulator shared by weapon emission
     /// and fatal damage. Radiation is drained at its earlier ordinary phase.
     pub(crate) effects: DeathEffects,
@@ -407,7 +415,6 @@ pub(crate) struct LogicProjectileCommit {
 /// zero-health, zero-strength object matches unconditionally. A positive
 /// health over a zero strength is the native `inf` and misses every finite
 /// bound.
-#[cfg(feature = "phobos")]
 pub(crate) fn health_in_threshold(health: i32, strength: i32, above: f64, below: f64) -> bool {
     if health == 0 && strength == 0 {
         return true;
@@ -424,7 +431,6 @@ pub(crate) fn health_in_threshold(health: i32, strength: i32, above: f64, below:
 /// matches, the owner takes its bucket, a neutral target its Neutral flag, an
 /// ally's, otherwise the enemy's. Presentation's DigitalDisplay visibility
 /// asks it with the viewer as the target.
-#[cfg(feature = "phobos")]
 pub fn can_target_house(
     flags: crate::rules::phobos_shields::AffectedHouse,
     source: InternedId,

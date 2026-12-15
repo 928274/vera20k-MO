@@ -9,7 +9,6 @@
 //! compiles those seams. Items gated otherwise stay scanned.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use super::{
     ENGINE, blank_comments_and_literals, closing, count_identifier, engine_production_files,
@@ -24,6 +23,7 @@ const POOL_ENTRIES: &[&str] = &[
     "par_select",
     "par_map",
     "par_filter_map",
+    "par_filter_map_of_owners",
     "rayon",
     "thread",
 ];
@@ -68,16 +68,37 @@ const POOL_ENTRY_PINS: &[(&str, usize, &str)] = &[
          stamp the Dummy enter the pool",
     ),
     (
+        "sim/anim_class/parallel_anim.rs",
+        1,
+        "never looks a cell up: Phase 4b pure Anim evaluation reads only AnimStore, \
+         PendingDeleteQueue, and AnimTypeRuntimeConfig, deferring cell/world anims",
+    ),
+    ("sim/base/lib.rs", 1, "declares the `parallel` module"),
+    (
         "sim/combat/greatest_threat.rs",
         1,
         "detached: `flat_scores` scores each candidate inside `detached_stamps` and \
          scores the list again one by one when any candidate stamped",
     ),
     (
+        "sim/combat/parallel_bullets.rs",
+        1,
+        "detached: Phase 4a projectile flight and collision probing wraps every task \
+         in `detached_stamps` and defers any bullet that stamped or targeted DummyCell",
+    ),
+    (
+        "sim/combat/parallel_fire.rs",
+        1,
+        "detached: fused Phase 2 post-movement cadence/sound and Phase 3 firing/facing/\
+         action/sleep evaluation wraps every task in `detached`/`detached_stamps` and \
+         defers any task that stamped",
+    ),
+    (
         "sim/entity_store.rs",
-        7,
-        "defines `par_select`, `par_map` and `par_filter_map`, whose closures are \
-         their callers' (pinned here); its own debug check reads held Anims only",
+        9,
+        "defines `par_select`, `par_map`, `par_filter_map` and \
+         `par_filter_map_of_owners`, whose closures are their callers' (pinned \
+         here); its own debug check reads held Anims only",
     ),
     (
         "sim/house_threat.rs",
@@ -92,6 +113,18 @@ const POOL_ENTRY_PINS: &[(&str, usize, &str)] = &[
     ),
     ("sim/mod.rs", 1, "declares the `parallel` module"),
     (
+        "sim/movement/foot_approach.rs",
+        1,
+        "detached: parallel `ApproachBatch` ring-search precompute wraps every task \
+         in `detached_stamps` and drops any task that stamped",
+    ),
+    (
+        "sim/movement/parallel_pass.rs",
+        1,
+        "detached: movement compute wraps every task in `detached_stamps` and defers \
+         any task that stamped",
+    ),
+    (
         "sim/movement/path_batch.rs",
         1,
         "detached: each batched search runs inside `detached`; outside it a task \
@@ -100,9 +133,10 @@ const POOL_ENTRY_PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "sim/parallel.rs",
-        13,
+        16,
         "the pool builder configures worker stacks and names; tasks run at their pinned callers",
     ),
+    ("sim/pathfinding/lib.rs", 1, "re-exports `parallel` from vera20k-sim-base"),
     (
         "sim/pathfinding/zone_build.rs",
         2,
@@ -131,6 +165,26 @@ const POOL_ENTRY_PINS: &[(&str, usize, &str)] = &[
         "never looks a cell up: digests of the items its callers hash",
     ),
     (
+        "sim/team_script_vm/parallel_team.rs",
+        2,
+        "detached: team center precomputation wraps every task in `detached_stamps` \
+         and drops any team that stamped; recruit candidate indexing never looks a cell up",
+    ),
+    (
+        "sim/commander_bridge.rs",
+        2,
+        "never looks a cell up: a VERA commander's witness walk and the sight \
+         index a pass's deaths share read each object's owner, life, limbo, \
+         its type's Sight and its position",
+    ),
+    (
+        "sim/vera_commander/view.rs",
+        1,
+        "never looks a cell up: the parallel non-owner visibility scan reads \
+         each entity's owner, position, profile, fog, and alliances without \
+         calling `NativeCellQuery`",
+    ),
+    (
         "sim/vision/planes.rs",
         1,
         "never looks a cell up: a plane's waiting writes are interior ones, \
@@ -155,10 +209,24 @@ const POOL_ENTRY_PINS: &[(&str, usize, &str)] = &[
          the object (`techno_ai::scan_batch`)",
     ),
     (
+        "sim/world/parallel_ai.rs",
+        1,
+        "detached: Phase 1 pre-movement sleep/steady evaluation wraps every task in \
+         `detached_stamps` and defers any task that stamped",
+    ),
+    (
         "sim/world/sim_construction.rs",
         4,
         "the workers sync and clone the presentation stores and drop the old copy without \
          looking up a cell. The new copy then forks its Dummy",
+    ),
+    (
+        "sim/world/steady_ai.rs",
+        1,
+        "never looks a cell up: the quiet and steady questions asked after the \
+         object pass read each object's record and type. The Behind indicator's \
+         coordinate resolves a bridge deck with `native_fixed_cell_index` and its \
+         ground with `cell()`, which answers `None` off the map",
     ),
     (
         "sim/world/techno_ai/scan_batch.rs",
@@ -240,12 +308,17 @@ fn count_identifier_prefix(code: &str, prefix: &str) -> usize {
         .count()
 }
 
-/// Uses of `std::cell::Cell`: a `Cell` followed by `<` or by `::` and a
-/// lowercase item (`Cell::new`, `Cell::get`), a `Cell` named by a `cell::`
-/// path, or one in a `cell::{..}` import group. A `TargetKind::Cell(..)`
-/// variant, or `Cell::Real` through an alias of `NativeCellIdentity`, is none
-/// of these.
+/// How many [`std_cell_uses`] `code` has.
 fn std_cell_count(code: &str) -> usize {
+    std_cell_uses(code).len()
+}
+
+/// Where each use of `std::cell::Cell` starts in `code`: a `Cell` followed
+/// by `<` or by `::` and a lowercase item (`Cell::new`, `Cell::get`), a
+/// `Cell` named by a `cell::` path, or one in a `cell::{..}` import group. A
+/// `TargetKind::Cell(..)` variant, or `Cell::Real` through an alias of
+/// `NativeCellIdentity`, is none of these.
+pub(super) fn std_cell_uses(code: &str) -> Vec<usize> {
     let bytes = code.as_bytes();
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let groups: Vec<(usize, usize)> = code
@@ -256,7 +329,8 @@ fn std_cell_count(code: &str) -> usize {
         })
         .collect();
     code.match_indices("Cell")
-        .filter(|&(at, _)| {
+        .map(|(at, _)| at)
+        .filter(|&at| {
             let end = at + "Cell".len();
             if (at > 0 && is_ident(bytes[at - 1])) || bytes.get(end).is_some_and(|&b| is_ident(b)) {
                 return false;
@@ -268,7 +342,7 @@ fn std_cell_count(code: &str) -> usize {
                 || code[..at].trim_end().ends_with("cell::")
                 || groups.iter().any(|&(open, close)| open < at && at < close)
         })
-        .count()
+        .collect()
 }
 
 /// Every production use in simulation state code (`sim/`, `rules/`, `map/`)
@@ -329,10 +403,32 @@ const SHARED_STATE_PINS: &[(&str, usize, &str)] = &[
         "a process-unique serial per RuleSet, never hashed or saved",
     ),
     (
+        "rules/voxel_asset_catalog/lazy_model.rs",
+        4,
+        "the browser build's decode cache of one declared model: admission's \
+         skeleton until binding ends, then the full decode its first draw makes; \
+         the digest and sizes the simulation reads are fixed at binding",
+    ),
+    (
         "sim/frame_profile.rs",
         4,
         "the opt-in frame profiler's clock for the running object pass; wall time \
          that no simulation state reads",
+    ),
+    (
+        "sim/game_entity/legacy_bomb_wire.rs",
+        11,
+        "old save migration scratch shared by serde field callbacks on the decoding thread; the snapshot takes the decoded bombs before play",
+    ),
+    (
+        "sim/game_entity/legacy_miner_wire.rs",
+        6,
+        "old save migration scratch shared by serde field callbacks on the decoding thread; the snapshot takes the decoded miners before play",
+    ),
+    (
+        "sim/game_entity/legacy_slave_wire.rs",
+        6,
+        "old save migration scratch shared by serde field callbacks on the decoding thread; the snapshot takes the decoded managers before play",
     ),
     (
         "sim/intern.rs",
@@ -360,7 +456,7 @@ const SHARED_STATE_PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "sim/pathfinding/zone_hierarchy.rs",
-        7,
+        6,
         "the precheck memo path-batch workers share, whose answers are exact whatever \
          order fills it, and this thread's precheck scratch",
     ),
@@ -387,9 +483,29 @@ const SHARED_STATE_PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "sim/world/entry_facts.rs",
-        8,
-        "a path batch's facts table, each entry kept once and read by every worker; \
-         emptied each batch, never saved or hashed",
+        12,
+        "a generation-stamped lock-free cell/blocker entry facts table with an atomic \
+         frame-sensitive blocker bitset (`frame_sensitive_slots` / `frame_sensitive_any`) \
+         for incremental cross-pass invalidation; each entry is derived from immutable \
+         world state, reconciled through `&mut`, and never saved or hashed",
+    ),
+    (
+        "sim/world/hash_profile.rs",
+        6,
+        "the opt-in `unit-ai-split` benchmark counters for `fold_state`, read only by \
+         `sim-bench`; wall time that no simulation state reads",
+    ),
+    (
+        "sim/world/per_cell_profile.rs",
+        10,
+        "the opt-in `unit-ai-split` benchmark counters for `per_cell_process`, read \
+         only by `sim-bench`; wall time and call counts that no simulation state reads",
+    ),
+    (
+        "sim/world/unit_ai_profile.rs",
+        6,
+        "the opt-in `unit-ai-split` benchmark counters for per-object AI visits, read \
+         only by `sim-bench`; wall time that no simulation state reads",
     ),
 ];
 
@@ -442,6 +558,11 @@ const DEREF_TYPES: &[(&str, &str, &str)] = &[
         "a projection of the LAN I/O owner's mutex guard; its drop wakes the I/O worker",
     ),
     (
+        "LazyModel",
+        "rules/voxel_asset_catalog/lazy_model.rs",
+        "the browser build's lazily decoded model, read as `Model` as a `LazyLock` is",
+    ),
+    (
         "StashedLocomotor",
         "sim/movement/locomotion/piggyback.rs",
         "an owning box of the one nested locomotor, read only",
@@ -455,11 +576,6 @@ const DEREF_TYPES: &[(&str, &str, &str)] = &[
         "HumanPlayerClients",
         "sim/world/shroud_refresh.rs",
         "no client, one or a shared list, read as one slice of clients",
-    ),
-    (
-        "Forked",
-        "util/forked.rs",
-        "a copy-on-write world field: `deref_mut` notes the write and gives a fork its own copy",
     ),
     (
         "ModFolder",
@@ -495,7 +611,7 @@ const DEREF_TYPES: &[(&str, &str, &str)] = &[
 
 #[test]
 fn deref_impls_are_smart_pointers_or_guards() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src_root = super::src_root();
     let files = source_files(&src_root);
     let gated = test_gated_files(files);
     let found: BTreeSet<(String, &str)> = files

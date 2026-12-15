@@ -212,6 +212,12 @@ pub struct Wave {
     /// 10055160) registered for this wave before its constructor.
     #[serde(default)]
     ares_weapon: Option<crate::sim::intern::InternedId>,
+    /// NPatch bug-fix item 14 (#2944): FireAt's weapon index, when NPatch
+    /// fixes play. Native re-reads `GetFLH(0)` and `GetWeapon(0)` regardless
+    /// of the emitting slot; the fix follows this index instead. `None` in
+    /// stock games, which keeps the primary and leaves the state hash alone.
+    #[serde(default)]
+    emitting_weapon_index: Option<i32>,
 }
 
 impl Wave {
@@ -373,7 +379,19 @@ impl Wave {
             intensity: Self::DEFAULT_LASER_INTENSITY,
             recorded_cells: Vec::new(),
             ares_weapon: None,
+            emitting_weapon_index: None,
         }
+    }
+
+    /// NPatch item 14 (#2944): remember FireAt's weapon index so the wave's
+    /// geometry and sonic damage read the emitting slot, not the primary.
+    pub(crate) fn with_emitting_weapon_index(mut self, index: i32) -> Self {
+        self.emitting_weapon_index = Some(index);
+        self
+    }
+
+    pub const fn emitting_weapon_index(&self) -> Option<i32> {
+        self.emitting_weapon_index
     }
 
     /// CreateWave 10055160 registers the firing weapon in WaveExt.
@@ -761,6 +779,56 @@ pub struct WaveTickResult {
     pub uninitialized: bool,
 }
 
+/// Stable form of TechnoClass +0x324: owner stable id -> exact Wave stable
+/// id. The native link is installed even for a constructor-short Wave and
+/// is cleared only by exact pointer-expiry cleanup.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct ActiveWaveLinks(BTreeMap<u64, u64>);
+
+impl ActiveWaveLinks {
+    /// The existing Techno+324 link, including its native dying/deferred
+    /// interval. Readers must not reconstruct it from the Wave registry.
+    #[inline]
+    pub fn wave_of(&self, owner_id: u64) -> Option<u64> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.get(&owner_id).copied()
+    }
+
+    /// Every link, by owner.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.0.iter().map(|(&owner, &wave)| (owner, wave))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// FireAt stores the Wave it made, even a constructor-short one.
+    pub(in crate::sim) fn link(&mut self, owner_id: u64, wave_id: u64) {
+        self.0.insert(owner_id, wave_id);
+    }
+
+    /// Clears `owner_id`'s link when it is to `wave_id`.
+    pub(in crate::sim) fn unlink(&mut self, owner_id: u64, wave_id: u64) {
+        if self.0.get(&owner_id) == Some(&wave_id) {
+            self.0.remove(&owner_id);
+        }
+    }
+
+    /// Clears every link to `wave_id`.
+    pub(in crate::sim) fn clear_wave(&mut self, wave_id: u64) {
+        self.0
+            .retain(|_, linked_wave_id| *linked_wave_id != wave_id);
+    }
+}
+
 /// Waves by id. Every `&mut Wave` goes through the store, which notes it in
 /// a touch log.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -795,6 +863,10 @@ impl std::hash::Hash for Wave {
             b"ares-wave-weapon-v1".hash(state);
             weapon.hash(state);
         }
+        if let Some(index) = self.emitting_weapon_index {
+            b"npatch-wave-emitting-slot-v1".hash(state);
+            index.hash(state);
+        }
     }
 }
 
@@ -824,7 +896,7 @@ impl WaveStore {
         self.waves.get(&id)
     }
 
-    pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut Wave> {
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut Wave> {
         let stored = self.waves.len();
         let wave = self.waves.get_mut(&id)?;
         self.touched.note(id, stored);

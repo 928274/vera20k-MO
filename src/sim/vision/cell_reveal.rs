@@ -13,7 +13,11 @@ use crate::map::resolved_terrain::{NativeCellQuery, ROW_NEIGHBORS};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 
-#[cfg(test)] // shared by test groups
+#[cfg(any(test, feature = "test-support"))]
+#[path = "cell_reveal_fixture.rs"]
+pub(crate) mod cell_reveal_fixture;
+
+#[cfg(all(test, tests_sim_t_z))]
 #[path = "cell_reveal_tests.rs"]
 pub(crate) mod tests;
 
@@ -107,7 +111,7 @@ impl MapCellLookup {
 /// operation is shared. Sustained sources already have an indexed lifetime,
 /// while action/weapon reveal pairs retain a transient visible observation.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MapRevealProjection {
+pub enum MapRevealProjection {
     Source,
     Transient,
     /// Map5673A0 S32=true: skip a fully initialized/open receiver first;
@@ -125,7 +129,7 @@ pub(crate) enum MapRevealProjection {
 
 /// Synchronous MapCell receiver arguments. The coordinate is read after both
 /// edge queries from the cached Cell pointer. A Dummy may have been restamped.
-pub(crate) struct MapCellNotification {
+pub struct MapCellNotification {
     pub(crate) cell: (u16, u16),
     pub(crate) fresh: bool,
     pub(crate) clean_fog: bool,
@@ -238,12 +242,18 @@ impl CellBounds {
             max: (bounds.max.0.max(x), bounds.max.1.max(y)),
         }))
     }
+
+    /// The rectangle from corner `min` to corner `max`.
+    pub(super) fn from_corners(min: (u16, u16), max: (u16, u16)) -> Self {
+        debug_assert!(min.0 <= max.0 && min.1 <= max.1, "corners {min:?}, {max:?}");
+        Self { min, max }
+    }
 }
 
 /// The cells one pass of a shroud-edge update must visit
 /// ([`FogState::take_edge_cells`]).
 #[derive(Debug, Default)]
-pub(crate) struct ListedEdgeCells {
+pub struct ListedEdgeCells {
     /// For the sweep, the cells that may be pending; for the refresh, the
     /// cells whose ground bits or ground frame changed.
     pub(crate) cells: Vec<(u16, u16)>,
@@ -456,6 +466,25 @@ impl OwnerVisibility {
         cells: Option<&NativeCellQuery<'_>>,
     ) -> VisibilityCell {
         self.lookup_map_cell(cell, cells).key()
+    }
+
+    fn readonly_visibility_cell(
+        &self,
+        cell: (u16, u16),
+        terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    ) -> VisibilityCell {
+        let coord = match terrain {
+            Some(terrain) => match terrain.native_fixed_cell_index(cell.0 as i16, cell.1 as i16) {
+                Some(identity) => {
+                    let source = &terrain.cells()[identity];
+                    (source.rx, source.ry)
+                }
+                None => return VisibilityCell::Dummy,
+            },
+            None => cell,
+        };
+        self.index(coord.0, coord.1)
+            .map_or(VisibilityCell::Dummy, VisibilityCell::Real)
     }
 
     fn lookup_map_cell(
@@ -893,7 +922,7 @@ impl OwnerVisibility {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn map_cell_edge_cache_for_test(&self, cell: (u16, u16)) -> ([i8; 2], u32) {
+    pub fn map_cell_edge_cache_for_test(&self, cell: (u16, u16)) -> ([i8; 2], u32) {
         let cache = self.map_cell_edge_cache[self.index(cell.0, cell.1).unwrap()];
         (
             cache.frames,
@@ -941,6 +970,7 @@ impl FogState {
         size: (i32, i32),
         native_cells: Option<&NativeCellQuery<'_>>,
     ) {
+        self.radar_regrowth = true;
         let vis = self
             .by_owner
             .get_or_insert_with(viewer, || OwnerVisibility::new(self.width, self.height));
@@ -1116,6 +1146,7 @@ impl FogState {
         cell: (u16, u16),
         native_cells: Option<&NativeCellQuery<'_>>,
     ) -> bool {
+        self.radar_regrowth = true;
         let vis = self
             .by_owner
             .get_or_insert_with(viewer, || OwnerVisibility::new(self.width, self.height));
@@ -1172,6 +1203,64 @@ impl FogState {
                 .1
                 .objects_fogged
         })
+    }
+
+    /// `BuildingClass::IsAllFogged @ 0x00457A10`: every cell of `footprint`
+    /// carries `viewer`'s FogCell stamp. FreezeInFog admits a building only
+    /// then; VERA's translucent fog conceals a live enemy building by it too.
+    pub fn all_cells_object_fogged(
+        &self,
+        viewer: InternedId,
+        footprint: impl IntoIterator<Item = (u16, u16)>,
+        native_cells: Option<&NativeCellQuery<'_>>,
+    ) -> bool {
+        footprint
+            .into_iter()
+            .all(|cell| self.is_cell_object_fogged(viewer, cell, native_cells))
+    }
+
+    /// Read-only `BuildingClass::IsAllFogged @ 0x00457A10` over a building's
+    /// occupied cells, without allocating or stamping the simulation's
+    /// canonical fallback Cell.
+    pub fn building_all_fogged(
+        &self,
+        viewer: InternedId,
+        building: &crate::sim::game_entity::GameEntity,
+        terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    ) -> bool {
+        let vis = self.by_owner.get(&viewer);
+        let is_fogged = |cell: (u16, u16)| {
+            vis.is_some_and(|vis| {
+                let key = vis.readonly_visibility_cell(cell, terrain);
+                vis.map_cell_parts(key).1.objects_fogged
+            })
+        };
+        if building.category() != crate::map::entities::EntityCategory::Structure {
+            return is_fogged((building.position.rx(), building.position.ry()));
+        }
+        building
+            .seldom
+            .type_facts
+            .foundation()
+            .cell_offsets()
+            .filter_map(|(dx, dy)| {
+                Some((
+                    building.position.rx().checked_add_signed(dx)?,
+                    building.position.ry().checked_add_signed(dy)?,
+                ))
+            })
+            .all(is_fogged)
+    }
+
+    /// Client-crate fixtures: stamp or clean one cell as FogCell/CleanFog do.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_cell_object_fogged_for_test(
+        &mut self,
+        viewer: InternedId,
+        cell: (u16, u16),
+        value: bool,
+    ) {
+        self.set_cell_object_fogged(viewer, cell, None, value);
     }
 
     pub(crate) fn set_cell_object_fogged(
@@ -1314,8 +1403,8 @@ impl FogState {
     ) {
         let inputs = (origin, radius, inner);
         if self.border_geometry.inputs != Some(inputs) {
-            self.border_geometry.cells = super::sight_border_cells(origin, radius, inner);
-            self.border_geometry.bounds = CellBounds::of(&self.border_geometry.cells);
+            self.border_geometry.bounds =
+                super::sight_border_into(origin, radius, inner, &mut self.border_geometry.cells);
             self.border_geometry.inputs = Some(inputs);
         }
         let Some(bounds) = self.border_geometry.bounds else {

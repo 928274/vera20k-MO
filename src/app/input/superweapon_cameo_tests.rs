@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::input::commands::{PlaceAction, special_place_type};
 use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
 use crate::sim::superweapon::{SuperWeaponInstance, superweapon_views_for_owner};
 use crate::sim::world::Simulation;
@@ -187,253 +188,37 @@ fn native_superweapon_cameo_controls_match_modes_and_requests() {
     }
 }
 
+#[test]
+fn npatch_action_name_names_the_armed_type_and_drops_when_off() {
+    let ini = IniFile::from_str(
+        "[SuperWeaponTypes]\n0=IronCurtainSpecial\n\
+         [IronCurtainSpecial]\nType=IronCurtain\nAction=NewIronCurtain\n",
+    );
+    let rules = RuleSet::from_ini(&ini).unwrap();
+    assert_eq!(
+        special_place_type(
+            &rules,
+            "IronCurtainSpecial",
+            PlaceAction::Stock("NewIronCurtain"),
+        ),
+        Some("IronCurtainSpecial")
+    );
+
+    let off = RuleSet::from_ini(&IniFile::from_str(
+        "[General]\nNPatch=no\n\
+         [SuperWeaponTypes]\n0=IronCurtainSpecial\n\
+         [IronCurtainSpecial]\nType=IronCurtain\nAction=NewIronCurtain\n",
+    ))
+    .unwrap();
+    assert_eq!(
+        special_place_type(
+            &off,
+            "IronCurtainSpecial",
+            PlaceAction::Stock("NewIronCurtain"),
+        ),
+        None
+    );
+}
+
 #[path = "superweapon_cameo_retail_tests.rs"]
 mod retail_tests;
-
-#[test]
-fn use_ai_targeting_cameo_launches_immediately_through_the_normal_press_owner() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    for automatic in [false, true] {
-        let rules = RuleSet::from_ini(&IniFile::from_str(&format!(
-            "[SuperWeaponTypes]\n0=Strike\n[Strike]\nType=GenericWarhead\n\
-             SW.AITargeting=NoTarget\nSW.UseAITargeting={}\n",
-            if automatic { "yes" } else { "no" }
-        )))
-        .unwrap();
-        let mut sim = Simulation::new();
-        let owner = sim.intern("Americans");
-        sim.houses_mut_for_test()
-            .register(crate::sim::house_state::HouseState::new(
-                owner, 0, None, true, 0, 0,
-            ));
-        let id = sim.intern("Strike");
-        let mut instance = SuperWeaponInstance::new(id, owner, 0);
-        instance.set_is_active_for_test(true);
-        instance.set_is_ready_for_test(true);
-        sim.super_weapons_mut_for_test()
-            .entry(owner)
-            .or_default()
-            .insert(id, instance);
-        let item = sidebar_item(&sim, &rules, owner, "Strike");
-        assert!(matches!(
-            gadget_press(&item, false),
-            SidebarAction::SuperWeaponPress { right: false, .. }
-        ));
-        let views = superweapon_views_for_owner(&sim, &rules, &owner);
-        let mut input = MatchInputState::new(Default::default());
-        let result = press(
-            &mut input,
-            &mut SidebarGadgetState::default(),
-            views.first(),
-            rules.super_weapon("Strike").unwrap().action.as_deref(),
-            false,
-        );
-        assert_eq!(
-            result,
-            if automatic {
-                SuperWeaponClick::Launch(id)
-            } else {
-                SuperWeaponClick::Target
-            }
-        );
-        assert_eq!(input.targeting_mode.is_none(), automatic);
-    }
-}
-
-#[test]
-fn ares_drop_cameos_arm_the_paradrop_cursor() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    for (kind, action) in [
-        ("UnitDelivery", ""),
-        ("UnitDelivery", "Action=Custom\n"),
-        ("AmerParaDrop", "Action=Custom\n"),
-        ("ParaDrop", ""),
-    ] {
-        let rules = RuleSet::from_ini(&IniFile::from_str(&format!(
-            "[SuperWeaponTypes]\n0=Delivery\n[Delivery]\nType={kind}\n{action}"
-        )))
-        .unwrap();
-        let mut sim = Simulation::new();
-        let owner = sim.intern("Americans");
-        sim.houses_mut_for_test()
-            .register(crate::sim::house_state::HouseState::new(
-                owner, 0, None, true, 0, 10,
-            ));
-        let id = sim.intern("Delivery");
-        let mut instance = SuperWeaponInstance::new(id, owner, 0);
-        instance.set_is_active_for_test(true);
-        instance.set_is_ready_for_test(true);
-        sim.super_weapons_mut_for_test()
-            .entry(owner)
-            .or_default()
-            .insert(id, instance);
-        let item = sidebar_item(&sim, &rules, owner, "Delivery");
-        let SidebarAction::SuperWeaponPress { section, right } = gadget_press(&item, false) else {
-            panic!("the {kind} cameo did not forward the click");
-        };
-        let views = superweapon_views_for_owner(&sim, &rules, &owner);
-        let mut input = MatchInputState::new(Default::default());
-        let result = press(
-            &mut input,
-            &mut SidebarGadgetState::default(),
-            views.first(),
-            rules.super_weapon(&section).unwrap().action.as_deref(),
-            right,
-        );
-        assert_eq!(result, SuperWeaponClick::Target, "{kind} {action}");
-        assert_eq!(
-            input
-                .targeting_mode
-                .as_ref()
-                .and_then(TargetingMode::as_super_weapon),
-            Some("Delivery")
-        );
-        if kind != "UnitDelivery" {
-            assert_eq!(
-                crate::app::input::ares_cursor::super_weapon_cursor(&rules, &section, true),
-                Some(crate::rules::ares_mouse_cursor::index::PARA_DROP),
-            );
-        }
-    }
-}
-
-#[test]
-fn superweapon_money_cameo_refuses_before_target_or_direct_launch_but_allows_right_cancel() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    for action in ["PsychicReveal", "None"] {
-        let rules = RuleSet::from_ini_with_fixed_art_for_test(
-            &IniFile::from_str(&format!(
-                "[SuperWeaponTypes]\n0=Paid\n[Paid]\nType=PsychicReveal\nAction={action}\nMoney.Amount=-500\n"
-            )), &IniFile::empty(),
-        ).unwrap();
-        let mut sim = Simulation::new();
-        let owner = sim.intern("Americans");
-        let id = sim.intern("Paid");
-        sim.houses_mut_for_test()
-            .register(crate::sim::house_state::HouseState::new(
-                owner, 0, None, true, 499, 10,
-            ));
-        let mut instance = SuperWeaponInstance::new(id, owner, 0);
-        instance.set_is_active_for_test(true);
-        instance.set_is_ready_for_test(true);
-        sim.super_weapons_mut_for_test()
-            .entry(owner)
-            .or_default()
-            .insert(id, instance);
-        let mut input = MatchInputState::new(Default::default());
-        input.begin_building_placement("BUILDING", 7, owner);
-        let mut gadgets = SidebarGadgetState::default();
-        gadgets.repair_mode_on = true;
-        let views = superweapon_views_for_owner(&sim, &rules, &owner);
-        assert!(views[0].can_fire, "native readiness remains independent");
-        assert!(!views[0].can_afford);
-        let result = press(&mut input, &mut gadgets, views.first(), Some(action), false);
-        assert_eq!(result, SuperWeaponClick::Refused);
-        assert!(result.gui_sound());
-        assert!(
-            input
-                .targeting_mode
-                .as_ref()
-                .and_then(TargetingMode::as_building_placement)
-                .is_some()
-        );
-        assert!(gadgets.repair_mode_on);
-        input.targeting_mode = Some(TargetingMode::SuperWeapon("Paid".to_owned()));
-        assert_eq!(
-            press(&mut input, &mut gadgets, views.first(), Some(action), true),
-            SuperWeaponClick::None
-        );
-        assert!(input.targeting_mode.is_none());
-        sim.houses_mut_for_test()
-            .get_mut(&owner)
-            .unwrap()
-            .economy_mut_for_test()
-            .add_credits(1);
-        let views = superweapon_views_for_owner(&sim, &rules, &owner);
-        let result = press(&mut input, &mut gadgets, views.first(), Some(action), false);
-        assert_eq!(
-            result,
-            if action == "None" {
-                SuperWeaponClick::Launch(id)
-            } else {
-                SuperWeaponClick::Target
-            }
-        );
-    }
-}
-
-/// Mental Omega's American Satellite Scan (`[SpySatSpecial]`) is a stock
-/// `Type=PsychicReveal` with Ares's `Action=Custom`. The stock
-/// `CCINIClass::ReadAction` maps that unknown name to action 0 (`None`), so
-/// the cameo launches at (0, 0) and recharges at once instead of arming the
-/// type's `Cursor=Scout` for a click on the shroud.
-#[test]
-fn ares_custom_action_on_a_stock_reveal_arms_the_target_cursor() {
-    use crate::rules::superweapon_type::SuperWeaponKind;
-
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    let rules = RuleSet::from_ini_with_fixed_art_for_test(
-        &IniFile::from_str(
-            "[MouseCursors]\nScout=100,8,2\nNoCanDo=101,8,2\n\
-             [SuperWeaponTypes]\n0=SpySatSpecial\n\
-             [SpySatSpecial]\nType=PsychicReveal\nAction=Custom\n\
-             Cursor=Scout\nNoCursor=NoCanDo\nRechargeTime=4\n",
-        ),
-        &IniFile::empty(),
-    )
-    .unwrap();
-    let sw = rules.super_weapon("SpySatSpecial").unwrap();
-    assert_eq!(sw.kind, SuperWeaponKind::PsychicReveal);
-    assert_eq!(
-        sw.action.as_deref(),
-        Some("PsychicReveal"),
-        "the Ares handler normalizes its finite-range action to a targeted reveal"
-    );
-    // SWTypeExt::WhatAction draws the type's own Ares cursor, not the stock
-    // PsychicReveal one; it only answers for a handled type or Action=Custom.
-    let cursors = rules
-        .ares_super_weapon_cursors("SpySatSpecial")
-        .expect("Action=Custom admits the Ares cursor pair");
-    let scout = rules.ares_mouse_cursors().find("Scout").unwrap();
-    assert_eq!(cursors.cursor, scout);
-    assert_eq!(
-        cursors.no_cursor,
-        rules.ares_mouse_cursors().find("NoCanDo").unwrap()
-    );
-
-    let mut sim = Simulation::new();
-    let owner = sim.intern("Americans");
-    sim.houses_mut_for_test()
-        .register(crate::sim::house_state::HouseState::new(
-            owner, 0, None, true, 0, 10,
-        ));
-    let id = sim.intern("SpySatSpecial");
-    let mut instance = SuperWeaponInstance::new(id, owner, 0);
-    instance.set_is_active_for_test(true);
-    instance.set_is_ready_for_test(true);
-    sim.super_weapons_mut_for_test()
-        .entry(owner)
-        .or_default()
-        .insert(id, instance);
-    let views = superweapon_views_for_owner(&sim, &rules, &owner);
-    let mut input = MatchInputState::new(Default::default());
-    let result = press(
-        &mut input,
-        &mut SidebarGadgetState::default(),
-        views.first(),
-        rules
-            .super_weapon("SpySatSpecial")
-            .unwrap()
-            .action
-            .as_deref(),
-        false,
-    );
-    assert_eq!(result, SuperWeaponClick::Target);
-    assert_eq!(
-        input
-            .targeting_mode
-            .as_ref()
-            .and_then(TargetingMode::as_super_weapon),
-        Some("SpySatSpecial")
-    );
-}

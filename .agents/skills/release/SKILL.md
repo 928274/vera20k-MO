@@ -1,6 +1,6 @@
 ---
 name: release
-description: "Make a VERA20K dev build or release with the Release workflow, keeping the release page to the four installers, a really small changes list in plain words and the install lines."
+description: "Make a VERA20K dev build or release with the Release workflow, keeping the release page to the five installers, a really small changes list in plain words and the install lines."
 ---
 
 # Release
@@ -11,8 +11,9 @@ builds and releases. This skill is the maintainer's order of steps and the page 
 ## Page style
 
 - Downloads: only the Windows setup, the two macOS `.dmg`s (`macos-arm64` for Apple Silicon,
-  `macos-x64` for Intel) and the Linux AppImage. The workflow uploads nothing else; GitHub
-  adds the source code archives itself.
+  `macos-x64` for Intel) and the two Linux AppImages (`linux-x64` for most PCs, `linux-arm64`
+  for 64-bit ARM). The workflow uploads nothing else; GitHub adds the source code archives
+  itself.
 - Text: a really small list of what changed, then the install lines and the license line
   that `.github/release/notes.sh` writes. No commit dumps, tables, checksums or other legal
   text.
@@ -53,10 +54,11 @@ disabled (`gh workflow list --all` shows its state). By hand:
 
 1. Tag the commit of the published dev build that was tested with its version, using the
    maintainer's login, then promote the build. The workflow checks that the tag names that
-   commit and copies the build's four installers under plain release filenames.
+   commit and copies the build's five installers under plain release filenames.
    Before creating the draft, it verifies both Mac installers' signatures, stapled
    Apple notarization tickets and Gatekeeper acceptance. An old unnotarized dev
-   build, or one from before the Intel Mac image, cannot be promoted:
+   build, or one from before the Intel Mac image or the ARM64 Linux AppImage, cannot be
+   promoted:
 
    ```bash
    git fetch origin tag <dev build tag>
@@ -68,7 +70,7 @@ disabled (`gh workflow list --all` shows its state). By hand:
 2. Replace the draft's change list with the plain-words list, keeping the install and license
    lines (`gh release edit vX.Y.Z --notes-file <file>`), read the rendered draft, then publish it:
    `gh release edit vX.Y.Z --draft=false --latest`.
-3. Check that it is Latest, holds the four installers, and that
+3. Check that it is Latest, holds the five installers, and that
    `gh attestation verify <download> --repo YuriPlanet/vera20k` passes for each.
 4. The `downloads.yml` run it started waits for approval in the `downloads` environment.
    Check that it is this release's run (event `release`, the new tag), then approve it on
@@ -87,14 +89,27 @@ disabled (`gh workflow list --all` shows its state). By hand:
    `https://downloads.vera20k.org/releases/vX.Y.Z/`:
 
    ```bash
-   for p in windows macos macos-x64 linux; do
+   for p in windows macos macos-x64 linux linux-arm64; do
      curl -s -o /dev/null -w '%{redirect_url}\n' "https://vera20k.org/download/$p"
    done
    ```
 
-5. In a PR, raise the version in `Cargo.toml`, `src/Cargo.toml`, `android/Cargo.toml` and
-   their three `Cargo.lock` entries above the release and check all six versions agree. This
-   allows the development build workflow to start again.
+5. The Android APK is released from the Android shell, not here. Package the same tag there,
+   tell the maintainer, and let them approve its `sign` job in that repository's
+   `android-signing` environment:
+
+   ```bash
+   gh workflow run android-release.yml -R YuriPlanet/vera20k-shell -f engine_ref=vX.Y.Z
+   ```
+
+   It accepts only the tag of a published release whose commit is on main. A dev build's tag
+   gives a pre-release there; a stable tag gives a draft. Install the draft's APK over an older
+   official build on an ARM64 device (fresh install, game-file import, a match, an update that
+   keeps imported files and a save) before publishing it with
+   `gh release edit <tag> -R YuriPlanet/vera20k-shell --draft=false --latest`.
+6. In a PR, raise the version in `Cargo.toml`, `src/Cargo.toml`, `android/lib_main/Cargo.toml`,
+   `android/lib_mappic/Cargo.toml` and their four `Cargo.lock` entries above the release and
+   check all eight versions agree. This allows the development build workflow to start again.
 
 For example, after publishing `v0.2.0`, main can move to `0.2.1` for future development
 builds while `v0.2.0` remains Latest.

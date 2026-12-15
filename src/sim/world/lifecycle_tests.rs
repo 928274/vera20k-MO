@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::map::bridge_facts::{
     BRIDGE_FLAG_ANCHOR_SELF, BRIDGE_FLAG_STRUCTURAL, BridgeCellFacts, BridgeStampFamily,
 };
-use crate::map::entities::{EntityCategory, MapEntity};
+use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::{ResolvedTerrainCell, ResolvedTerrainGrid};
 use crate::rules::locomotor_type::LocomotorKind;
 use crate::rules::rule_policy::RulePolicy;
@@ -18,7 +18,6 @@ use crate::sim::house_state::HouseState;
 use crate::sim::mission::state::MissionTestFixture;
 use crate::sim::mission::{MissionDispatchTimer, MissionId, MissionType};
 use crate::sim::movement::locomotor::{AirMovePhase, LocomotorState, MovementLayer};
-use crate::sim::occupancy::CellListInsertion;
 use crate::sim::particles::ParticleSystem;
 use crate::sim::passenger::{PassengerCargo, PassengerRole};
 use crate::sim::projectile::{
@@ -37,10 +36,14 @@ use glam::IVec3;
 use super::techno_ai::ObjectAiCtx;
 use super::{ConcealOutcome, DeferredDeleteQueue, DeferredDeleteTicket, FrameEffects, TickLane};
 use super::{
-    LifecycleOutput, LifecycleTestEvent, PlacementEvidence, RevealFailure, RevealOutcome,
-    RevealPosition, RevealRequest, Simulation,
+    LifecycleTestEvent, PlacementEvidence, RevealFailure, RevealOutcome, RevealPosition,
+    RevealRequest, Simulation,
 };
-use super::{UninitContext, bridge_orchestrator, display_layers, lifecycle, techno_ai};
+use super::{UninitContext, bridge_orchestrator, display_layers, lifecycle};
+use crate::sim::world::lifecycle::lose_projectile_targets;
+use crate::sim::world::sim_construction::intern_rule_type_ids;
+use crate::sim::world::sim_construction::resolve_type_handles;
+use crate::sim::world::sim_object_admission::admit_projectile;
 
 mod authority_order_tests;
 mod base_reservation_tests;
@@ -226,7 +229,7 @@ pub fn common_raw_terrain_cell(
     }
 }
 
-pub(super) fn install_common_raw_terrain(
+pub fn install_common_raw_terrain(
     sim: &mut Simulation,
     width: u16,
     height: u16,
@@ -242,11 +245,11 @@ pub(super) fn install_common_raw_terrain(
         .collect();
     let mut terrain = ResolvedTerrainGrid::from_cells(width, height, cells);
     terrain.set_land_speed_rules_for_test(&crate::map::resolved_terrain::test_retail_clear_rules());
-    terrain.bind_shared_cell_dummy((*sim.shared_cell_dummy).clone());
-    *sim.bridge_state = Some(
+    terrain.bind_shared_cell_dummy(sim.map.shared_cell_dummy.clone());
+    sim.map.bridge_state = Some(
         crate::sim::bridge_state::BridgeRuntimeState::from_resolved_terrain(&terrain, true, 1500),
     );
-    *sim.resolved_terrain = Some(terrain);
+    sim.map.resolved_terrain = Some(terrain);
 }
 
 /// A Fly aircraft in limbo holding `target_height`. A Reveal without rules
@@ -334,7 +337,6 @@ pub(super) fn gsi_05_02_projectile(source_id: u64, fuse_frames: Option<u16>) -> 
     }
 }
 
-
 /// NPatch (NPExt bug-fix changelog item 99, issue #2951): a dying or docking
 /// aircraft's PointerExpired repair loses the missile's target instead of
 /// substituting the pad's ground cell — native's low-flying repair flew the
@@ -351,8 +353,8 @@ fn npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad() {
     rules.set_npatch_for_test(true);
     let mut sim = Simulation::new();
     crate::sim::arena_fixture::flat_arena(&mut sim, &rules);
-    sim.intern_rule_type_ids(&rules);
-    sim.resolve_type_handles(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
     // The firer and its downed landing target.
     insert_entity(&mut sim, 1, crate::map::entities::EntityCategory::Unit);
     insert_entity(&mut sim, 2, crate::map::entities::EntityCategory::Aircraft);
@@ -365,12 +367,113 @@ fn npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad() {
     entity.install_ammo_for_test(Some(ammo));
     let mut shot = gsi_05_02_projectile(1, None);
     shot.target = ProjectileTarget::Entity(aircraft);
-    sim.admit_projectile(77, shot);
-    sim.lose_projectile_targets(aircraft, &rules);
+    admit_projectile(
+        &mut sim.substrate,
+        &mut sim.terrain_objects,
+        &mut sim.lifecycle_outputs,
+        &mut sim.lifecycle_test_events,
+        &mut sim.projectiles,
+        &mut sim.waves,
+        sim.map.resolved_terrain.as_ref(),
+        &sim.map.shared_cell_dummy,
+        sim.map.smudge_grid.as_ref(),
+        sim.session.binary_frame(),
+        77,
+        shot,
+    );
+    lose_projectile_targets(
+        &sim.substrate.entities,
+        &sim.substrate.spotlights,
+        &sim.substrate.particle_systems,
+        &sim.interner,
+        &sim.terrain_objects,
+        sim.object_placement_scope.depth(),
+        &mut sim.projectiles,
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.smudge_grid.as_ref(),
+        aircraft,
+        &rules,
+    );
     let bullet = sim.projectiles.get(77).unwrap();
     assert_eq!(
         bullet.target(),
         ProjectileTarget::None,
         "the missile loses its target instead of the pad cell"
     );
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn refinery_dock_world_with_for_test(
+    rules: &crate::rules::ruleset::RuleSet,
+    ini: &crate::rules::ini_parser::IniFile,
+    edit: impl FnOnce(&mut crate::map::resolved_terrain::ResolvedTerrainGrid),
+) -> crate::sim::world::Simulation {
+    use crate::map::resolved_terrain::ResolvedTerrainGrid;
+    use crate::rules::locomotor_type::MovementZone;
+    use crate::sim::bridge_state::BridgeRuntimeState;
+    use crate::sim::overlay_grid::OverlayGrid;
+    use crate::sim::pathfinding::PathGrid;
+    use crate::sim::pathfinding::zone_map::ZoneGrid;
+    use crate::sim::world::Simulation;
+    use crate::sim::world::sim_construction::{intern_rule_type_ids, resolve_type_handles};
+    use crate::sim::world::sim_state_access::install_resolved_terrain_for_new_map;
+    use std::sync::Arc;
+
+    let mut terrain = ResolvedTerrainGrid::from_cells(
+        33,
+        33,
+        (0..33)
+            .flat_map(|y| (0..33).map(move |x| common_raw_terrain_cell(x, y, 0, false)))
+            .collect(),
+    );
+    crate::map::resolved_terrain::install_clear_test_catalog(&mut terrain, 0);
+    let terrain_rules = crate::rules::terrain_rules::TerrainRules::from_ini(ini);
+    let costs = terrain_rules
+        .semantics_for_land_type(0)
+        .unwrap()
+        .speed_costs;
+    for y in 0..33 {
+        for x in 0..33 {
+            let c = terrain.cell_mut_for_test(x, y).unwrap();
+            c.speed_costs = costs;
+            c.base_speed_costs = costs;
+        }
+    }
+    edit(&mut terrain);
+    let bounds =
+        crate::map::playfield::PlayfieldBounds::from_normalized_local_size(12, 0, 0, 32, 32);
+    let bridges =
+        BridgeRuntimeState::from_resolved_terrain_with_map_size(&terrain, true, 300, (32, 32));
+    let path = PathGrid::from_resolved_terrain(&terrain);
+    let zones = ZoneGrid::build_with_native_map_context(
+        &path,
+        &terrain,
+        bridges.endpoint_records(),
+        Some((32, 32)),
+        Some(bounds),
+    );
+    assert!(zones.hierarchy_for(MovementZone::Normal).is_some());
+    let mut sim = Simulation::with_seed(31);
+    intern_rule_type_ids(&mut sim.interner, rules);
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, rules);
+    sim.playfield_bounds = Some(bounds);
+    sim.playfield_size_height = Some(32);
+    sim.session.set_map_width_for_test(33);
+    sim.session.set_map_height_for_test(33);
+    sim.map.overlay_grid = Some(OverlayGrid::new(33, 33));
+    sim.map.bridge_state = Some(bridges);
+    sim.map.zone_grid = Some(zones.into());
+    sim.map.path_grid = Some(Arc::new(path));
+    install_resolved_terrain_for_new_map(
+        &mut sim.terrain_objects,
+        &mut sim.houses,
+        &mut sim.movement_pass_cache,
+        &mut sim.map.resolved_terrain,
+        &mut sim.map.shared_cell_dummy,
+        &mut sim.map.real_cell_bridge_flags_0x1180,
+        &mut sim.map.dynamic_terrain_cells,
+        &mut sim.map.ice_cracks,
+        terrain,
+    );
+    sim
 }

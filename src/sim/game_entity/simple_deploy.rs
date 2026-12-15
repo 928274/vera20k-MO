@@ -36,6 +36,14 @@ impl GameEntity {
         self.seldom.deploy_attachment.deploy_anim = Some(anim);
     }
 
+    /// App-side presentation tests cannot reach the core-private retention
+    /// writer; this keeps the same single owner without widening production
+    /// visibility.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn retain_deploy_anim_for_test(&mut self, anim: AnimId) {
+        self.retain_deploy_anim(anim);
+    }
+
     /// Techno710410 (710443..71044E) /70794C clear only the matching pointer.
     pub(crate) fn expire_deploy_anim(&mut self, anim: AnimId) {
         if self.seldom.deploy_attachment.deploy_anim == Some(anim) {
@@ -53,13 +61,15 @@ impl GameEntity {
     }
 
     /// The deploy's landing request (`0x00739B2C`).
-    pub(crate) fn request_landing_for_deploy(&mut self) {
+    #[doc(hidden)]
+    pub fn request_landing_for_deploy(&mut self) {
         self.seldom.deploy_attachment.landing_for_deploy = true;
     }
 
     /// The Jumpjet's clear of the landing request: its touchdown
     /// (`0x0054CA75`) and `Move_To`'s lift (`0x0054B46D`).
-    pub(crate) fn clear_landing_for_deploy(&mut self) {
+    #[doc(hidden)]
+    pub fn clear_landing_for_deploy(&mut self) {
         self.seldom.deploy_attachment.landing_for_deploy = false;
     }
 

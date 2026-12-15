@@ -15,8 +15,11 @@ use vera20k_wasm_ext::{Invalid, Status};
 use super::Host;
 use crate::map::entities::EntityCategory;
 use crate::rules::mission_data::MissionType;
+use crate::sim::building_power::set_building_offline;
+use crate::sim::building_power::set_building_online;
 use crate::sim::combat::TargetKind;
 use crate::sim::command::Command;
+use crate::sim::world::entity_object_type;
 
 impl Host<'_, '_> {
     /// `Mission` writes and `SetMission`: the MEGAMISSION event a player's
@@ -37,6 +40,13 @@ impl Host<'_, '_> {
         let Some(entity) = self.sim.entities().get(id) else {
             return Ok(Status::Gone);
         };
+        // RFC 0001 6j: a bot's units take missions from that bot alone.
+        let house = self.sim.houses.index_of(entity.owner());
+        if house.is_some_and(|index| self.sim.ext_modules.claims().is_bot_house(index))
+            && self.seat_house() != house
+        {
+            return Ok(Status::Refused);
+        }
         let owner = self.sim.interner.resolve(entity.owner()).to_owned();
         let (target, destination) = match mission {
             MissionType::Attack | MissionType::AreaGuard => (token, None),
@@ -71,7 +81,7 @@ impl Host<'_, '_> {
         let Some(entity) = sim.substrate.entities.get(id) else {
             return Status::Gone;
         };
-        let Some(object) = sim.entity_object_type(entity, self.rules) else {
+        let Some(object) = entity_object_type(&sim.interner, entity, self.rules) else {
             return Status::Refused;
         };
         let now = sim.session.binary_frame() as i32;
@@ -103,12 +113,42 @@ impl Host<'_, '_> {
             return Status::Ok;
         }
         let turned = if online {
-            self.sim
-                .go_building_online(id, self.rules, self.frame_effects)
+            set_building_online(
+                &mut self.sim.substrate,
+                &self.sim.interner,
+                &self.sim.session,
+                &mut self.sim.fog,
+                &self.sim.house_alliances,
+                &mut self.sim.lifecycle_outputs,
+                &mut self.sim.lighting_sources,
+                &mut self.sim.houses,
+                &self.sim.map,
+                &mut self.sim.power_states,
+                id,
+                self.rules,
+            )
         } else {
-            self.sim
-                .go_building_offline(id, self.rules, self.frame_effects)
+            set_building_offline(
+                &mut self.sim.substrate,
+                &self.sim.interner,
+                &self.sim.session,
+                &mut self.sim.fog,
+                &self.sim.house_alliances,
+                &mut self.sim.lifecycle_outputs,
+                &mut self.sim.lighting_sources,
+                &mut self.sim.houses,
+                &self.sim.map,
+                &mut self.sim.power_states,
+                id,
+                self.rules,
+            )
         };
-        if turned { Status::Ok } else { Status::Refused }
+        if turned {
+            self.sim
+                .apply_call_follow_ups(self.rules, self.frame_effects);
+            Status::Ok
+        } else {
+            Status::Refused
+        }
     }
 }

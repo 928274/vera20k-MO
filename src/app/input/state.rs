@@ -6,6 +6,7 @@
 //! queued commands — lives in the simulation, never here.
 
 use crate::sim::intern::InternedId;
+use crate::sim::production::BuildingPlacementPreview;
 use crate::sim::snapshot::saved_local_view::{
     SavedCursorModes, SavedLocalView, SavedLocalViewError, SavedTargeting,
 };
@@ -63,7 +64,9 @@ pub(crate) struct BuildingPlacementInputView<'a> {
 /// than inferring the target from the failing event's type.
 struct SavedBuildingPlacement {
     target: BuildingPlacementTarget,
-    preview: Option<crate::sim::production::BuildingPlacementPreview>,
+    category: Option<crate::sim::production::ProductionCategory>,
+    retry_preview: Option<BuildingPlacementPreview>,
+    pending_preview: Option<BuildingPlacementPreview>,
 }
 
 /// A saved view whose identities and selection timeline were checked against
@@ -229,6 +232,10 @@ pub(crate) struct MatchInputState {
     pub(crate) zoom_level: f32,
     /// Target zoom level — mouse wheel sets this; `zoom_level` eases toward it.
     pub(crate) zoom_target: f32,
+    /// Lower zoom floor for a whole-map video. Only `--features video` sets
+    /// it; the game's wheel range keeps its native 0.5 floor.
+    #[cfg(feature = "video")]
+    pub(crate) zoom_floor_override: Option<f32>,
     /// World-space anchor point for zoom animation. The camera adjusts each frame
     /// so this world point stays at `zoom_anchor_screen` during the zoom ease.
     pub(crate) zoom_anchor_world: [f32; 2],
@@ -270,6 +277,8 @@ pub(crate) struct MatchInputState {
     pub(crate) planning: crate::app::input::planning_mode::PlanningInputState,
     /// VERA ferry order: the armed drop click and the local routes.
     pub(crate) ferry: super::ferry::FerryState,
+    /// VERA guard zone order: the armed area click and active ground/air guards.
+    pub(crate) guard_zone: super::guard_zone::GuardZoneState,
     /// VERA Auto Repair: the Repair orders sent and not yet seen to land.
     pub(crate) auto_repair: super::auto_repair::AutoRepairState,
     /// VERA primary rotation: the factory groups that take turns.
@@ -287,10 +296,15 @@ pub(crate) struct MatchInputState {
     /// Button owning the pending radar press. VERA right-click controls use
     /// Right; retail input uses Left. Other button edges cannot steal it.
     minimap_press_button: Option<MouseButton>,
+    /// The touch HUD's minimap press moved; its release finishes a pan, not an order.
+    minimap_drag: bool,
     /// Touch gestures translated into mouse input (Windows touchscreens). Its
     /// sticky gesture lives here, beside the other pointer bytes, so the match
     /// teardown ladder resets it with them.
     pub(crate) touch_mapper: crate::app::input::touch::TouchMouseMapper,
+    /// The browser touch HUD's force-fire button: the next order is given as
+    /// with Ctrl held (`dispatch::is_ctrl_held`). Never set elsewhere.
+    pub(crate) touch_force_fire: bool,
     /// The cursor position came from a touch, not a hardware pointer. VERA
     /// internal: edge auto-scroll needs a pointer that can leave the band, and
     /// a lifted finger leaves the synthetic cursor parked. The next real
@@ -337,6 +351,10 @@ pub(crate) struct MatchInputState {
     pub(crate) building_placement_preview: Option<crate::sim::production::BuildingPlacementPreview>,
     pub(crate) foundation_latch: FoundationLatch,
     saved_building_placement: Option<SavedBuildingPlacement>,
+    /// How many placements a click handed to the simulation, and the last
+    /// one's type: what a client module's `PlacementEnded` reports
+    /// (`ui_modules`), however many render frames it missed.
+    building_placement_submits: (u32, Option<String>),
 }
 
 /// `DisplayClass +0x1174`, kept here as the foundation's top-left Cell, and `+0x1181`,
@@ -514,6 +532,13 @@ impl MatchInputState {
     }
 
     /// The building-placement section name while targeting places one.
+    /// How many building placements a click handed to the simulation, and
+    /// the last one's type.
+    pub(crate) fn building_placement_submits(&self) -> (u32, Option<&str>) {
+        let (count, kind) = &self.building_placement_submits;
+        (*count, kind.as_deref())
+    }
+
     pub(crate) fn armed_building_type(&self) -> Option<&str> {
         self.targeting_mode
             .as_ref()
@@ -670,7 +695,9 @@ impl MatchInputState {
             tactical_tip_seen: Default::default(),
             cursor_feedback_seen: Default::default(),
             minimap_press_button: None,
+            minimap_drag: false,
             touch_mapper: crate::app::input::touch::TouchMouseMapper::new(),
+            touch_force_fire: false,
             cursor_from_touch: false,
             selection_state: crate::sim::selection::SelectionState::new(),
             selection_order: Vec::new(),
@@ -687,11 +714,14 @@ impl MatchInputState {
             building_placement_preview: None,
             foundation_latch: FoundationLatch::default(),
             saved_building_placement: None,
+            building_placement_submits: (0, None),
             camera_x: 0.0,
             camera_y: 0.0,
             pending_camera_scroll: Default::default(),
             zoom_level: 1.0,
             zoom_target: 1.0,
+            #[cfg(feature = "video")]
+            zoom_floor_override: None,
             zoom_anchor_world: [0.0, 0.0],
             zoom_anchor_screen: [0.0, 0.0],
             edge_scroll: crate::app::input::camera::EdgeScrollState::default(),
@@ -713,6 +743,7 @@ impl MatchInputState {
             formation_locks: super::formation_lock::FormationLocks::default(),
             planning: Default::default(),
             ferry: Default::default(),
+            guard_zone: Default::default(),
             auto_repair: Default::default(),
             primary_rotation: Default::default(),
             category_navigation: Default::default(),
@@ -852,6 +883,8 @@ impl MatchInputState {
     pub(crate) fn submit_building_placement(
         &mut self,
         sidebar: &mut crate::app::sidebar_projection::SidebarModel,
+        pending_preview: Option<BuildingPlacementPreview>,
+        category: Option<crate::sim::production::ProductionCategory>,
     ) {
         if let Some(crate::app::types::TargetingMode::BuildingPlacement(target)) =
             &self.targeting_mode
@@ -861,9 +894,15 @@ impl MatchInputState {
         let mode = self.targeting_mode.take();
         match mode {
             Some(crate::app::types::TargetingMode::BuildingPlacement(target)) => {
+                self.building_placement_submits = (
+                    self.building_placement_submits.0.wrapping_add(1),
+                    Some(target.type_id.clone()),
+                );
                 self.saved_building_placement = Some(SavedBuildingPlacement {
                     target,
-                    preview: self.building_placement_preview.take(),
+                    category,
+                    retry_preview: self.building_placement_preview.take(),
+                    pending_preview,
                 });
             }
             other => self.targeting_mode = other,
@@ -874,12 +913,10 @@ impl MatchInputState {
     /// marks the saved transaction's cells (flag 4) at the click, and
     /// HousePlace (`0x004FB328`, `0x004FB48F`) and PointerExpired
     /// (`0x006DA58C`) unmark them as they drop it.
-    pub(crate) fn pending_building_placement_preview(
-        &self,
-    ) -> Option<&crate::sim::production::BuildingPlacementPreview> {
+    pub(crate) fn pending_building_placement_preview(&self) -> Option<&BuildingPlacementPreview> {
         self.saved_building_placement
             .as_ref()
-            .and_then(|saved| saved.preview.as_ref())
+            .and_then(|saved| saved.pending_preview.as_ref())
     }
 
     /// HousePlace4FB395..4FB49A restores the saved transaction, including an
@@ -894,15 +931,34 @@ impl MatchInputState {
         self.targeting_mode = Some(crate::app::types::TargetingMode::BuildingPlacement(
             saved.target,
         ));
-        self.building_placement_preview = saved.preview;
+        self.building_placement_preview = saved.retry_preview;
         true
     }
 
-    /// HousePlace4FB328..4FB33F clears both current and saved building
+    /// HousePlace4FB328..4FB35A clears both current and saved building
     /// placement after successful Unlimbo and BuildingSlam.
     pub(crate) fn finish_building_placement(&mut self) {
         self.clear_building_placement();
         self.saved_building_placement = None;
+    }
+
+    /// Drop only a matching saved pending foundation after an early building
+    /// PLACE refusal (`0x004FB0E0 -> 0x004FB512`), leaving any active cursor
+    /// (`targeting_mode`) and any unrelated tab/cell pending foundation intact.
+    pub(crate) fn drop_refused_saved_building_placement(
+        &mut self,
+        category: crate::sim::production::ProductionCategory,
+        cell: (u16, u16),
+    ) {
+        if self.saved_building_placement.as_ref().is_some_and(|saved| {
+            saved.category.is_none_or(|saved_cat| saved_cat == category)
+                && saved
+                    .pending_preview
+                    .as_ref()
+                    .is_none_or(|preview| (preview.rx, preview.ry) == cell)
+        }) {
+            self.saved_building_placement = None;
+        }
     }
 
     /// Consume the ordered native lifecycle facts through this input owner.
@@ -919,6 +975,16 @@ impl MatchInputState {
             }
             LifecycleOutput::BuildingPlacementSucceeded { owner } if local_house == Some(owner) => {
                 self.finish_building_placement();
+            }
+            // A non-sentinel building PLACE whose ready product or yard was
+            // already gone resolves nothing to retry: drop only the matching
+            // saved pending foundation without touching active targeting_mode.
+            LifecycleOutput::BuildingPlacementRefused {
+                owner,
+                category,
+                cell,
+            } if local_house == Some(owner) => {
+                self.drop_refused_saved_building_placement(category, cell);
             }
             LifecycleOutput::BuildingProductionAbandoned { owner }
             | LifecycleOutput::ConstructionYardCaptured { owner }
@@ -947,6 +1013,7 @@ impl MatchInputState {
         // These VERA orders belong to this match, even when the next world
         // reuses the same object ids or has the same buildable types.
         self.ferry = Default::default();
+        self.guard_zone = Default::default();
         self.build_repeat = Default::default();
         self.skirmish_spawn = None;
         // The double-click chain belongs to the outgoing tactical view.
@@ -970,7 +1037,7 @@ impl MatchInputState {
             saved_preview_present: self
                 .saved_building_placement
                 .as_ref()
-                .is_some_and(|saved| saved.preview.is_some()),
+                .is_some_and(|saved| saved.retry_preview.is_some()),
         }
     }
 
@@ -982,6 +1049,30 @@ impl MatchInputState {
         self.minimap_press_button
     }
 
+    #[cfg_attr(
+        not(any(
+            all(test, tests_app_input_d_z),
+            target_os = "android",
+            all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+        )),
+        expect(dead_code, reason = "only the touch HUD drives minimap drags")
+    )]
+    pub(crate) fn note_minimap_drag(&mut self) {
+        self.minimap_drag = true;
+    }
+
+    #[cfg_attr(
+        not(any(
+            all(test, tests_app_input_d_z),
+            target_os = "android",
+            all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+        )),
+        expect(dead_code, reason = "only the touch HUD drives minimap drags")
+    )]
+    pub(crate) fn take_minimap_drag(&mut self) -> bool {
+        std::mem::take(&mut self.minimap_drag)
+    }
+
     pub(crate) fn begin_minimap_press(&mut self, button: MouseButton) -> bool {
         if self
             .minimap_press_button
@@ -990,6 +1081,7 @@ impl MatchInputState {
             return false;
         }
         self.minimap_press_button = Some(button);
+        self.minimap_drag = false;
         self.selection_state.cancel_drag();
         true
     }
@@ -1004,6 +1096,7 @@ impl MatchInputState {
 
     pub(crate) fn cancel_minimap_press(&mut self) {
         self.minimap_press_button = None;
+        self.minimap_drag = false;
     }
 
     /// Deactivate683EB0/4AEAD0's drag/capture teardown: the tactical capture
@@ -1077,9 +1170,11 @@ impl MatchInputState {
     pub(crate) fn clear_command_latches(&mut self) {
         self.formation_line.clear_key();
         self.ferry.disarm();
+        self.guard_zone.disarm();
         // A command-latch clear does not end the local planning mode. Keep
         // its physical release owner so an input lock cannot strand paths.
         self.queued_order_mode = crate::app::types::OrderMode::Move;
+        self.touch_force_fire = false;
     }
 
     /// Capture the app-owned portion of a save at the same boundary as its
@@ -1206,5 +1301,21 @@ mod pause_resync_tests {
             input.keys_held.contains(&KeyCode::ArrowUp),
             "a key still down keeps scrolling"
         );
+    }
+
+    #[test]
+    fn minimap_drag_flag_resets_across_press_lifecycle() {
+        let mut input = MatchInputState::new(Default::default());
+        assert!(!input.take_minimap_drag());
+        assert!(input.begin_minimap_press(MouseButton::Left));
+        input.note_minimap_drag();
+        assert!(input.take_minimap_drag());
+        assert!(!input.take_minimap_drag(), "consumed on first take");
+        input.note_minimap_drag();
+        input.cancel_minimap_press();
+        assert!(!input.take_minimap_drag(), "cleared on cancel");
+        input.note_minimap_drag();
+        assert!(input.begin_minimap_press(MouseButton::Left));
+        assert!(!input.take_minimap_drag(), "cleared on fresh press");
     }
 }

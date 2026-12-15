@@ -32,7 +32,7 @@ impl Simulation {
     ) {
         // One-frame channel: drain it even when no script is installed, so a
         // long battle cannot grow the list without bound.
-        let hits = std::mem::take(&mut *self.script_bullet_hits);
+        let hits = std::mem::take(&mut self.script_bullet_hits);
         let registry = script_registry();
         if registry.is_empty() {
             return;
@@ -49,7 +49,7 @@ impl Simulation {
         // all: the DynamicPatcher original reads `Owner.Ref.Target` every
         // frame and never falls back to the owner's own coords, so a show
         // must not be able to detonate on the caster.
-        let terrain = self.resolved_terrain.as_ref();
+        let terrain = self.map.resolved_terrain.as_ref();
         let mut bound: Vec<BoundEntity> = Vec::new();
         for entity in self.substrate.entities.values() {
             let Some(object) = self.interner.object_type(entity.type_ref(), rules) else {
@@ -297,9 +297,19 @@ fn detonate_invisible_bullet(
 
     // `SelectAnim @ 0x0048A4F0` then the combat constructor: the animation
     // resolves its own Report=/StartSound= through `AnimClass::Start`.
-    let land = crate::sim::combat::detonation_anim::land_at(sim, impact);
-    if let Some(effect) = crate::sim::combat::detonation_anim::effect(
-        sim,
+    // v0.4.8 split `detonation_anim::effect` into `land_at` + `explosion_effect`
+    // and made `admit_explosion_effect` take the world's fields explicitly.
+    let land = crate::sim::combat::detonation_anim::land_at(
+        sim.map.resolved_terrain.as_ref(),
+        &sim.map.shared_cell_dummy,
+        impact,
+    );
+    if let Some(effect) = crate::sim::combat::detonation_anim::explosion_effect(
+        &mut sim.interner,
+        &mut sim.scenario_rng,
+        sim.map.resolved_terrain.as_ref(),
+        &sim.map.shared_cell_dummy,
+        &sim.lightning_storm,
         rules,
         warhead,
         damage,
@@ -308,7 +318,31 @@ fn detonate_invisible_bullet(
         impact,
         receipt.crit_active,
     ) {
-        crate::sim::world::damage_consequences::admit_explosion_effect(sim, rules, effect);
+        crate::sim::world::damage_consequences::admit_explosion_effect(
+            sim.object_placement_scope_depth(),
+            &mut sim.substrate,
+            &mut sim.interner,
+            &mut sim.terrain_objects,
+            &sim.ore_growth_config,
+            &mut sim.ore_growth_state,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &mut sim.native_unique_ids,
+            &mut sim.lifecycle_test_events,
+            &mut sim.sound_events,
+            &mut sim.projectiles,
+            &mut sim.waves,
+            &mut sim.houses,
+            &sim.effect_anims,
+            &mut sim.map.resolved_terrain,
+            &sim.map.shared_cell_dummy,
+            &mut sim.map.overlay_grid,
+            &mut sim.map.smudge_grid,
+            &mut sim.dirty_cells,
+            &mut sim.alpha_shapes,
+            rules,
+            effect,
+        );
     }
 
     // `0x00469BD6..0x00469C41`: an impact flash, gated on the warhead's

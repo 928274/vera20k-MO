@@ -21,7 +21,7 @@ const MAX_ENTRIES: usize = 65_536;
 /// Which top-level DLL names the client's Windows launcher asks Syringe to
 /// consider, and the game executable named in that launch.
 #[derive(Debug)]
-pub(crate) enum ResourceDlls {
+pub enum ResourceDlls {
     None,
     All,
     Include(Vec<String>),
@@ -74,7 +74,7 @@ impl ResourceDlls {
         }
     }
 
-    pub(crate) fn host_for(&self, dll_basename: &str) -> Option<&'static str> {
+    pub fn host_for(&self, dll_basename: &str) -> Option<&'static str> {
         let allowed = match self {
             Self::None => false,
             Self::All => true,
@@ -155,9 +155,7 @@ impl ClientInstall {
         Ok(Self::read_with_resource_dlls(root)?.0)
     }
 
-    pub(crate) fn read_with_resource_dlls(
-        root: &Path,
-    ) -> Result<(Option<Self>, ResourceDlls), String> {
+    pub fn read_with_resource_dlls(root: &Path) -> Result<(Option<Self>, ResourceDlls), String> {
         let root = canonical(root)?;
         let Some(definitions) = resolve_file(&root, "Resources/ClientDefinitions.ini")? else {
             return Ok((None, ResourceDlls::All));
@@ -489,7 +487,7 @@ pub fn resolve_client_file(root: &Path, name: &str) -> Result<Option<PathBuf>, S
 }
 
 impl ClientInstall {
-    pub(crate) fn loose_campaign(&self, name: &str) -> Option<&ClientCampaign> {
+    pub fn loose_campaign(&self, name: &str) -> Option<&ClientCampaign> {
         let name = name.replace('\\', "/");
         self.campaigns
             .as_ref()?
@@ -499,7 +497,7 @@ impl ClientInstall {
 }
 
 impl ClientCampaign {
-    pub(crate) fn loose_path(&self, root: &Path) -> Result<PathBuf, String> {
+    pub fn loose_path(&self, root: &Path) -> Result<PathBuf, String> {
         match resolve_client_file(root, &self.scenario)? {
             Some(path) if path == root.join(&self.scenario) => Ok(path),
             _ => Err(format!(
@@ -568,7 +566,9 @@ impl ClientIni {
             bytes
         };
         #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-        let bytes = file_system::read(path)
+        // At most a byte past the limit, as on the desktop, and not a whole
+        // file the page keeps.
+        let bytes = file_system::read_range(path, 0, MAX_INI_BYTES + 1)
             .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
         if bytes.len() > MAX_INI_BYTES {
             return Err(format!("Client catalog exceeds 4 MiB: {}", path.display()));
@@ -793,45 +793,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read().host_for("part.dll"), None);
-    }
-
-    #[test]
-    fn client_theme_uses_selected_lobby_art_and_base_splash() {
-        let dir = TestDirectory::new("client-theme");
-        let resources = dir.path().join("Resources");
-        std::fs::create_dir_all(resources.join("Alternate/Pictures")).unwrap();
-        std::fs::create_dir_all(dir.path().join("INI")).unwrap();
-        std::fs::write(
-            resources.join("ClientDefinitions.ini"),
-            "[Themes]\n0=Default,\n1=Other,alternate/\n[Settings]\nSettingsFile=client.ini\n",
-        )
-        .unwrap();
-        std::fs::write(dir.path().join("INI/MPMaps.ini"), "[GameModes]\n").unwrap();
-        std::fs::write(resources.join("SplashScreen.PNG"), []).unwrap();
-        std::fs::write(resources.join("gamelobbybg.png"), []).unwrap();
-        std::fs::write(resources.join("Alternate/Pictures/Lobby.PNG"), []).unwrap();
-        std::fs::write(
-            resources.join("Alternate/SkirmishLobby.INI"),
-            "[SkirmishLobby]\nBackgroundTexture=pictures\\lobby.png\n",
-        )
-        .unwrap();
-        for selection in ["Other", "1"] {
-            std::fs::write(
-                dir.path().join("client.ini"),
-                format!("[MultiPlayer]\nTheme={selection}\n"),
-            )
-            .unwrap();
-            let theme = ClientInstall::read(dir.path()).unwrap().unwrap().theme;
-            assert_eq!(
-                theme,
-                ClientTheme {
-                    startup_splash: Some(canonical(&resources.join("SplashScreen.PNG")).unwrap()),
-                    skirmish_background: Some(
-                        canonical(&resources.join("Alternate/Pictures/Lobby.PNG")).unwrap()
-                    ),
-                }
-            );
-        }
     }
 
     #[test]

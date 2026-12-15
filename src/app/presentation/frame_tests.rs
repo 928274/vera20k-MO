@@ -22,6 +22,7 @@ fn the_draw_record_stays_under_its_ceiling() {
 // IsOnCarryall. Four bytes of state, one alignment step of the record.
 // 832 since the modules' looks and status amounts (`ModuleFacts`):
 // one pointer, the facts themselves boxed for the few objects that have any.
+// The Phobos shield (#5835) and AttachEffects (#5880) share one boxed record.
 const CEILING: usize = 832;
 
 /// A record is found by its stable id and a missing id is not.
@@ -52,7 +53,11 @@ fn a_frame_finds_records_by_id() {
     }
     let frame = PresentationFrame::of_test(&sim, crate::rules::ruleset::RuleSet::empty_for_test());
     for id in [3, 7, 20] {
-        assert_eq!(frame.object(id).map(|record| record.stable_id()), Some(id));
+        let record = frame.object(id).expect("captured");
+        assert_eq!(record.stable_id(), id);
+        assert!(record.answers.phobos.is_none());
+        assert!(record.phobos_attach_effects().is_empty());
+        assert!(record.shield().is_none());
     }
     assert!(frame.object(8).is_none() && frame.object(21).is_none());
 }
@@ -145,13 +150,9 @@ fn a_frame_lists_the_objects_that_can_draw_a_line() {
         );
         match id {
             7 => entity.seldom.selection.set_selected_for_test(true),
-            12 => {
-                entity.capture_manager = Some(Box::new(CaptureManagerState::with_victims_for_test(
-                    1,
-                    false,
-                    &[25],
-                )))
-            }
+            12 => entity.set_capture_manager_for_test(Box::new(
+                CaptureManagerState::with_victims_for_test(1, false, &[25]),
+            )),
             25 => entity.seldom.mind_control = MindControlLink::controlled_by_for_test(12),
             _ => {}
         }
@@ -172,7 +173,6 @@ fn a_frame_lists_the_objects_that_can_draw_a_line() {
     let origin = crate::sim::components::DriveCoord { x: 0, y: 0, z: 0 };
     designating.place.airstrike_designation = Some(AirstrikeDesignation {
         coords: [origin; 2],
-        #[cfg(feature = "phobos")]
         color: [0; 3],
     });
     assert!(designating.may_draw_a_line());

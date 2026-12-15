@@ -75,13 +75,15 @@ pub struct SelectionOverlay {
     /// One optional custom SHP per `[DigitalDisplayTypes]` catalog entry, in
     /// catalog order. `None` for an entry without `Shape=` or a missing file;
     /// Phobos then draws that display with the game font.
-    #[cfg(feature = "phobos")]
     digital_shapes: Vec<Option<CenteredShapeStrip>>,
     /// Ares/Phobos custom insignia SHPs keyed by their normalized file name.
     insignia_shapes: NamedStrips,
     /// Ares `IvanBomb.Image` SHPs keyed by their file name, MOUSEPAL like
     /// the BOMBCURS.SHP they replace; a name that did not load is absent.
     ares_bomb_images: NamedStrips,
+    /// Phobos `Pips.Shield.Background`/`Pips.Background`: custom shield-board
+    /// SHPs keyed by file name, loaded once per match.
+    shield_backgrounds: NamedStrips,
 }
 
 /// Strips loaded from the files rules keys name, by name, each also at an
@@ -198,7 +200,7 @@ impl CenteredShapeStrip {
     /// Cell47EC90 active ordinary draw -> CC_Draw_Shape4AED70. Its native
     /// flags20600 pick the plain53-row Convert's RLE row4960A0: opaque stores
     /// without A/Z interaction. Source: placement_render native execution.
-    pub(crate) fn building_placement_instance(
+    pub fn building_placement_instance(
         &self,
         draw: PlacementCellDraw,
         alpha: f32,
@@ -218,11 +220,11 @@ impl CenteredShapeStrip {
     /// `ShpFile::frame_to_rgba`, keeping its indices. This is the same
     /// resource path for windowed loading and offscreen GPU checks.
     ///
-    /// VERA-only, experimental (`docs/picture-model-art.md`, "Interface
+    /// VERA-only, experimental (`docs/en/picture-model-art.md`, "Interface
     /// art"): every interface strip loads here, so `NAME.png` beside the SHP,
     /// in the same lookup, is drawn in its place when it fits, sized by
     /// `sizes` (`render::interface_picture`); it needs no SHP.
-    pub(crate) fn from_assets_on_device(
+    pub fn from_assets_on_device(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         batch: &BatchRenderer,
@@ -271,7 +273,7 @@ impl CenteredShapeStrip {
 
     /// [`Self::from_assets_on_device`] for a parsed SHP and an already
     /// built palette, such as a House's ColorScheme Convert.
-    pub(crate) fn from_shp_on_device(
+    pub fn from_shp_on_device(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         batch: &BatchRenderer,
@@ -341,7 +343,7 @@ impl CenteredShapeStrip {
         })
     }
 
-    /// VERA-only, experimental (docs/picture-model-art.md):
+    /// VERA-only, experimental (docs/en/picture-model-art.md):
     /// [`Self::from_shp_on_device`] for a declared picture's frames,
     /// house-colour pixels in `ramp`. Each frame is its drawn rectangle at the
     /// origin a stored SHP frame has, centred by the `PictureSize=` canvas; an
@@ -351,7 +353,7 @@ impl CenteredShapeStrip {
     /// with empty game pixels between them so no level's filtering crosses
     /// from one to the next. The Phobos placement preview and the interface
     /// pictures call it.
-    pub(crate) fn from_picture_on_device(
+    pub fn from_picture_on_device(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         batch: &BatchRenderer,
@@ -481,8 +483,6 @@ pub fn placement_cell_draws(
             let frame = if marked { 1 } else { admission_frame(cell) };
             draws.push(PlacementCellDraw { cell, frame });
         }
-        // Preserve existing wall auto-fill admission and order; blocked-wall
-        // suppression remains an explicit separate residual.
         draws.extend(
             current
                 .wall_autofill_cells
@@ -512,11 +512,11 @@ impl SelectionOverlay {
         assets: Option<&AssetManager>,
         sizes: PictureSizes<'_>,
     ) -> Self {
-        Self::new_on_device(&gpu.device, &gpu.queue, batch, assets, sizes)
+        Self::new_on_device(gpu.device(), gpu.queue(), batch, assets, sizes)
     }
 
     /// The same resource construction for windowed rendering and GPU checks.
-    pub(crate) fn new_on_device(
+    pub fn new_on_device(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         batch: &BatchRenderer,
@@ -679,10 +679,10 @@ impl SelectionOverlay {
             repair_wrench,
             power_off,
             pips,
-            #[cfg(feature = "phobos")]
             digital_shapes: Vec::new(),
             insignia_shapes: NamedStrips::default(),
             ares_bomb_images: NamedStrips::default(),
+            shield_backgrounds: NamedStrips::default(),
         }
     }
 
@@ -691,7 +691,7 @@ impl SelectionOverlay {
     /// and keeps the pointer; TechnoClass_DrawExtras_IvanBombImage
     /// (10056CC0, hook 0x6F523C) draws it through BOMBCURS's MOUSEPAL convert.
     /// The match loader calls it when the Rules were read the Ares way.
-    pub(crate) fn load_ares_bomb_images(
+    pub fn load_ares_bomb_images(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -728,10 +728,7 @@ impl SelectionOverlay {
     /// `names`: the last that loaded (its index, for [`Self::bomb_strip`]),
     /// else BOMBCURS.SHP (None). Runs in every game: the caller passes no
     /// names unless the Rules were read the Ares way.
-    pub(crate) fn bomb_image(
-        &self,
-        names: &[String],
-    ) -> Option<(Option<usize>, &CenteredShapeStrip)> {
+    pub fn bomb_image(&self, names: &[String]) -> Option<(Option<usize>, &CenteredShapeStrip)> {
         let image = names
             .iter()
             .rev()
@@ -741,7 +738,7 @@ impl SelectionOverlay {
 
     /// The strip a bomb clock was cut from: an `IvanBomb.Image`
     /// ([`Self::bomb_image`]'s index), else BOMBCURS.SHP.
-    pub(crate) fn bomb_strip(&self, image: Option<usize>) -> Option<&CenteredShapeStrip> {
+    pub fn bomb_strip(&self, image: Option<usize>) -> Option<&CenteredShapeStrip> {
         match image {
             Some(index) => self.ares_bomb_images.strips.get(index),
             None => self.bomb_clock(),
@@ -750,8 +747,7 @@ impl SelectionOverlay {
 
     /// Load each `[DigitalDisplayTypes]` entry's `Shape=`/`Palette=` once per
     /// match, matching `DigitalDisplayTypeClass`'s retained `SHPStruct*`.
-    #[cfg(feature = "phobos")]
-    pub(crate) fn load_digital_display_shapes(
+    pub fn load_digital_display_shapes(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -763,32 +759,53 @@ impl SelectionOverlay {
         self.digital_shapes = types
             .iter()
             .map(|entry| {
+                let mut candidates: Vec<&str> = entry
+                    .shape_history
+                    .iter()
+                    .rev()
+                    .map(String::as_str)
+                    .collect();
                 let shape = entry.shape.as_deref()?;
+                if candidates.first().copied() != Some(shape) {
+                    candidates.insert(0, shape);
+                }
                 let palette = digital_display_palette(assets, entry.palette_name());
                 if palette != entry.palette_name() {
                     log::warn!(
-                        "Phobos DigitalDisplay {}: cannot load {}; drawing {shape} in {palette}",
+                        "Phobos DigitalDisplay {}: cannot load {}; drawing Shape in {palette}",
                         entry.name,
                         entry.palette_name()
                     );
                 }
-                let strip = CenteredShapeStrip::from_assets_on_device(
-                    device, queue, batch, assets, sizes, shape, palette,
-                );
-                if strip.is_none() {
+                // Phobos keeps the previously loaded `SHPStruct*` when a later
+                // `Shape=` cannot load. Try the newest name first and retain the
+                // first successful image, exactly like that pointer.
+                let mut loaded = None;
+                for shape in candidates {
+                    if let Some(strip) = CenteredShapeStrip::from_assets_on_device(
+                        device, queue, batch, assets, sizes, shape, palette,
+                    ) {
+                        loaded = Some(strip);
+                        break;
+                    }
                     log::warn!(
-                        "Phobos DigitalDisplay {}: cannot load {shape} / {palette}; using text",
+                        "Phobos DigitalDisplay {}: cannot load {shape} / {palette}; trying an earlier Shape",
                         entry.name
                     );
                 }
-                strip
+                if loaded.is_none() {
+                    log::warn!(
+                        "Phobos DigitalDisplay {}: no Shape candidate loaded; using text",
+                        entry.name
+                    );
+                }
+                loaded
             })
             .collect();
     }
 
     /// One catalog entry's custom SHP, when loaded.
-    #[cfg(feature = "phobos")]
-    pub(crate) fn digital_shape(&self, index: usize) -> Option<&CenteredShapeStrip> {
+    pub fn digital_shape(&self, index: usize) -> Option<&CenteredShapeStrip> {
         self.digital_shapes.get(index)?.as_ref()
     }
 
@@ -796,7 +813,7 @@ impl SelectionOverlay {
     /// Ares and Phobos load each `Promotable<SHPStruct*>` through the SHP
     /// reader, draw it with `PALETTE.PAL` (Ares 1004E1FD's 0x87F6C4) and
     /// retain the pointer for the match.
-    pub(crate) fn load_insignia_shapes(
+    pub fn load_insignia_shapes(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -845,12 +862,12 @@ impl SelectionOverlay {
     }
 
     /// One custom insignia SHP by normalized file name, when loaded.
-    pub(crate) fn insignia_shape(&self, name: &str) -> Option<&CenteredShapeStrip> {
+    pub fn insignia_shape(&self, name: &str) -> Option<&CenteredShapeStrip> {
         self.insignia_shapes.get(name)
     }
 
     /// The Crazy Ivan bomb clock art (BOMBCURS.SHP), when the assets have it.
-    pub(crate) fn talk_bubble(&self) -> Option<&CenteredShapeStrip> {
+    pub fn talk_bubble(&self) -> Option<&CenteredShapeStrip> {
         self.talk_bubble.as_ref()
     }
 
@@ -876,6 +893,53 @@ impl SelectionOverlay {
     /// Physical PIPBRD.SHP selected-background frames 0/1.
     pub fn pipbrd(&self) -> Option<&CenteredShapeStrip> {
         self.pipbrd.as_ref()
+    }
+
+    /// Load the custom shield-board SHPs named by `[ShieldTypes]` entries and
+    /// `[AudioVisual] Pips.Shield.Background`, once per match. A type without
+    /// `Pips.Background` falls back to the global name. The names are Phobos
+    /// inputs, so a game with Phobos off loads none of them.
+    pub fn load_shield_backgrounds(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BatchRenderer,
+        assets: &AssetManager,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) {
+        let mut names = std::collections::BTreeSet::new();
+        if let Some(name) = rules.shield_globals().pips_background() {
+            names.insert(name.to_owned());
+        }
+        for name in rules.shield_type_names() {
+            if let Some(ty) = rules.shield_type(name)
+                && let Some(background) = ty.pips_background()
+            {
+                names.insert(background.to_owned());
+            }
+        }
+        for name in names {
+            let strip = CenteredShapeStrip::from_assets_on_device(
+                device,
+                queue,
+                batch,
+                assets,
+                PictureSizes::Art(rules.art()),
+                &name,
+                "palette.pal",
+            );
+            if strip.is_none() {
+                log::warn!("shield background: cannot load {name}");
+            }
+            if let Some(strip) = strip {
+                self.shield_backgrounds.insert(name, strip);
+            }
+        }
+    }
+
+    /// One custom shield-board SHP by file name, when loaded.
+    pub fn shield_background(&self, name: &str) -> Option<&CenteredShapeStrip> {
+        self.shield_backgrounds.get(name)
     }
 
     /// VERA formation line: one round dot per unit at the given world-pixel
@@ -1081,7 +1145,6 @@ fn generate_diamond_cell(color: [u8; 4]) -> Vec<u8> {
 /// (`src/New/Type/DigitalDisplayTypeClass.cpp:262, 275`), so the Shape still
 /// draws, in `PALETTE.PAL`. Residual: the reader's `~~~` theater suffix
 /// (`ApplyTheaterSuffixToString`) is not applied to the name.
-#[cfg(feature = "phobos")]
 fn digital_display_palette<'a>(assets: &AssetManager, name: &'a str) -> &'a str {
     use crate::render::shell_ui_style_assets::ui_art_candidates;
     if ui_art_candidates(assets, name).any(|asset| Palette::from_bytes(asset.bytes).is_ok()) {
@@ -1095,7 +1158,6 @@ fn digital_display_palette<'a>(assets: &AssetManager, name: &'a str) -> &'a str 
 mod tests {
     use super::*;
 
-    #[cfg(feature = "phobos")]
     #[test]
     fn a_digital_display_palette_that_does_not_load_draws_in_palette_pal() {
         let root = crate::map::source::test_support::TestDirectory::new("digital-display-palette");

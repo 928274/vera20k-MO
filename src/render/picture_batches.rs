@@ -12,21 +12,51 @@ struct FileWork {
     frames: Vec<PictureFrameId>,
 }
 
-pub(crate) struct PictureBatch(Vec<FileWork>);
+pub struct PictureBatch(Vec<FileWork>);
 
-pub(crate) const BROWSER_PAGE_SIDE: u32 = 2048;
+pub const BROWSER_PAGE_SIDE: u32 = 2048;
 
 /// Big source canvases can crop to a handful of texels. Keep their small
 /// frames together until there is roughly a page to upload, so the number
 /// of decode batches does not consume the atlas's page IDs.
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
 #[derive(Default)]
-pub(crate) struct BufferedPictureFrames {
+pub struct BufferedPictureFrames {
     frames: Vec<(PictureFrameId, PictureFrame)>,
     texels: u64,
 }
 
+/// The browser build's buffer: [`BrowserPictureFrames`].
+#[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+pub type BufferedPictureFrames = BrowserPictureFrames;
+
+/// The browser build's [`BufferedPictureFrames`]: it holds no frame back.
+/// Its frames go onto the picture budget's pages one at a time
+/// (`sprite_atlas_budget.rs`), so no batch waits for a page's worth of
+/// texels; each frame's house layer is dropped when it holds no house
+/// colour (`drop_empty_house_layer`), so it goes on a page without one.
+#[cfg(any(
+    all(test, tests_render_a_r),
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+#[derive(Default)]
+pub struct BrowserPictureFrames;
+
+#[cfg(any(
+    all(test, tests_render_a_r),
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+impl BrowserPictureFrames {
+    pub fn coalesce(&mut self, drawn: &mut PreparedPictures, _last: bool) {
+        for (_, frame) in &mut drawn.frames {
+            drop_empty_house_layer(&mut frame.sprite);
+        }
+    }
+}
+
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
 impl BufferedPictureFrames {
-    pub(crate) fn coalesce(&mut self, drawn: &mut PreparedPictures, last: bool) {
+    pub fn coalesce(&mut self, drawn: &mut PreparedPictures, last: bool) {
         for (_, frame) in &drawn.frames {
             // Base atlas frames have one texel per game pixel.
             let [w, h] = frame
@@ -46,9 +76,9 @@ impl BufferedPictureFrames {
 impl PictureBatch {
     /// Target working set for decoded frames and their compositing canvases.
     /// A single larger animation runs alone.
-    pub(crate) const DECODE_BUDGET: u64 = 48 << 20;
+    pub const DECODE_BUDGET: u64 = 48 << 20;
 
-    pub(crate) fn plan(
+    pub fn plan(
         frames: Vec<(PictureFrameId, &PictureSource)>,
         assets: &AssetManager,
         budget: u64,
@@ -101,7 +131,7 @@ impl PictureBatch {
         batches
     }
 
-    pub(crate) fn draw(self) -> PreparedPictures {
+    pub fn draw(self) -> PreparedPictures {
         let decoded = crate::sim::parallel::map(&self.0, |file| {
             let canvas = file.source.decl.size.map(|s| s.map(i32::unsigned_abs));
             GamePictureFrames::stream(file.bytes.clone(), canvas)
@@ -115,6 +145,16 @@ impl PictureBatch {
                 result.empty.extend(file.frames);
                 continue;
             };
+            // The picture budget's builds draw a frame again from its file
+            // once the budget emptied its page (`sprite_atlas_budget.rs`);
+            // the browser's streams none at its own resolution.
+            #[cfg(picture_budget)]
+            result.redraw.push((
+                (file.file.clone(), size),
+                file.bytes,
+                file.source.decl.size.map(|s| s.map(i32::unsigned_abs)),
+            ));
+            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
             if let Some(hd) = decoded.hd_source() {
                 result.hd_sources.push(((file.file, size), hd));
             }

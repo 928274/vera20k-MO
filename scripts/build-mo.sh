@@ -10,19 +10,26 @@
 #       reading way (`ares_switch::ares_way`), which the game's data selects
 #       at run time; no build feature is involved any more.
 #     * the loading screen painted the pre-game colour as Orange instead of the
-#       chosen Blue — SkirmishColorMode::is_mo_color_table is
+#       chosen Blue — SkirmishColorMode::is_mo_color_table was gated behind
 #       #[cfg(feature = "phobos")], so without `phobos` MO's `[Colors]` layout is
 #       never recognised and the stock priority LUT answers entry 8 (Orange)
-#       for id 6 (Blue).
+#       for id 6 (Blue). Upstream has since removed that gate.
 #
 # Source of truth: docs/MO-ADAPTATION.md, "构建与部署":
-#   cargo build --release --no-default-features --features phobos --bin vera20k
+#   cargo build --release --no-default-features --bin vera20k
 #
 # 2026-11-17: upstream 4019cd2a0 deleted the `ares` Cargo feature ("Play Ares
 #   in every build"). Ares now switches on from the game's data in every build;
 #   passing `--features ares` fails with "none of the selected packages contains
 #   this feature". The `Unknown Ares armor` marker below is still compiled in
 #   unconditionally, so the capability guard remains valid.
+#
+# 2026-12-15: upstream v0.4.8 deleted the `phobos` Cargo feature too. The
+#   ported part switches on at run time through `rules::phobos_switch`; code
+#   still behind `cfg(feature = "phobos")` is unported and no build compiles it.
+#   Passing `--features phobos` now fails with "none of the selected packages
+#   contains this feature". The `Phobos` string marker below still proves the
+#   ported code is in the binary.
 set -uo pipefail
 
 SRC=/d/vera20k-mo                 # the real dev tree, branch `mo`
@@ -49,7 +56,7 @@ printf '[build-mo] tree=%s branch=%s head=%s\n' "$SRC" "$branch" "$(git rev-pars
 
 # --- build -------------------------------------------------------------------
 before=$(stat -c %Y target/release/vera20k.exe 2>/dev/null || echo 0)
-build_log=$(cargo build --release --no-default-features --features phobos --bin vera20k 2>&1)
+build_log=$(cargo build --release --no-default-features --bin vera20k 2>&1)
 printf '%s\n' "$build_log" | tail -40
 # A trailing `reg.exe` block from the sandbox surfaces as a non-zero status even
 # though cargo already finished; judge by the artifact instead of the status.

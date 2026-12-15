@@ -95,11 +95,11 @@
 
 ## 构建与部署
 
-必须启用 Phobos feature 并禁用默认 feature；Ares 已在所有构建中编译，由运行时 Rules
-开关选择行为：
+必须禁用默认 feature；Ares 与已移植的 Phobos 部分已在所有构建中编译，由运行时 Rules
+开关选择行为（v0.4.8 起 `ares` / `phobos` 都不是 Cargo feature，传入会直接报错）：
 
 ```sh
-cargo build --release --no-default-features --features phobos --bin vera20k
+cargo build --release --no-default-features --bin vera20k
 ```
 
 Windows 构建与部署统一使用 `bash scripts/build-mo.sh`。脚本固定 MSVC 14.44 /
@@ -135,8 +135,8 @@ Windows SDK 10.0.26100.0 的工具链环境，产物为 `target/release/vera20k.
 ## 上游构建修复
 
 早期 `--no-default-features --features ares,phobos` 下的 RMG re-export 问题已随上游
-构建特性调整失去现实意义：当前不存在 Cargo `ares` feature，标准 MO 构建为
-`--no-default-features --features phobos`。不要再恢复旧 feature 门控或重复实现；应由
+构建特性调整失去现实意义：当前不存在 Cargo `ares` feature，v0.4.8 也不存在
+`phobos` feature，标准 MO 构建为 `--no-default-features`。不要再恢复旧 feature 门控或重复实现；应由
 运行时 `ares_way()` / `RuleSet::ares()` 决定行为。
 
 ## 已知待验证项

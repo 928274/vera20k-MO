@@ -146,9 +146,14 @@ use crate::sim::intern::InternedId;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::Simulation;
 
-#[cfg(feature = "phobos")]
 mod phobos;
-#[cfg(feature = "phobos")]
+pub(crate) use phobos::begin_phobos_map_objects;
+pub(crate) use phobos::finish_phobos_map_objects;
+pub(crate) use phobos::phobos_tracking_before_limbo;
+pub(crate) use phobos::phobos_tracking_before_unlimbo;
+pub(crate) use phobos::phobos_tracking_begin_uninit;
+pub(crate) use phobos::phobos_tracking_change_owner;
+pub(crate) use phobos::phobos_tracking_end_uninit;
 pub(crate) use phobos::{PhobosLimboControl, PhobosPlacement};
 
 /// House counts and the infantry latches that gate them are written together.
@@ -289,6 +294,13 @@ impl TrackingFacts {
         self.dont_score
     }
 
+    /// The `!Insignificant && !DontScore` gate Phobos' limbo tracking shares
+    /// with the native tracking writers (`AddToLimboTracking` /
+    /// `RemoveFromLimboTracking`, `Ext/House/Body.cpp`).
+    pub(crate) const fn counts_toward_limbo_tracking(self) -> bool {
+        !self.insignificant && !self.dont_score
+    }
+
     /// The retained type admission used by both tracking writers and hashing.
     pub(crate) const fn naval_combatant(self) -> bool {
         self.naval_combatant
@@ -298,15 +310,6 @@ impl TrackingFacts {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_dont_score_for_test(&mut self, value: bool) {
         self.dont_score = value;
-    }
-
-    /// An `Insignificant=` object's facts.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn insignificant_for_test() -> Self {
-        Self {
-            insignificant: true,
-            ..Self::default()
-        }
     }
 }
 
@@ -362,7 +365,7 @@ impl InfantryTrackingLatches {
         self.counted_infantry_total
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// Techno `+0x439`: `Add_Tracking` skips the total arm while set.
     pub(crate) fn is_absorbed(&self) -> bool {
         self.skip_infantry_total_on_add
     }
@@ -516,7 +519,6 @@ impl ForceValues {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HouseTracking {
     /// Phobos HouseExt's separate limbo counters, in Unit/Infantry/Building/Aircraft order.
-    #[cfg(feature = "phobos")]
     #[serde(default)]
     phobos_limbo_counts: [BTreeMap<InternedId, i32>; 4],
     /// `HouseClass+0x2F0`.
@@ -891,8 +893,7 @@ impl HouseTracking {
     /// the gatherer count joined it (schema `HouseDefeatTracking`).
     pub(crate) fn hash_defeat_counters(&self, hasher: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
-        #[cfg(feature = "phobos")]
-        {
+        if self.phobos_limbo_counts != <[BTreeMap<InternedId, i32>; 4]>::default() {
             b"phobos-house-limbo-v1".hash(hasher);
             self.phobos_limbo_counts.hash(hasher);
         }
@@ -929,7 +930,7 @@ impl HouseTracking {
     }
 
     /// Retained House+310, not AvailableStorage4F69D0 for nonempty stores.
-    pub(crate) const fn storage_capacity(&self) -> i32 {
+    pub const fn storage_capacity(&self) -> i32 {
         self.storage_capacity
     }
 
@@ -949,17 +950,17 @@ impl HouseTracking {
     }
 
     /// `HouseClass+0x158`.
-    pub(crate) const fn resource_gatherers(&self) -> i32 {
+    pub const fn resource_gatherers(&self) -> i32 {
         self.resource_gatherers
     }
 
     /// `HouseClass+0x15C`.
-    pub(crate) const fn resource_destinations(&self) -> i32 {
+    pub const fn resource_destinations(&self) -> i32 {
         self.resource_destinations
     }
 
     /// `HouseClass+0x160`.
-    pub(crate) const fn war_factories(&self) -> i32 {
+    pub const fn war_factories(&self) -> i32 {
         self.war_factories
     }
 
@@ -970,7 +971,7 @@ impl HouseTracking {
 
     /// The on-map count of one type of `category` (`0x0049FAE0` on
     /// `+0x5564`, `+0x5578`, `+0x558C` or `+0x5550`).
-    pub(crate) fn active_count(&self, category: EntityCategory, type_id: InternedId) -> i32 {
+    pub fn active_count(&self, category: EntityCategory, type_id: InternedId) -> i32 {
         let counts = match category {
             EntityCategory::Unit => &self.active_unit_types,
             EntityCategory::Infantry => &self.active_infantry_types,
@@ -1304,7 +1305,7 @@ impl HouseTracking {
     }
 
     /// The on-map unit, infantry and aircraft totals.
-    pub(crate) fn active_for_test(&self) -> (i32, i32, i32) {
+    pub fn active_for_test(&self) -> (i32, i32, i32) {
         (
             self.active_units(),
             self.active_infantry(),

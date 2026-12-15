@@ -9,7 +9,7 @@ use crate::util::time::{Duration, Instant};
 
 use crate::ui::game_screen::GameScreen;
 
-pub(crate) const FILE_NAME: &str = "autosave.sav";
+pub(crate) const FILE_NAME: &str = crate::sim::snapshot::repository::AUTOSAVE_FILE_NAME;
 
 /// The autosave schedule, held by [`super::PersistenceState`].
 #[derive(Debug, Default)]
@@ -27,11 +27,12 @@ pub(crate) fn poll(
     screen: &GameScreen,
     match_state: &mut crate::app::match_runtime::state::MatchState,
     persistence: &mut super::PersistenceState,
+    settings: &super::options_profile::RetailOptionsProfile,
     audio: &crate::app::audio_runtime::AppAudioRuntime,
     diag: &crate::app::diagnostics::state::DiagnosticsState,
     process_assets: &crate::app::process_assets::ProcessAssets,
 ) {
-    let minutes = persistence.options_profile.autosave_minutes;
+    let minutes = settings.autosave_minutes();
     let frame = match_state
         .sim_runtime
         .runtime()
@@ -66,6 +67,7 @@ pub(crate) fn poll(
         screen,
         match_state,
         persistence,
+        settings,
         audio,
         diag,
         process_assets,

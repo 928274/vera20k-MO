@@ -9,17 +9,18 @@
 //! Depends on `rules/` for static mission data and otherwise remains in
 //! `sim/` — never render/ui/audio/net.
 
-pub(crate) mod authority;
+pub mod authority;
 pub(crate) mod capture;
-pub(crate) mod concrete_effects;
+pub mod concrete_effects;
+pub mod control;
 pub(crate) mod eaten;
 pub(crate) mod enter;
-pub mod control;
-pub(crate) mod leaf;
+pub mod leaf;
 pub(crate) mod mega_mission;
 pub(crate) mod readiness;
 pub(crate) mod rescue;
 pub mod retask;
+pub(crate) mod retreat;
 pub mod state;
 pub mod timer;
 pub mod verb;

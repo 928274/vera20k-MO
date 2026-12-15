@@ -11,14 +11,6 @@ use crate::audio::theme::{
 };
 use crate::sim::trigger_runtime::ThemeRequest;
 
-pub(crate) const fn derive_launcher_audio_available(
-    audio_requested: bool,
-    music_output_ready: bool,
-    sfx_output_ready: bool,
-) -> bool {
-    audio_requested && (music_output_ready || sfx_output_ready)
-}
-
 trait ThemeMusicOutput {
     fn fade_stream_out(&mut self, wall_ms: u64);
     fn stop(&mut self);
@@ -37,6 +29,13 @@ impl ThemeMusicOutput for MusicPlayer {
     fn submit(&mut self, prepared: PreparedTrack) -> bool {
         MusicPlayer::submit(self, prepared)
     }
+}
+
+/// Whether the score should sound. It follows the speaker, and stops while a
+/// dashboard plays this mix: a broadcast keeps the match's effects and EVA, and
+/// retail's soundtrack is the one part a streamer cannot carry.
+fn score_output_active(speaker_audible: bool, browser_listening: bool) -> bool {
+    speaker_audible && !browser_listening
 }
 
 /// Native order: a completed fade's Stop, PlayFile, then the new fade's
@@ -68,7 +67,7 @@ fn apply_theme_action_to_output(
 pub(crate) struct AppAudioRuntime {
     pub(crate) master_groups: AudioMasterGroups,
     /// `mute_for_restore`'s current state.
-    pub(crate) restore_muted: bool,
+    restore_muted: bool,
     /// Always-present device-independent Theme owner.
     pub(crate) theme: ThemeRuntime,
     /// One process cadence for Sound, Vox and Theme; device callbacks run
@@ -81,12 +80,12 @@ pub(crate) struct AppAudioRuntime {
     pub(crate) sfx_player: Option<SfxPlayer>,
     /// Rust-native substitute for native's one shared DirectSound-device gate.
     /// Frozen after both process-start output constructor attempts.
-    pub(crate) launcher_audio_available: bool,
+    launcher_audio_available: bool,
     /// `-X…Q` (`Parse_Command_Line` writes `0x00A8ED64` at `0x0052FB0A`):
     /// every Theme entry point and Vox's dequeue refuse to run.
-    pub(crate) theme_startup_suppressed: bool,
+    theme_startup_suppressed: bool,
     /// Transient MO diagnosis: last logged in-game Theme signature.
-    pub(crate) last_theme_diag: Option<(bool, i32, i32, i32, bool, MusicOutputState)>,
+    last_theme_diag: Option<(bool, i32, i32, i32, bool, MusicOutputState)>,
 }
 
 /// The process volume groups that only lifecycle code writes, with the
@@ -140,6 +139,72 @@ impl Default for AudioMasterGroups {
 /// `FUN_00407000` (`DAT_0087E728 != 0`) alongside Theme initialization
 /// `DAT_00A8EC74 != 0` and startup suppression `DAT_00A8ED64 == 0`.
 impl AppAudioRuntime {
+    /// Process start, after both output constructor attempts: the device gate
+    /// opens when the player asked for audio and either output opened, and
+    /// `-X…Q` quiets Theme and EVA. Both stay as they start.
+    pub(crate) fn new(
+        theme: ThemeRuntime,
+        music_player: Option<MusicPlayer>,
+        sfx_player: Option<SfxPlayer>,
+        audio_requested: bool,
+        theme_and_eva_quiet: bool,
+    ) -> Self {
+        let launcher_audio_available =
+            audio_requested && (music_player.is_some() || sfx_player.is_some());
+        let mut runtime = Self {
+            master_groups: AudioMasterGroups::default(),
+            restore_muted: false,
+            theme,
+            service_clock: AudioServiceClock::default(),
+            music_player,
+            sfx_player,
+            launcher_audio_available,
+            theme_startup_suppressed: theme_and_eva_quiet,
+            last_theme_diag: None,
+        };
+        if let Some(sfx) = runtime.sfx_player.as_mut() {
+            sfx.set_eva_quiet(theme_and_eva_quiet);
+        }
+        runtime
+    }
+
+    /// Whether the shared device gate opened at process start; the Options
+    /// audio controls and the Sound page work only behind it.
+    pub(crate) fn launcher_audio_available(&self) -> bool {
+        self.launcher_audio_available
+    }
+
+    /// Replay-video-only: move both live players onto offline mixers and hand
+    /// their pull sides to the frame recorder. The game keeps dispatching the
+    /// very same sounds; only their destination changes. `None` means no
+    /// output existed at startup, and the video stays silent.
+    #[cfg(feature = "video")]
+    pub(crate) fn capture_for_video(
+        &mut self,
+        channels: std::num::NonZero<u16>,
+        rate: std::num::NonZero<u32>,
+    ) -> Option<crate::app::diagnostics::replay_video::audio::ReplayAudioCapture> {
+        let sfx = self
+            .sfx_player
+            .as_mut()
+            .map(|player| player.switch_to_offline(channels, rate));
+        let music = self
+            .music_player
+            .as_mut()
+            .map(|player| player.switch_to_offline(channels, rate));
+        if sfx.is_none() && music.is_none() {
+            return None;
+        }
+        Some(
+            crate::app::diagnostics::replay_video::audio::ReplayAudioCapture::new(
+                sfx,
+                music,
+                channels.get(),
+                rate.get(),
+            ),
+        )
+    }
+
     pub(crate) fn movie_mixer(&self) -> Option<&rodio::mixer::Mixer> {
         self.music_player
             .as_ref()
@@ -283,6 +348,23 @@ impl AppAudioRuntime {
         self.theme.set_score_volume(value);
     }
 
+    /// VERA's Options pick (`[VERA] AudioOutput=`, blank for the system
+    /// default): both outputs move to it at their next service pass. The
+    /// browser build plays on the browser's own output.
+    pub(crate) fn set_output_device(&mut self, saved: &str) {
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let choice = crate::audio::output_health::parse_choice(saved);
+            if let Some(player) = self.music_player.as_mut() {
+                player.set_output_choice(choice.clone());
+            }
+            if let Some(player) = self.sfx_player.as_mut() {
+                player.set_output_choice(choice);
+            }
+        }
+        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+        let _ = saved;
+    }
     fn theme_gates(&self) -> ThemeGates {
         ThemeGates {
             launcher_audio_available: self.launcher_audio_available,
@@ -318,9 +400,13 @@ impl AppAudioRuntime {
     /// `AudioSystem406F70`: service Sound4041D0, Vox752760, then Theme7209D0
     /// behind one process gate. Device completion/refill is serviced on every
     /// call. Each consumer retains draws on the same Main886B88 cell.
+    /// `tick_ms` is the paced start of the Main_Tick whose pump this is
+    /// (`sim_tick::pump_audio_service`); the gate measures it instead of
+    /// `wall_ms`, which still times the service itself.
     pub(crate) fn service_audio(
         &mut self,
         wall_ms: u64,
+        tick_ms: Option<u64>,
         paused: bool,
         assets: Option<&AssetManager>,
         catalog: Option<&crate::app::process_assets::ProcessAudioCatalog>,
@@ -330,7 +416,7 @@ impl AppAudioRuntime {
         let retained = main.clone();
         let mut draw_main =
             crate::audio::sfx::PlaybackDraws::new(move |low, high| retained.ranged(low, high));
-        if !self.service_clock.admit(wall_ms) {
+        if !self.service_clock.admit(tick_ms.unwrap_or(wall_ms)) {
             return;
         }
         let Some(assets) = assets else {
@@ -353,9 +439,26 @@ impl AppAudioRuntime {
     /// the pause state and the device queues.
     pub(crate) fn service_audio_outputs(&mut self, wall_ms: u64, paused: bool) {
         self.service_master_groups(wall_ms);
+        // Every pass re-answers both score edges, so the activation edge and a
+        // dashboard's subscription share this owner.
+        self.apply_score_output_gate();
         if let Some(sfx) = self.sfx_player.as_mut() {
             sfx.set_paused(paused, wall_ms);
             sfx.service_device_outputs(wall_ms);
+        }
+    }
+
+    /// Apply the score's gate: the soundtrack follows the speaker, and stops
+    /// while a dashboard plays this mix. Retail's soundtrack is the one part of
+    /// the mix a broadcast cannot keep, so the stream carries the match's
+    /// effects and EVA alone. Called on the activation edge and every pass.
+    pub(crate) fn apply_score_output_gate(&mut self) {
+        let audible = score_output_active(
+            crate::audio::tap_output::speaker_audible(),
+            crate::audio::tap_output::browser_listening(),
+        );
+        if let Some(music) = self.music_player.as_mut() {
+            music.set_focus_output_active(audible);
         }
     }
 
@@ -494,6 +597,22 @@ impl AppAudioRuntime {
         let (action, saved_shuffle) = self.theme.enter_wol_lobby(lobby_music, gates, physical);
         self.apply_theme_action(action, wall_ms);
         saved_shuffle
+    }
+
+    /// After a match, Main_Game re-enters PrepareSession (gamemd.exe
+    /// `0x0048CFAA`), which plays INTRO (`0x0052D9AF..0x0052D9BF`) before
+    /// WOL_Main (`0x0052E26A`); the lobby then applies the music rule at
+    /// `0x0077E155..0x0077E1C7`.
+    pub(crate) fn reenter_wol_lobby_music(
+        &mut self,
+        assets: Option<&AssetManager>,
+        lobby_music: bool,
+        wall_ms: u64,
+    ) -> bool {
+        if let Some(assets) = assets {
+            self.maintain_main_menu_theme(assets, wall_ms);
+        }
+        self.enter_wol_lobby_music(lobby_music, wall_ms)
     }
 
     /// The lobby-music rule of `0x0077E110` on its own.
@@ -688,7 +807,21 @@ impl AppAudioRuntime {
             restore_muted: false,
         })
     }
+
+    /// A runtime with no output whose process-start gates are `gates`, so
+    /// Theme admission runs without an audio device.
+    pub(crate) fn without_outputs_for_test(theme: ThemeRuntime, gates: ThemeGates) -> Self {
+        Self {
+            launcher_audio_available: gates.launcher_audio_available,
+            theme_startup_suppressed: gates.startup_suppressed,
+            ..Self::new(theme, None, None, false, false)
+        }
+    }
 }
+
+#[cfg(all(test, tests_app))]
+#[path = "audio_runtime_theme_tests.rs"]
+mod theme_tests;
 
 #[cfg(all(test, tests_app))]
 mod tests {
@@ -818,13 +951,48 @@ mod tests {
         };
         let frontend = crate::sim::rng::MainRng::new(1);
         let mut main = crate::app::state::process_main_draws(&frontend);
-        runtime.service_audio(100, false, Some(&assets), None, &mut main);
+        runtime.service_audio(100, None, false, Some(&assets), None, &mut main);
         assert!(!runtime.service_clock.admit(100));
-        runtime.service_audio(133, false, Some(&assets), None, &mut main);
+        runtime.service_audio(133, None, false, Some(&assets), None, &mut main);
         assert!(
             runtime.service_clock.admit(134),
             "the denied call did not reset the gate"
         );
+    }
+
+    /// Main_Tick's pump measures the gate at its tick's paced start, not at
+    /// the pass that runs it (`sim_tick::pump_audio_service`): ticks 32 ms
+    /// apart do not both pass, even when their passes ran 34 ms apart.
+    #[test]
+    fn main_tick_pump_measures_its_tick_start_not_its_pass() {
+        let assets = empty_assets("tick-gate");
+        let mut runtime = AppAudioRuntime {
+            theme: ThemeRuntime::default(),
+            service_clock: AudioServiceClock::default(),
+            music_player: None,
+            sfx_player: None,
+            launcher_audio_available: true,
+            theme_startup_suppressed: false,
+            last_theme_diag: None,
+            master_groups: Default::default(),
+            restore_muted: false,
+        };
+        let frontend = crate::sim::rng::MainRng::new(1);
+        let mut main = crate::app::state::process_main_draws(&frontend);
+        // Passes at 117, 151 and 184 run ticks that started at 100, 132, 164.
+        for (pass_ms, tick_ms) in [(117, 100), (151, 132), (184, 164)] {
+            runtime.service_audio(
+                pass_ms,
+                Some(tick_ms),
+                false,
+                Some(&assets),
+                None,
+                &mut main,
+            );
+        }
+        // Only the ticks at 100 and 164 passed: the gate stands at 164.
+        assert!(!runtime.service_clock.admit(197));
+        assert!(runtime.service_clock.admit(198));
     }
 
     #[test]
@@ -911,6 +1079,55 @@ mod tests {
             "score explicitly selects SCORE"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn after_match_wol_lobby_music_replaces_score_or_fades_to_silence() {
+        use crate::audio::theme::{THEME_AUTO, THEME_HOLD};
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("thememd.ini"),
+            "[Themes]\n0=INTRO\n1=SCORE\n[INTRO]\nSound=Intro\nNormal=no\nRepeat=yes\n[SCORE]\nSound=Score\nNormal=no\nRepeat=yes\n",
+        )
+        .unwrap();
+        // One stereo PCM frame is enough to open an offline stream.
+        let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x22\x56\0\0\x88\x58\x01\0\x04\0\x10\0data\x04\0\0\0\0\0\0\0";
+        for track in ["Intro.wav", "Score.wav"] {
+            std::fs::write(root.path().join(track), wav).unwrap();
+        }
+        let assets = AssetManager::from_loose_root_for_test(root.path());
+
+        for lobby_music in [true, false] {
+            let (music, _output) = MusicPlayer::offline_for_test();
+            let mut runtime =
+                AppAudioRuntime::new(ThemeRuntime::default(), Some(music), None, true, false);
+            assert!(runtime.play_theme("SCORE", &assets, 0));
+            assert_eq!(runtime.music_output_state(), MusicOutputState::Playing);
+            assert_eq!(
+                runtime.theme.current_song(),
+                runtime.theme.from_name("SCORE")
+            );
+
+            runtime.reenter_wol_lobby_music(Some(&assets), lobby_music, 10);
+
+            if lobby_music {
+                assert_eq!(runtime.music_output_state(), MusicOutputState::Idle);
+                assert_eq!(runtime.theme.slots().pending, THEME_AUTO);
+            } else {
+                assert_eq!(runtime.music_output_state(), MusicOutputState::Ramping);
+                assert_eq!(
+                    runtime.theme.current_song(),
+                    runtime.theme.from_name("INTRO")
+                );
+                assert_eq!(runtime.theme.slots().pending, THEME_HOLD);
+                // The native volume ramp caps elapsed time at 1000 ms per tick.
+                runtime.service_master_groups(510);
+                runtime.service_master_groups(1_011);
+                assert!(!runtime.theme_still_playing());
+                assert_eq!(runtime.music_output_state(), MusicOutputState::Idle);
+            }
+        }
     }
 
     /// The quit wait (`0x0052E764..0x0052E7E4`) follows Theme's own 1000 ms
@@ -1075,5 +1292,17 @@ mod tests {
             ]
         );
         assert_eq!(format!("{:?}", theme), before);
+    }
+
+    /// The dashboard's stream carries the match, never retail's soundtrack:
+    /// a local speaker keeps the score, a listening dashboard takes it away.
+    #[test]
+    fn the_score_follows_the_speaker_and_never_rides_a_dashboard_stream() {
+        assert!(score_output_active(true, false));
+        assert!(!score_output_active(true, true));
+        assert!(!score_output_active(false, true));
+        // A deactivated window with nothing streaming: retail's primary output
+        // is gone, so the score is too.
+        assert!(!score_output_active(false, false));
     }
 }

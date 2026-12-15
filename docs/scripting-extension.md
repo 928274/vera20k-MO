@@ -12,9 +12,17 @@
 **目标**
 
 1. 模组作者用脚本定义单位/武器行为，不必 fork 引擎、不必改 Rust 源码。
-2. 脚本逻辑参与 sim 的确定性：可存档、可回放、可联网同步、进入 state hash。
+2. 脚本逻辑参与 sim 的确定性：可回放、可联网同步、进入 state hash；存档见下方 v0.4.8 注记。
 3. 表现（激光、动画、音效）由 sim 下发指令，表现层消费，脚本不直接持有渲染对象。
 4. 引擎侧扩展点稳定，新增脚本不需要改动规则读取器或存档格式。
+
+**v0.4.8 同步注记（2026-12-15）**：上游把 `GameSnapshot` 的字段布局 trace 成
+`snapshot_layout()` 并钉死为 `PHOBOS_ORE_SPAWNERS`；MO 的 `script_states` 若留在
+存档 wire 中，layout 立刻变成另一个值，所有已发布版本的存档都会以
+`UnsupportedTarget` 被拒绝加载。因此该字段改为 `#[serde(skip)]`：玩家读档后脚本
+从初始状态重新进入，其余 sim/回放/联网语义不变；`world_hash::fold_state` 只在 store
+非空时追加其 checksum，空闲世界与上游 state hash 基线完全一致。脚本状态若将来需要
+跨存档保留，必须走不改动上游 wire 布局的旁路存储。
 
 **非目标**
 
@@ -184,7 +192,7 @@ pub struct ScriptContext<'a> {
 - **已交付**：`src/sim/scripting.rs`（`Script` / `ScriptEvent` / `EventMask` /
   `ScriptContext` / `SimCommand` / `ScriptStateStore` / `ScriptRegistry` + 单元测试）、
   `src/sim/scripting/source.rs`（脚本目录发现、清单解析、诊断）、
-  `Simulation::script_states` 字段（`#[serde(default)]`，存档兼容）、
+  `Simulation::script_states` 字段（`#[serde(skip)]`，见下方 v0.4.8 注记）、
   `ObjectType::script`（`Script=` 读取）、`Script::binding_name` /
   `ScriptRegistry::binding_for`（名字 → ScriptId）、本文档与 `.gitignore` 白名单。
 - **与设计的一处偏差**：状态放在 **Simulation 级 store**（按 `(stable_id, ScriptId)`

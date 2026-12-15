@@ -8,19 +8,19 @@ mod opponent_scroll;
 mod player_name;
 mod random_map_extras;
 mod random_map_setup;
-pub(crate) mod saved_seed_browser;
+pub mod saved_seed_browser;
 mod saved_setup;
 mod team_menus;
 mod team_starts;
 mod trackbars;
 
-pub(crate) use combos::{apply_combo_selection, combo_open};
+pub use combos::{apply_combo_selection, combo_open};
 pub use combos::{
     available_color_choices, available_start_choices, combo_dropdown_max_visible_rows,
     combo_enabled, combo_items, combo_rect, country_choices, selected_combo_item,
     selected_combo_item_index, team_choices, team_items,
 };
-pub(crate) use hit_test::status_help_key_for_hover_with_catalog;
+pub use hit_test::status_help_key_for_hover_with_catalog;
 pub use hit_test::{
     status_help_key_for_choose_map_hover, status_help_key_for_hover,
     status_help_key_for_random_map_setup,
@@ -36,12 +36,13 @@ pub use choose_map::{
     RANDOM_MAPS_ROW, SEARCH_MAX_CHARS, SkirmishModeSelection, ai_rows_beyond_limit_occupied,
     favorite_key,
 };
-pub(crate) use player_name::CountryMenuCatalog;
+pub use player_name::CountryMenuCatalog;
+pub use player_name::BotChoices;
 pub use player_name::{
     PLAYER_NAME_DEFAULT, PLAYER_NAME_EDIT_LIMIT_BYTES, SkirmishShellDialog, SkirmishShellState,
-    accept_selected_map, initialize_rows_for_selected_map, player_name_from_profile,
-    player_row_visible, repair_teams_for_selected_mode, selected_player_rows,
-    skirmish_session_options,
+    accept_selected_map, fit_rows_to_selected_map, initialize_rows_for_selected_map,
+    player_name_from_profile, player_row_visible, repair_teams_for_selected_mode,
+    selected_player_rows, skirmish_session_options,
 };
 pub use random_map_extras::{
     EXTRAS_ROWS, ExtrasAction, ExtrasOutcome, ExtrasRow, ExtrasValue, extras_page_count,
@@ -68,8 +69,6 @@ use crate::skirmish_launch::{
 };
 
 use self::player_name::inactive_ai_team_default;
-#[cfg(test)]
-use self::trackbars::CREDITS_MAX;
 use super::layout::{ChooseMapModalButton, SkirmishCheckboxId, SkirmishTrackbarId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +79,8 @@ pub enum OwnerDrawButton {
     GameOptions,
     /// VERA's Setups: the page that saves and loads named setups.
     Setups,
+    /// VERA's Switch Layout, on the wide page alone.
+    SwitchLayout,
     Back0x5c0,
 }
 
@@ -93,6 +94,8 @@ pub enum SkirmishShellAction {
     GameOptions,
     /// The app owns the saved setups.
     Setups,
+    /// The profile keeps the wide page's layout.
+    SwitchLayout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +115,10 @@ pub enum SkirmishComboId {
 pub enum SkirmishCountryChoice {
     Random,
     Country(LaunchCountry),
+    /// VERA: the player's own row only. The player watches two or more
+    /// computer players play each other, as a network room's spectator
+    /// does; gamemd's Skirmish page has no observer.
+    Observer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,37 +212,45 @@ pub enum SkirmishAiRowType {
     Easy,
     Normal,
     Hard,
+    /// VERA: the bot module [`SkirmishShellState::bots`]`[n]` plays the row
+    /// (RFC 0001 6j); its house has the Normal computer's difficulty.
+    Bot(u8),
 }
 
 impl SkirmishAiRowType {
+    /// The row's word in a room's options; no room offers bots, which
+    /// read as Normal.
     pub const fn item_data(self) -> i32 {
         match self {
             Self::None => -1,
             Self::Easy => 2,
-            Self::Normal => 1,
+            Self::Normal | Self::Bot(_) => 1,
             Self::Hard => 0,
         }
     }
 
     pub const fn is_active(self) -> bool {
-        matches!(self, Self::Easy | Self::Normal | Self::Hard)
+        !matches!(self, Self::None)
     }
 
     pub const fn difficulty(self) -> Option<AiDifficulty> {
         match self {
             Self::None => None,
             Self::Easy => Some(AiDifficulty::Easy),
-            Self::Normal => Some(AiDifficulty::Normal),
+            Self::Normal | Self::Bot(_) => Some(AiDifficulty::Normal),
             Self::Hard => Some(AiDifficulty::Hard),
         }
     }
 
+    /// The list's word; a bot's is its file name
+    /// (`skirmish_shell_render::text`), this the fallback.
     pub const fn label(self) -> (&'static str, &'static str) {
         match self {
             Self::None => ("GUI:None", "None"),
             Self::Easy => ("GUI:AIEasy", "Easy"),
             Self::Normal => ("GUI:AINormal", "Normal"),
             Self::Hard => ("GUI:AIHard", "Hard"),
+            Self::Bot(_) => ("VERA:Bot", "Bot"),
         }
     }
 }
@@ -281,6 +296,12 @@ impl SkirmishShellOpponent {
 /// VERA: the rows go on past the retail seven to 29, for maps with up to
 /// thirty starts; each opens as None, as rows 2-7 do.
 fn default_opponents(first_country: LaunchCountry) -> Vec<SkirmishShellOpponent> {
+    // The Battle mode's computer Team ([`inactive_ai_team_default`]).
+    let team = if crate::util::ra2_launch::enabled() {
+        -2
+    } else {
+        3
+    };
     let countries = [
         first_country,
         LaunchCountry::Cuba,
@@ -307,11 +328,11 @@ fn default_opponents(first_country: LaunchCountry) -> Vec<SkirmishShellOpponent>
                 color_index: (idx + 1) % HOUSE_COLOR_COUNT,
                 color_claimed: row_type.is_active(),
                 start_position: LaunchStartPosition::Auto,
-                team: 3,
+                team,
                 difficulty: AiDifficulty::Easy,
             };
             if !row_type.is_active() {
-                opponent.apply_inactive_combo_defaults(3);
+                opponent.apply_inactive_combo_defaults(team);
             }
             opponent
         })

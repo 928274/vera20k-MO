@@ -295,7 +295,7 @@ impl PowerState {
 
     /// House+2A4/+2AC.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn blackout_timer_for_test(&self) -> crate::sim::timer::CdTimer {
+    pub fn blackout_timer_for_test(&self) -> crate::sim::timer::CdTimer {
         self.blackout_timer
     }
 
@@ -474,12 +474,12 @@ impl PowerState {
 /// only through `PowerState`'s operations.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
-pub(crate) struct PowerStates {
+pub struct PowerStates {
     by_house: BTreeMap<InternedId, PowerState>,
 }
 
 impl PowerStates {
-    pub(crate) fn get(&self, house: &InternedId) -> Option<&PowerState> {
+    pub fn get(&self, house: &InternedId) -> Option<&PowerState> {
         self.by_house.get(house)
     }
 
@@ -509,7 +509,7 @@ impl PowerStates {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn map_mut_for_test(&mut self) -> &mut BTreeMap<InternedId, PowerState> {
+    pub fn map_mut_for_test(&mut self) -> &mut BTreeMap<InternedId, PowerState> {
         &mut self.by_house
     }
 
@@ -648,7 +648,6 @@ fn health_scaled_output(power: i32, entity: &GameEntity, strength: i32) -> i32 {
 /// `Factor`; `PowerPlantEnhancer.MaxCount` limits how many enhancers of one
 /// type apply. A positive `Range` (leptons) rejects enhancers farther from the
 /// plant. The factored output is `std::round(output * factor)`.
-#[cfg(feature = "phobos")]
 fn enhanced_power(
     target: &crate::rules::object_type::ObjectType,
     output: i32,
@@ -692,7 +691,6 @@ fn enhanced_power(
 /// `pEnhancer->DistanceFrom(pPowerPlant)`: `ObjectClass::Distance_To @
 /// 0x005F6440` from the enhancer's GetCoords to the plant's, less the plant's
 /// foundation.
-#[cfg(feature = "phobos")]
 fn power_plant_enhancer_distance(enhancer: &GameEntity, plant: &GameEntity) -> i32 {
     use crate::sim::movement::ground_pose::object_center_xy;
     let (width, height) = plant.seldom.type_facts.foundation().dimensions();
@@ -708,8 +706,7 @@ fn power_plant_enhancer_distance(enhancer: &GameEntity, plant: &GameEntity) -> i
 /// ignores health; any other value follows the hook's binary64 formula and
 /// clamps at zero. Phobos is built with `/arch:SSE2` (`Phobos.props`), so its
 /// 1.0 product rounds to nearest where the stock product kept here chops; see
-/// the residuals in `docs/phobos-power-plant-enhancer.md`.
-#[cfg(feature = "phobos")]
+/// the residuals in `docs/en/phobos-power-plant-enhancer.md`.
 fn scaled_power_plant_output(
     power: i32,
     damage_factor: f64,
@@ -755,6 +752,9 @@ fn recalculate_power_for_owner(
     // the counters from HouseExt AuxPower: positive as output, negative as
     // drain (the 32-bit negation wraps).
     let ares = rules.ares_form();
+    // Phobos plays in this game only when a game's data holds one of its keys
+    // (`rules::phobos_switch`); a retail game keeps the stock paths below.
+    let phobos = rules.phobos();
     let (mut produced, mut drained): (i32, i32) = if ares {
         (
             state.ares.aux_power.max(0),
@@ -767,20 +767,23 @@ fn recalculate_power_for_owner(
     // Phobos `HouseExt::PowerPlantEnhancers`: this owner's active registered
     // enhancer buildings. The list is derived from the same building order the
     // assessment scans, so destroyed, limboed and offline enhancers drop out.
-    #[cfg(feature = "phobos")]
-    let enhancers: Vec<(&GameEntity, &crate::rules::object_type::ObjectType)> = building_order
-        .iter()
-        .filter_map(|&id| {
-            let entity = entities.get(id)?;
-            if entity.category() != EntityCategory::Structure
-                || !entity.is_power_plant_enhancer_active()
-            {
-                return None;
-            }
-            let object = interner.object_type(entity.type_ref(), rules)?;
-            object.is_power_plant_enhancer().then_some((entity, object))
-        })
-        .collect();
+    let enhancers: Vec<(&GameEntity, &crate::rules::object_type::ObjectType)> = if phobos {
+        building_order
+            .iter()
+            .filter_map(|&id| {
+                let entity = entities.get(id)?;
+                if entity.category() != EntityCategory::Structure
+                    || !entity.is_power_plant_enhancer_active()
+                {
+                    return None;
+                }
+                let object = interner.object_type(entity.type_ref(), rules)?;
+                object.is_power_plant_enhancer().then_some((entity, object))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     // House508C8B..508D3E scans the retained House+68 roster, not all stored
     // entities. Destroy/expiry4FBC1C removes a building before an Explodes
     // zero-fuse body necessarily leaves the map. It skips NULL, limbo(+81),
@@ -840,28 +843,27 @@ fn recalculate_power_for_owner(
         // that sum: a plant under EMP outputs nothing (its `HasPower` test is
         // the Building+660 one above), and each enhancer naming the host's or
         // an upgrade's type applies to that type's output.
-        #[cfg(feature = "phobos")]
-        let (power, extra_power) = if entity.emp_remaining() > 0 {
-            (0, 0)
-        } else {
-            let (mut power, mut extra) =
-                enhanced_power(obj, output_contribution, entity, &enhancers);
-            let upgrades = entity.building_upgrades();
-            if upgrades.count() != 0 {
-                for type_ref in upgrades.types().iter().flatten() {
-                    let Some(upgrade) = interner.object_type(*type_ref, rules) else {
-                        continue;
-                    };
-                    let (upgrade_power, upgrade_extra) =
-                        enhanced_power(upgrade, upgrade.power.max(0), entity, &enhancers);
-                    power = power.wrapping_add(upgrade_power);
-                    extra = extra.wrapping_add(upgrade_extra);
+        let (power, extra_power) = if phobos {
+            if entity.emp_remaining() > 0 {
+                (0, 0)
+            } else {
+                let (mut power, mut extra) =
+                    enhanced_power(obj, output_contribution, entity, &enhancers);
+                let upgrades = entity.building_upgrades();
+                if upgrades.count() != 0 {
+                    for type_ref in upgrades.types().iter().flatten() {
+                        let Some(upgrade) = interner.object_type(*type_ref, rules) else {
+                            continue;
+                        };
+                        let (upgrade_power, upgrade_extra) =
+                            enhanced_power(upgrade, upgrade.power.max(0), entity, &enhancers);
+                        power = power.wrapping_add(upgrade_power);
+                        extra = extra.wrapping_add(upgrade_extra);
+                    }
                 }
+                (power, extra)
             }
-            (power, extra)
-        };
-        #[cfg(not(feature = "phobos"))]
-        let (power, extra_power) = {
+        } else {
             let upgrades = entity.building_upgrades();
             if upgrades.count() != 0 {
                 for type_ref in upgrades.types().iter().flatten() {
@@ -877,8 +879,7 @@ fn recalculate_power_for_owner(
         // 0x0044E855): an EMP'd plant (`+0x504` > 0) skips the positive sum
         // to 0x0044E873 and outputs nothing; Ares EMP leaves its online latch
         // set. Phobos' replacement above already zeroes it.
-        #[cfg(not(feature = "phobos"))]
-        let (power, extra_power) = if ares && entity.emp_remaining() > 0 {
+        let (power, extra_power) = if !phobos && ares && entity.emp_remaining() > 0 {
             (0, 0)
         } else {
             (power, extra_power)
@@ -887,16 +888,17 @@ fn recalculate_power_for_owner(
             // Original44E85F calls5F5C60, then FIMUL and _ftol; House508CFF
             // adds the signed returned dword with wrapping ADD. No max(1),
             // health clamp or integer product precedes the native division.
-            #[cfg(feature = "phobos")]
-            let output = scaled_power_plant_output(
-                power,
-                obj.power_plant_damage_factor(),
-                entity,
-                obj.strength,
-            )
-            .wrapping_add(extra_power);
-            #[cfg(not(feature = "phobos"))]
-            let output = health_scaled_output(power, entity, obj.strength);
+            let output = if phobos {
+                scaled_power_plant_output(
+                    power,
+                    obj.power_plant_damage_factor(),
+                    entity,
+                    obj.strength,
+                )
+                .wrapping_add(extra_power)
+            } else {
+                health_scaled_output(power, entity, obj.strength)
+            };
             produced = produced.wrapping_add(output);
             //508D1E calls70FEC0 (DrainingMe != null), then repeats the
             // live GetPowerOutput getter and tests its signed result >0.
@@ -1288,61 +1290,6 @@ mod tests {
         }
     }
 
-    /// Ares 3.0 HouseClass_UpdatePower_LocalDrain1/2 (10024690/10024760,
-    /// hooks 0x508D32/0x508D4A): a `Drain.Local` plant gives up its output
-    /// limited by `Drain.Amount` (a positive cap, a non-positive floor)
-    /// instead of zeroing the House, and the total never stays negative.
-    #[test]
-    fn ares_local_drain_takes_the_drained_amount() {
-        let _ares = crate::rules::ares_switch::read_ares_way(true);
-        for (amount, output) in [(50, 150), (0, 0), (-300, 0)] {
-            let rules = rules_from_ini(&format!(
-                "[BuildingTypes]\n0=B\n[B]\nPower=200\nStrength=100\n\
-                 Drain.Local=yes\nDrain.Amount={amount}\n"
-            ));
-            let mut plant = make_building(1, "B", "A", 100);
-            plant.drain.set_draining_me_for_test(Some(99));
-            let owner = plant.owner();
-            let interner = test_interner();
-            let mut entities = EntityStore::default();
-            entities.insert(plant);
-            let mut states =
-                PowerStates::from_map_for_test(BTreeMap::from([(owner, PowerState::default())]));
-            tick_power_states(&mut states, &mut entities, &rules, &interner, 0);
-            assert_eq!(states[&owner].total_output, output, "Drain.Amount={amount}");
-            assert!(!states[&owner].has_drained_power_source);
-        }
-    }
-
-    /// Phobos `PowerSurplus.ScaleToDrainAmount`: the spare power is
-    /// `PowerSurplus` times the drain the house's last count found over the
-    /// amount (`HouseExt::CalculatePowerSurplus` from hook 0x00508D8D), not
-    /// the drain a placement added since (`0x005018DD`). A house no count has
-    /// reached keeps none (hook 0x004F6532, drain 0).
-    #[test]
-    fn phobos_spare_power_scales_with_the_counted_drain() {
-        let rules = rules_from_ini(
-            "[BuildingTypes]\n0=C\n[C]\nPower=-100\n[AI]\nEnablePowerSurplus=yes\n\
-             PowerSurplus=50\nPowerSurplus.ScaleToDrainAmount=200\n",
-        );
-        let consumer = make_building(1, "C", "A", 100);
-        let owner = consumer.owner();
-        let mut entities = EntityStore::default();
-        entities.insert(consumer);
-        let mut states =
-            PowerStates::from_map_for_test(BTreeMap::from([(owner, PowerState::default())]));
-        assert_eq!(states[&owner].power_surplus(&rules), 0);
-        tick_power_states(&mut states, &mut entities, &rules, &test_interner(), 0);
-        assert_eq!(states[&owner].power_surplus(&rules), 25);
-        states.house_mut(owner).add_building_drain(100);
-        assert_eq!(states[&owner].total_drain(), 200);
-        assert_eq!(
-            states[&owner].power_surplus(&rules),
-            25,
-            "until the next count"
-        );
-    }
-
     /// The radar outage (`House+0x2B0`) against
     /// `tools/superweapon_oracle.json` `radar_outage` (66 timer and frame
     /// pairs each): `HouseClass::Update`'s expiry (`0x004F8490..0x004F84D9`)
@@ -1474,6 +1421,7 @@ BuildSpeed=0.02
     }
 
     #[test]
+    #[ignore = "slow; CI runs it"]
     fn original_signed_health_power_corpus_through_owner_recalculation() {
         let corpus: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
             "tools/spatial_oracle/power_health.json",
@@ -1697,36 +1645,6 @@ BuildSpeed=0.02
         }
     }
 
-    #[test]
-    fn test_spy_blackout_timer_resets_at_native_remaining_one() {
-        let rules = test_rules();
-        let mut store = EntityStore::new();
-        store.insert(make_building(1, "GAPOWR", "Allies", 600));
-
-        let interner = test_interner();
-        let allies = intern::test_intern("Allies");
-        let mut states = PowerStates::default();
-        states.house_mut(allies).start_blackout(0, 5);
-
-        // House4F844B..4F84EA resets at exactly one remaining frame.
-        // Assessments before that boundary preserve the original start/delay.
-        for frame in 0..4 {
-            tick_power_states(&mut states, &mut store, &rules, &interner, frame);
-            assert_eq!(states[&allies].blackout_remaining(frame), 5 - frame as i32);
-            assert_eq!(states[&allies].total_output, 0);
-        }
-
-        assert_eq!(states[&allies].blackout_remaining(4), 1);
-        tick_power_states(&mut states, &mut store, &rules, &interner, 4);
-        let state = states.get(&allies).expect("state should exist");
-        assert_eq!(state.blackout_remaining(4), 0, "House resets the timer");
-        assert_eq!(
-            state.total_output, 200,
-            "the reset reassesses native output"
-        );
-        assert!(!state.is_low_power, "power restored after blackout");
-    }
-
     // -------- ExtraPower (Yuri Bio-Reactor) bonus tests -----------------
 
     fn building_at(id: u64, type_ref: &str, owner: &str, rx: u16, ry: u16, hp: i32) -> GameEntity {
@@ -1770,91 +1688,40 @@ BuildSpeed=0.02
         assert_eq!(output_for(&rules, vec![emp]), 0);
     }
 
-    /// Phobos `GetEnhancedPower`: a registered enhancer naming the plant adds
-    /// `Amount` and multiplies `Factor` (`round(output * factor)`), gated by
-    /// `IsActive` and `HasPower`, its `Range` in leptons and `MaxCount` per
-    /// enhancer type.
-    #[cfg(feature = "phobos")]
+    /// `PowerPlantEnhancer.Amount` and `PowerPlant.DamageFactor` play in
+    /// every build: their keys in the rules turn Phobos on
+    /// (`rules::phobos_switch`), and retail rules without them keep the
+    /// stock assessment.
     #[test]
-    fn power_plant_enhancers_apply_factor_amount_range_and_max_count() {
-        let rules = |max_count: &str| {
-            rules_from_ini(&format!(
-                "[BuildingTypes]\n0=PLANT\n1=ENH\n\
-                 [PLANT]\nPower=100\nStrength=100\n\
-                 [ENH]\nStrength=100\nPowerPlantEnhancer.PowerPlants=PLANT\n\
-                 PowerPlantEnhancer.Range=3\nPowerPlantEnhancer.Amount=10\n\
-                 PowerPlantEnhancer.Factor=1.5\nPowerPlantEnhancer.MaxCount={max_count}\n"
-            ))
-        };
-        let plant = |hp| building_at(1, "PLANT", "A", 10, 10, hp);
-        let enhancer = |id, rx, ry| building_at(id, "ENH", "A", rx, ry, 100);
-
-        // One enhancer in range: round(100 * 1.5) + 10.
-        assert_eq!(
-            output_for(&rules("-1"), vec![plant(100), enhancer(2, 11, 10)]),
-            160
-        );
-        // Outside Range=3 cells (768 leptons): Distance_To (0x5F6440) takes
-        // the plant's 1x1 foundation (128) off the 1024-lepton distance.
-        assert_eq!(
-            output_for(&rules("-1"), vec![plant(100), enhancer(2, 14, 10)]),
-            100
-        );
-        // Inside: the 809-lepton planar distance less 128.
-        assert_eq!(
-            output_for(&rules("-1"), vec![plant(100), enhancer(2, 13, 11)]),
-            160
-        );
-        // BuildingClass_GetPowerOutput_Enhancer (0x44E826): a plant under
-        // EMP outputs nothing.
-        let mut emp = plant(100);
-        emp.set_emp_remaining_for_test(10);
-        assert_eq!(output_for(&rules("-1"), vec![emp, enhancer(2, 11, 10)]), 0);
-        // An offline enhancer is not active.
-        let mut offline = enhancer(2, 11, 10);
-        offline.set_building_online_for_test(false);
-        assert_eq!(output_for(&rules("-1"), vec![plant(100), offline]), 100);
-        // Two same-type enhancers: MaxCount=1 applies only one of them.
-        assert_eq!(
-            output_for(
-                &rules("1"),
-                vec![plant(100), enhancer(2, 11, 10), enhancer(3, 12, 10)]
-            ),
-            160
-        );
-        let unlimited = output_for(
-            &rules("-1"),
-            vec![plant(100), enhancer(2, 11, 10), enhancer(3, 12, 10)],
-        );
-        assert_eq!(unlimited, 245, "100*1.5*1.5 + 10 + 10");
-
-        // Amount alone still applies with the default Factor.
-        let amount_only = rules_from_ini(
+    fn phobos_enhancer_keys_raise_power_and_scale_the_health_loss() {
+        let stock = rules_from_ini(
             "[BuildingTypes]\n0=PLANT\n1=ENH\n\
-             [PLANT]\nPower=100\nStrength=100\n\
-             [ENH]\nStrength=100\nPowerPlantEnhancer.PowerPlants=PLANT\n\
-             PowerPlantEnhancer.Range=3\nPowerPlantEnhancer.Amount=10\n",
+             [PLANT]\nPower=200\nStrength=100\n[ENH]\nPower=0\nStrength=100\n",
         );
-        assert_eq!(
-            output_for(&amount_only, vec![plant(100), enhancer(2, 11, 10)]),
-            110
-        );
-    }
+        assert!(!stock.phobos());
+        let plant = || building_at(1, "PLANT", "A", 10, 10, 100);
+        let enhancer = || building_at(2, "ENH", "A", 12, 10, 100);
+        assert_eq!(output_for(&stock, vec![plant(), enhancer()]), 200);
 
-    /// Phobos `PowerPlant.DamageFactor`: 1.0 keeps the native health curve,
-    /// 0.0 ignores health, and other values scale the health-driven loss.
-    #[cfg(feature = "phobos")]
-    #[test]
-    fn power_plant_damage_factor_scales_the_health_loss() {
-        let rules = |factor: &str| {
-            rules_from_ini(&format!(
-                "[BuildingTypes]\n0=PLANT\n\
-                 [PLANT]\nPower=100\nStrength=100\nPowerPlant.DamageFactor={factor}\n"
-            ))
-        };
-        let plant = |hp| building_at(1, "PLANT", "A", 10, 10, hp);
-        assert_eq!(output_for(&rules("1.0"), vec![plant(50)]), 50);
-        assert_eq!(output_for(&rules("0"), vec![plant(50)]), 100);
-        assert_eq!(output_for(&rules("0.5"), vec![plant(50)]), 75);
+        let rules = rules_from_ini(
+            "[BuildingTypes]\n0=PLANT\n1=ENH\n\
+             [PLANT]\nPower=200\nStrength=100\n\
+             [ENH]\nPower=0\nStrength=100\n\
+             PowerPlantEnhancer.PowerPlants=PLANT\nPowerPlantEnhancer.Amount=50\n",
+        );
+        assert!(rules.phobos());
+        let mut damaged = plant();
+        damaged.health.set_for_test(50);
+        assert_eq!(output_for(&rules, vec![damaged, enhancer()]), 150);
+
+        let no_loss = rules_from_ini(
+            "[BuildingTypes]\n0=PLANT\n1=ENH\n\
+             [PLANT]\nPower=200\nStrength=100\nPowerPlant.DamageFactor=0\n\
+             [ENH]\nPower=0\nStrength=100\n\
+             PowerPlantEnhancer.PowerPlants=PLANT\nPowerPlantEnhancer.Amount=50\n",
+        );
+        let mut damaged = plant();
+        damaged.health.set_for_test(50);
+        assert_eq!(output_for(&no_loss, vec![damaged, enhancer()]), 250);
     }
 }

@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use super::asset_manager::MediaArchiveMode;
 use super::client_install::ResourceDlls;
 use super::resource_filename_patch::{self, ResourceSlot};
+use crate::assets::mod_definition::ResourceConfig;
 use crate::util::file_system;
 use crate::util::ini_roots::{IniProfile, IniRoots};
-use crate::util::mod_definition::ResourceConfig;
 
 const HEADER_LIMIT: usize = 64 * 1024;
 const DLL_LIMIT: usize = 64 * 1024 * 1024;
@@ -36,12 +36,14 @@ fn read_bounded(
     remaining: &mut Option<usize>,
     header: Option<HeaderProbe>,
 ) -> Option<std::sync::Arc<[u8]>> {
-    let bytes = file_system::read_shared(path).ok()?;
-    if header.is_some_and(|check| check(&bytes[..bytes.len().min(HEADER_LIMIT)]) != Ok(true)) {
+    // The header and the size first: a file the page keeps is read whole.
+    if header.is_some_and(|check| {
+        file_system::read_range(path, 0, HEADER_LIMIT).map_or(true, |head| check(&head) != Ok(true))
+    }) {
         return None;
     }
-    reserve(bytes.len() as u64, limit, remaining)?;
-    Some(bytes)
+    reserve(file_system::metadata(path).ok()?.len(), limit, remaining)?;
+    file_system::read_shared(path).ok()
 }
 
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]

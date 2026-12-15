@@ -24,19 +24,46 @@ impl App {
     /// the caller should exit now; otherwise the window is hidden and
     /// `poll_network_goodbye` exits later.
     pub(super) fn begin_network_goodbye(state: &mut AppState) -> bool {
-        if state.frontend.network_goodbye_deadline.is_some() {
+        if state.exit.saying_goodbye() {
             return true;
         }
-        // External launches report and leave through docs/spawn.md's path.
-        if state.frontend.external_launch {
-            return false;
+        // External launches report and leave through docs/en/spawn.md's path.
+        // For a live spawned online match, closing the window finishes the match
+        // (and returns relay transport) before exit so the lobby never leaves
+        // `session.match_id` dangling; GPU device loss exits immediately so the
+        // player can still reconnect.
+        if state.external_launch.is_external() {
+            if state.device_loss.is_lost()
+                || !crate::app::shell_wol::spawned_visit(state.frontend.wol.as_ref())
+            {
+                return false;
+            }
+            if state.match_state.live_network.is_some() {
+                crate::app::match_runtime::sim_tick::finish_threaded_frame(state);
+                crate::app::lan_service::return_transport(
+                    &mut state.frontend,
+                    &mut state.match_state,
+                );
+            }
+            Self::record_match_result(
+                &mut state.external_launch,
+                &state.match_state,
+                crate::app::external_launch::ExternalMatchResult::Quit,
+            );
+            crate::app::shell_wol::end_spawned_match(state.frontend.wol.as_mut());
+            if !crate::app::shell_wol::online_cleanup_pending(&state.frontend, &state.match_state) {
+                return false;
+            }
+            Self::leave_screen(&mut state.platform, &mut state.audio);
+            state.exit.begin_goodbye(Instant::now() + GOODBYE_WAIT);
+            return true;
         }
         say_goodbye(state);
         if !crate::app::shell_wol::online_cleanup_pending(&state.frontend, &state.match_state) {
             return false;
         }
         Self::leave_screen(&mut state.platform, &mut state.audio);
-        state.frontend.network_goodbye_deadline = Some(Instant::now() + GOODBYE_WAIT);
+        state.exit.begin_goodbye(Instant::now() + GOODBYE_WAIT);
         true
     }
 
@@ -52,14 +79,14 @@ impl App {
         }
         // Window events stop now, so the focus loss that frees the cursor
         // lock never arrives.
-        crate::app::input::cursor::release_cursor_confinement(platform);
+        platform.release_cursor_confinement();
         platform.window.set_visible(false);
     }
 
     /// While goodbyes are pending, service only them; exit when they finish
     /// or the wait runs out. False when no goodbye is in progress.
     pub(super) fn poll_network_goodbye(state: &mut AppState, event_loop: &ActiveEventLoop) -> bool {
-        let Some(deadline) = state.frontend.network_goodbye_deadline else {
+        let Some(deadline) = state.exit.goodbye_deadline() else {
             return false;
         };
         let next = crate::app::shell_wol::poll(state);
@@ -84,7 +111,7 @@ impl App {
 fn say_goodbye(state: &mut AppState) {
     // The worker hands Queue_AI back to the live transport. Give that frame
     // its ordinary exchange pass before the goodbye takes the transport.
-    if state.match_state.live_network.is_some() && state.frontend.graphics_lost.is_none() {
+    if state.match_state.live_network.is_some() && !state.device_loss.is_lost() {
         crate::app::match_runtime::sim_tick::finish_threaded_frame(state);
     }
     let online =
@@ -94,6 +121,7 @@ fn say_goodbye(state: &mut AppState) {
     }
     crate::app::shell_wol::retire_visit_for_exit(
         &mut state.frontend,
+        &mut state.external_launch,
         &state.platform.window,
         &mut state.match_state,
     );

@@ -415,7 +415,7 @@ impl RulesPassProcessor {
                 }
                 let current = &mut self.family_mut(RulesTypeFamily::Warhead)[index].warhead_anim;
                 current.em_effect = raw.read_bool("EMEffect", current.em_effect);
-                // Firestorm's web keys (`docs/ts-webs.md`), which gamemd
+                // Firestorm's web keys (`docs/en/ts-webs.md`), which gamemd
                 // lacks: plain bool and int reads that allocate nothing, so
                 // their place among the YR keys changes no other read.
                 current.web = crate::rules::warhead_type::WarheadWeb::read_pass(current.web, raw);
@@ -446,11 +446,11 @@ impl RulesPassProcessor {
                     )
                     .map(|value| NativeF64Bits::from_bits(value.to_bits()));
                 }
-                #[cfg(feature = "phobos")]
                 {
                     // Phobos `Crit.Warhead` is read with `Read<true>`, so the
                     // warhead it names is allocated here even when no other
                     // key lists it; the type body then reads like any other.
+                    let _phobos = crate::rules::ares_switch::phobos_reads();
                     let _ = self.resolve_scalar_from(
                         &raw,
                         "Crit.Warhead",
@@ -608,7 +608,6 @@ impl RulesPassProcessor {
                             theater,
                             tree_strength,
                         );
-                        #[cfg(feature = "phobos")]
                         {
                             // `TerrainTypeExt::LoadFromINI` is hooked at
                             // 0x0071E0A6, the end of this same ReadINI body, so

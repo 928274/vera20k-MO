@@ -43,7 +43,6 @@ pub(crate) fn registered_commands() -> &'static [CommandMetadata] {
         all.extend_from_slice(&CAMERA_COMMANDS);
         all.extend_from_slice(&SHORTCUT_COMMANDS);
         all.extend_from_slice(&VERA_COMMANDS);
-        #[cfg(feature = "phobos")]
         all.extend_from_slice(&PHOBOS_COMMANDS);
         all
     })
@@ -109,7 +108,7 @@ const CAMERA_COMMANDS: [CommandMetadata; 4] = [
 /// (`hotkeys::VERA_DEFAULT_KEYS`). Each name is the Options page's label for
 /// the same setting, but Thread Stats', Ferry's, Relation Colours' and the two
 /// Formation commands', which have none; each category literal is [`VERA_CATEGORY_KEY`].
-const SHORTCUT_COMMANDS: [CommandMetadata; 15] = [
+const SHORTCUT_COMMANDS: [CommandMetadata; 18] = [
     command!(
         HotkeyCommand::PerformanceStats,
         "PerformanceStats",
@@ -191,11 +190,35 @@ const SHORTCUT_COMMANDS: [CommandMetadata; 15] = [
         None
     ),
     command!(
+        HotkeyCommand::GuardZone,
+        "GuardZone",
+        "VERA:GuardZone",
+        "VERA:HotkeyCategory",
+        "VERA:GuardZoneDesc",
+        None
+    ),
+    command!(
         HotkeyCommand::RotatePrimary,
         "RotatePrimary",
         "VERA:RotatePrimary",
         "VERA:HotkeyCategory",
         "VERA:RotatePrimaryDesc",
+        None
+    ),
+    command!(
+        HotkeyCommand::AircraftTab,
+        "AircraftTab",
+        "VERA:AircraftTab",
+        "VERA:HotkeyCategory",
+        "VERA:AircraftTabDesc",
+        None
+    ),
+    command!(
+        HotkeyCommand::NavalTab,
+        "NavalTab",
+        "VERA:NavalTab",
+        "VERA:HotkeyCategory",
+        "VERA:NavalTabDesc",
         None
     ),
     command!(
@@ -966,7 +989,6 @@ pub(crate) fn is_ares_command(command: HotkeyCommand) -> bool {
 
 /// Phobos `FireTacticalSW1..10` and `Toggle Super Weapon Sidebar`.
 /// `FireTacticalSW.ini` reads the CSF keys `TXT_FIRE_TACTICAL_SW_XX[_DESC]`.
-#[cfg(feature = "phobos")]
 const PHOBOS_COMMANDS: [CommandMetadata; 11] = [
     command!(
         HotkeyCommand::FireTacticalSw(0),

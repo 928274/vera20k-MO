@@ -14,8 +14,11 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
+mod manager_stores;
 pub mod migration;
 mod object_references;
+pub mod player_restore;
+pub mod repository;
 pub(super) mod retired_driver;
 mod saved_ids;
 #[path = "snapshot/saved_local_view.rs"]
@@ -23,17 +26,41 @@ pub mod saved_local_view;
 #[path = "snapshot/scenario_resources.rs"]
 pub mod scenario_resources;
 mod simulation_restore;
+pub mod storage;
 
 use saved_local_view::SavedLocalView;
 use scenario_resources::{SavedScenarioResources, SavedScenarioResourcesRef};
 
+use self::manager_stores::{ManagerStores, ManagerStoresRef};
+
 use crate::map::resolved_terrain::SavedSharedCellDummy;
 use crate::rules::compatibility::RulesCompatibility;
+use crate::sim::anim_class::refresh_animated_tiberium_after_load;
 use crate::sim::intern::InternedId;
+use crate::sim::light_sources::rebuild_lighting_sources_after_load;
+use crate::sim::light_sources::reinitialize_lighting_after_user_load;
 use crate::sim::occupancy::RawCellOccupation;
 use crate::sim::pathfinding::zone_hierarchy::{ZONE_PRECHECK_LEVELS, ZoneLevelGraph};
+use crate::sim::snapshot::simulation_restore::restore_object_timers_after_player_load;
 use crate::sim::world::Simulation;
+use crate::sim::world::bind_shared_cell_dummy;
+use crate::sim::world::effective_shared_cell_dummy;
+use crate::sim::world::intern_rule_type_ids;
+use crate::sim::world::reconstruct_cellclass_dummy_for_map_resize;
+use crate::sim::world::retain_process_state_for_load;
+use crate::sim::world::techno_ai_cloak::restart_cloak_progress_after_player_load;
 use crate::util::save_codec;
+pub(crate) use simulation_restore::retains_snapshot_continuation;
+pub(crate) use simulation_restore::validate_ares_state_for_load;
+
+/// Test fixtures that insert an entity with an installed manager cache
+/// bypass the owner's construction import. Adopt those caches before a save
+/// so it still writes the stores, as production construction does.
+#[cfg(any(test, feature = "test-support"))]
+pub fn adopt_manager_caches_for_test(sim: &mut Simulation) {
+    let stores = ManagerStores::from_entity_caches(sim);
+    stores.install(sim);
+}
 
 /// The layout this build writes and accepts: a digest of the
 /// [`save_codec::layout`] description of [`GameSnapshot`], traced once per
@@ -130,7 +157,6 @@ pub struct SavedSidebarOrder {
     active_tab: u8,
     /// Phobos `ScenarioExt::SWSidebar_Enable`, false while the left sidebar is
     /// collapsed. Companion state to this local presentation envelope.
-    #[cfg(feature = "phobos")]
     sw_sidebar_expanded: bool,
 }
 
@@ -149,21 +175,19 @@ impl SavedSidebarOrder {
             prediction_categories: Vec::new(),
             active_tab: 0,
             // `ScenarioExt::SWSidebar_Enable { true }` in Phobos's constructor.
-            #[cfg(feature = "phobos")]
             sw_sidebar_expanded: true,
         }
     }
 
     /// Phobos stores `SWSidebar_Enable` in the scenario extension, outside the
     /// strips; this envelope carries it beside them for the same save.
-    #[cfg(feature = "phobos")]
     pub fn sw_sidebar_expanded(&self) -> bool {
         self.sw_sidebar_expanded
     }
 
-    #[cfg(feature = "phobos")]
-    pub fn set_sw_sidebar_expanded(&mut self, expanded: bool) {
+    pub fn with_sw_sidebar_expanded(mut self, expanded: bool) -> Self {
         self.sw_sidebar_expanded = expanded;
+        self
     }
 
     pub fn with_flash(mut self, deadlines: [Vec<i32>; 4], redraw_until: i32) -> Self {
@@ -245,7 +269,6 @@ impl SavedSidebarOrder {
             factory_links: self.factory_links,
             prediction_categories: self.prediction_categories,
             active_tab: self.active_tab,
-            #[cfg(feature = "phobos")]
             sw_sidebar_expanded: self.sw_sidebar_expanded,
         }
     }
@@ -261,7 +284,6 @@ pub struct SavedSidebarOrderParts {
     pub factory_links: [Vec<Option<crate::sim::production::ProductionFactoryVisit>>; 4],
     pub prediction_categories: Vec<crate::sim::production::ProductionCategory>,
     pub active_tab: u8,
-    #[cfg(feature = "phobos")]
     pub sw_sidebar_expanded: bool,
 }
 
@@ -314,7 +336,7 @@ pub struct GameSnapshot {
     // Core fixtures inspect individual stages of this same wire field.
     #[cfg(any(test, feature = "test-support"))]
     #[serde(deserialize_with = "deserialize_simulation")]
-    pub(crate) sim: Simulation,
+    pub sim: Simulation,
     /// Presentation-owned Techno+3CA waterline shorts by stable entity ID.
     /// Original AbstractLoad410380 reads the raw object, then FootLoad4DB60D
     /// and no-init Foot4D3540 preserve this short (naval_lifetime_controls).
@@ -330,6 +352,15 @@ pub struct GameSnapshot {
     local_view: Option<SavedLocalView>,
     scenario_resources: Option<SavedScenarioResources>,
     continuation: Option<SnapshotContinuation<[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]>>,
+    /// World-owned Miner, Bomb, Capture, Spawn, Slave and Cloak records. A
+    /// current save writes these from the stores; an old save has none here,
+    /// so the converter builds them from the entity caches it decoded.
+    #[serde(
+        default,
+        skip_serializing_if = "manager_stores_absent",
+        deserialize_with = "deserialize_manager_stores"
+    )]
+    manager_stores: ManagerStores,
 }
 
 /// Custom matches resume state outside the native save body. Stock player
@@ -348,14 +379,29 @@ where
     D: serde::Deserializer<'de>,
 {
     let mut simulation = Simulation::deserialize(deserializer)?;
-    if !simulation.retains_snapshot_continuation() {
+    if !retains_snapshot_continuation(&simulation.session) {
         // gamemd reads the saved ScenarioClass Random at +0x218, then
         // immediately reseeds it. MapGen starts at Seed(0) until the live
         // process cursor, if present, is bound during player-load admission.
-        *simulation.scenario_rng = crate::sim::rng::SimRng::new(0);
-        *simulation.mapgen_rng = crate::sim::rng::SimRng::new(0);
+        simulation.scenario_rng = crate::sim::rng::SimRng::new(0);
+        simulation.mapgen_rng = crate::sim::rng::SimRng::new(0);
     }
     Ok(simulation)
+}
+
+fn manager_stores_absent(_stores: &ManagerStores) -> bool {
+    save_codec::historical_layout()
+}
+
+fn deserialize_manager_stores<'de, D>(deserializer: D) -> Result<ManagerStores, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if save_codec::historical_layout() {
+        Ok(ManagerStores::default())
+    } else {
+        ManagerStores::deserialize(deserializer)
+    }
 }
 
 /// Lightweight header extracted from a save file without deserializing the
@@ -410,6 +456,8 @@ pub enum SnapshotError {
     InvalidRandomCursor,
     #[error("snapshot map continuation does not match the saved scenario rules and authority")]
     InvalidContinuation,
+    #[error("snapshot names an unknown saved id: {0}")]
+    UnknownSavedId(#[from] saved_ids::SavedIdError),
     #[error("snapshot product identity {found:?} is not a VERA20k save")]
     ProductMismatch { found: [u8; 8] },
     #[error("snapshot format version {found} is incompatible with this build's version {expected}")]
@@ -535,6 +583,8 @@ pub enum SnapshotRestoreError {
     InvalidFrameContinuation { reason: &'static str },
     #[error("invalid saved multiplayer session: {reason}")]
     InvalidMultiplayerSession { reason: &'static str },
+    #[error("saved game speed {speed} is not one a match can run at")]
+    InvalidGameSpeed { speed: i32 },
     #[error("invalid saved control authority: {0}")]
     InvalidControlAuthority(#[from] crate::sim::control_authority::ControlGrantError),
     #[error("invalid saved factory-source Country reference: {reason}")]
@@ -555,6 +605,14 @@ pub enum SnapshotRestoreError {
     InvalidHouseScenarioName {
         owner: crate::sim::intern::InternedId,
         reason: &'static str,
+    },
+    #[error(
+        "house {owner} saved Side index {side} is outside the loaded rules' {side_count} allocated Sides"
+    )]
+    InvalidHouseSide {
+        owner: crate::sim::intern::InternedId,
+        side: i32,
+        side_count: usize,
     },
     #[error("{registry} contains reserved object id 0")]
     ReservedObjectId { registry: &'static str },
@@ -742,6 +800,7 @@ struct GameSnapshotRef<'a> {
     local_view: Option<&'a SavedLocalView>,
     scenario_resources: Option<&'a SavedScenarioResourcesRef<'a>>,
     continuation: Option<SnapshotContinuation<&'a [ZoneLevelGraph; ZONE_PRECHECK_LEVELS]>>,
+    manager_stores: ManagerStoresRef<'a>,
 }
 
 impl GameSnapshot {
@@ -789,15 +848,24 @@ impl GameSnapshot {
             tactical_view,
             local_view,
             scenario_resources,
-            continuation: sim
-                .retains_snapshot_continuation()
-                .then(|| SnapshotContinuation {
-                    zone_levels: sim.zone_grid.as_ref().map(|zones| zones.saved_hierarchy()),
-                    fallback_cell: sim.effective_shared_cell_dummy().saved_continuation(),
+            continuation: retains_snapshot_continuation(&sim.session).then(|| {
+                SnapshotContinuation {
+                    zone_levels: sim
+                        .map
+                        .zone_grid
+                        .as_ref()
+                        .map(|zones| zones.saved_hierarchy()),
+                    fallback_cell: effective_shared_cell_dummy(
+                        sim.map.resolved_terrain.as_ref(),
+                        &sim.map.shared_cell_dummy,
+                    )
+                    .saved_continuation(),
                     raw_occupation: sim.substrate.raw_cell_occupation.saved_fallback_cell(),
                     reservation_mask: sim.substrate.base_reservations.dummy_mask(),
                     kamikaze_timer: sim.kamikaze.saved_continuation_timer(),
-                }),
+                }
+            }),
+            manager_stores: ManagerStoresRef::capture(sim),
         };
         save_codec::serialize(&snapshot)
     }
@@ -870,6 +938,13 @@ impl GameSnapshot {
         self.sim.session()
     }
 
+    /// Plug in the drivers of the crates above (`vera20k_core::sim_drivers()`)
+    /// before restoring the saved simulation: the restore re-creates the
+    /// save's modules through the module driver.
+    pub fn attach_drivers(&mut self, drivers: crate::sim::drivers::SimDrivers) {
+        self.sim.attach_drivers(drivers);
+    }
+
     /// Whether an Options speed input was still queued when the player file was written.
     pub fn has_pending_game_speed_input(&self) -> bool {
         self.sim.pending_command_snapshot().iter().any(|command| {
@@ -883,13 +958,16 @@ impl GameSnapshot {
     /// Inspect an internal checkpoint or an intermediate player-load stage in a fixture.
     #[cfg(any(test, feature = "test-support"))]
     pub fn into_simulation_for_test(self) -> Simulation {
-        self.sim
+        let mut simulation = self.sim;
+        self.manager_stores.install(&mut simulation);
+        simulation
     }
 
     /// Restore the reference graph of a fixture without applying the player-file resets.
     #[cfg(any(test, feature = "test-support"))]
     pub fn restore_references_for_test(self) -> Result<Simulation, SnapshotRestoreError> {
         let mut simulation = self.sim;
+        self.manager_stores.install(&mut simulation);
         simulation.restore_after_snapshot_load()?;
         Ok(simulation)
     }
@@ -927,8 +1005,18 @@ impl GameSnapshot {
         let interned = simulation.interner.len();
         saved_ids::check_saved_interned_ids(&self.sidebar_order, interned)?;
         saved_ids::check_saved_interned_ids(&self.continuation, interned)?;
-        simulation.retain_process_state_for_load(process);
-        let retain_continuation = simulation.retains_snapshot_continuation();
+        saved_ids::check_saved_interned_ids(&self.manager_stores, interned)?;
+        self.manager_stores.install(&mut simulation);
+        retain_process_state_for_load(
+            &mut simulation.substrate.raw_cell_occupation,
+            &mut simulation.session,
+            &mut simulation.main_rng,
+            &mut simulation.mapgen_rng,
+            &mut simulation.map.resolved_terrain,
+            &mut simulation.map.shared_cell_dummy,
+            process,
+        );
+        let retain_continuation = retains_snapshot_continuation(&simulation.session);
         if retain_continuation != self.continuation.is_some() {
             return Err(SnapshotRestoreError::InvalidCustomMapContinuation(
                 "presence differs from the saved scenario rules and authority",
@@ -937,16 +1025,44 @@ impl GameSnapshot {
         // Native MouseLoad->Resize reconstructs the dummy before subsequent
         // LoadContent67E8CD hierarchy reads. The fallible candidate must see
         // that state without touching the running match's retained identity.
-        simulation.bind_shared_cell_dummy(crate::map::resolved_terrain::SharedCellDummy::fresh());
+        bind_shared_cell_dummy(
+            &mut simulation.map.resolved_terrain,
+            &mut simulation.map.shared_cell_dummy,
+            crate::map::resolved_terrain::SharedCellDummy::fresh(),
+        );
         if !retain_continuation {
-            simulation.reconstruct_cellclass_dummy_for_map_resize();
+            reconstruct_cellclass_dummy_for_map_resize(
+                &mut simulation.substrate.raw_cell_occupation,
+                &mut simulation.substrate.base_reservations,
+                simulation.map.resolved_terrain.as_ref(),
+                &simulation.map.shared_cell_dummy,
+                &mut simulation.trigger_runtime,
+            );
             // InfantryLoad521A0C -> TechnoNoInit6F4335 resets the transition clock.
-            simulation.restart_cloak_progress_after_player_load();
-            simulation.restore_object_timers_after_player_load();
+            restart_cloak_progress_after_player_load(
+                &mut simulation.substrate,
+                simulation.session.binary_frame(),
+            );
+            restore_object_timers_after_player_load(
+                &mut simulation.substrate,
+                simulation.session.binary_frame(),
+            );
         }
-        simulation.validate_ares_state_for_load(rules.ares())?;
+        validate_ares_state_for_load(
+            &simulation.substrate.entities,
+            &simulation.super_weapons,
+            &simulation.unit_deliveries,
+            rules.ares(),
+        )?;
+        simulation.validate_side_registry_for_load(rules)?;
         simulation.restore_after_snapshot_load()?;
-        crate::sim::production::validate_restored_factory_state(&simulation, rules)?;
+        crate::sim::production::validate_restored_factory_state(
+            &simulation.substrate.entities,
+            &simulation.substrate.slave_managers,
+            &simulation.interner,
+            &simulation.production,
+            rules,
+        )?;
         simulation.rebuild_caches_after_load(terrain_template, terrain_speed_config, rules);
 
         let map_restore = match cells {
@@ -963,18 +1079,48 @@ impl GameSnapshot {
             PlayerSaveCells::FixtureBaseline => simulation
                 .restore_map_authority_after_snapshot_load(rules, overlay_registry, None)?,
         };
+        // A save from before the Phobos radiation types keeps its fields in
+        // stock cell totals, which a Phobos game neither damages from nor
+        // decays. With the map attached, they become per-site levels. A
+        // custom-session continuation converts too: no world this build
+        // writes under the Phobos switch holds such a field.
+        simulation
+            .radiation
+            .adopt_stock_fields_for_phobos(rules, simulation.map.resolved_terrain.as_ref());
         // Older headless saves may omit types that had never spawned. Add
         // those canonical names without changing any saved ID, then build
         // the handle table; a missing name must never become sidebar ID zero.
-        simulation.intern_rule_type_ids(rules);
+        intern_rule_type_ids(&mut simulation.interner, rules);
         simulation.resolve_type_handles(rules);
-        simulation.rebuild_lighting_sources_after_load(rules);
+        rebuild_lighting_sources_after_load(
+            &simulation.substrate.entities,
+            &simulation.interner,
+            &simulation.session,
+            &mut simulation.lighting_sources,
+            rules,
+        );
         // Post_Load_Game6851AC/6851B1 reselects lighting, then refreshes the
         // flagged Anim conversions from the incoming stored Locations.
         if !retain_continuation {
-            simulation.reinitialize_lighting_after_user_load();
-            simulation.refresh_animated_tiberium_after_load(rules, overlay_registry)?;
+            reinitialize_lighting_after_user_load(
+                &mut simulation.session,
+                &mut simulation.lighting_sources,
+                &simulation.lightning_storm,
+                &simulation.psychic_dominator,
+            );
+            refresh_animated_tiberium_after_load(
+                &mut simulation.substrate.anims,
+                &simulation.interner,
+                &simulation.map.resolved_terrain,
+                &simulation.map.shared_cell_dummy,
+                simulation.map.overlay_grid.as_ref(),
+                rules,
+                overlay_registry,
+            )?;
         }
+        // VERA-only (RFC 0001 6i): a seat whose map an older save lacks
+        // takes it now, before the continuation publishes the saved Dummy.
+        simulation.admit_unmapped_module_seats(rules);
         if let Some(continuation) = self.continuation {
             continuation.restore(&mut simulation)?;
         }
@@ -1028,7 +1174,68 @@ impl GameSnapshot {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn load_unchecked(bytes: &[u8]) -> Result<GameSnapshot, SnapshotError> {
         let _ = Self::read_header(bytes)?;
-        Ok(save_codec::deserialize(bytes)?)
+        crate::sim::game_entity::clear_legacy_bomb_decode();
+        crate::sim::game_entity::clear_legacy_miner_decode();
+        crate::sim::game_entity::clear_legacy_slave_manager_decode();
+        let mut snapshot: GameSnapshot = save_codec::deserialize(bytes)?;
+        snapshot.install_manager_stores();
+        Ok(snapshot)
+    }
+
+    /// The byte length a current save appends for its manager tables. The
+    /// release-save tests peel that block off before comparing the historical
+    /// body byte for byte.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn manager_store_block_len(bytes: &[u8]) -> Result<usize, SnapshotError> {
+        let snapshot: GameSnapshot = save_codec::deserialize(bytes)?;
+        Ok(save_codec::serialize(&snapshot.manager_stores)?.len())
+    }
+
+    /// The absolute spans a historical writer used for the six entity manager
+    /// caches, which the current layout no longer stores.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn removed_manager_cache_spans(
+        bytes: &[u8],
+        layout: u32,
+    ) -> Result<Vec<(usize, usize)>, SnapshotError> {
+        let Some(previous) = migration::previous_layout(layout) else {
+            return Ok(Vec::new());
+        };
+        let mut removed = Vec::new();
+        let _: (GameSnapshot, &[u8]) = save_codec::deserialize_previous_with_removals(
+            bytes,
+            previous,
+            &mut Vec::new(),
+            &mut removed,
+        )?;
+        Ok(removed)
+    }
+
+    /// The fields a historical writer did not store: the absolute offset
+    /// conversion inserts each at, with the bytes it reads as.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn inserted_field_fills(
+        bytes: &[u8],
+        layout: u32,
+    ) -> Result<Vec<(usize, &'static [u8])>, SnapshotError> {
+        let Some(previous) = migration::previous_layout(layout) else {
+            return Ok(Vec::new());
+        };
+        let mut inserted = Vec::new();
+        let _: (GameSnapshot, &[u8]) = save_codec::deserialize_previous_with_removals(
+            bytes,
+            previous,
+            &mut inserted,
+            &mut Vec::new(),
+        )?;
+        Ok(inserted)
+    }
+
+    /// Put the saved manager tables into the stores and rebuild every entity
+    /// cache from them. Repeated calls are idempotent.
+    fn install_manager_stores(&mut self) {
+        self.manager_stores.install(&mut self.sim);
+        ManagerStores::mirror_caches(&mut self.sim);
     }
 
     /// Compatibility alias for existing unit fixtures that intentionally use
@@ -1104,8 +1311,12 @@ impl GameSnapshot {
     }
 
     fn deserialize_admitted(bytes: &[u8]) -> Result<GameSnapshot, SnapshotError> {
+        crate::sim::game_entity::clear_legacy_bomb_decode();
+        crate::sim::game_entity::clear_legacy_miner_decode();
+        crate::sim::game_entity::clear_legacy_slave_manager_decode();
         let mut snapshot: GameSnapshot = save_codec::deserialize(bytes)?;
         Self::validate_admitted(&mut snapshot)?;
+        snapshot.install_manager_stores();
         Ok(snapshot)
     }
 
@@ -1132,10 +1343,14 @@ impl GameSnapshot {
         // Native content Load clears PlanMgr, then TechnoLoad zeros +514.
         // Stock player loads clear future paths. Internal checkpoints and
         // custom-authority player snapshots retain them.
-        let retain_continuation = snapshot.sim.retains_snapshot_continuation();
+        let retain_continuation = retains_snapshot_continuation(&snapshot.sim.session);
         if retain_continuation != snapshot.continuation.is_some() {
             return Err(SnapshotError::InvalidContinuation);
         }
+        // The manager tables are installed into the simulation before
+        // `restore_player_world` sees it; validate their ids here so a
+        // diagnostic load cannot expose a store that the restore would refuse.
+        saved_ids::check_saved_interned_ids(&snapshot.manager_stores, snapshot.sim.interner.len())?;
         if retain_continuation {
             if !snapshot.sim.scenario_rng.valid_checkpoint()
                 || !snapshot.sim.mapgen_rng.valid_checkpoint()
@@ -1232,7 +1447,7 @@ impl SnapshotContinuation<[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]> {
     fn restore(self, sim: &mut Simulation) -> Result<(), SnapshotRestoreError> {
         use SnapshotRestoreError::InvalidCustomMapContinuation;
 
-        match (sim.zone_grid.as_mut(), self.zone_levels) {
+        match (sim.map.zone_grid.as_mut(), self.zone_levels) {
             (Some(zones), Some(levels)) => zones
                 .restore_saved_hierarchy(levels)
                 .map_err(InvalidCustomMapContinuation)?,
@@ -1244,14 +1459,18 @@ impl SnapshotContinuation<[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]> {
             }
         }
         let terrain = sim
+            .map
             .resolved_terrain
             .as_ref()
             .ok_or(InvalidCustomMapContinuation("bound map terrain is missing"))?;
         // Map rebinding runs native lookups. Publish the saved fallback
         // values last so a read cannot overwrite its retained coordinate.
-        sim.effective_shared_cell_dummy()
-            .restore_saved_continuation(self.fallback_cell, terrain)
-            .map_err(InvalidCustomMapContinuation)?;
+        effective_shared_cell_dummy(
+            sim.map.resolved_terrain.as_ref(),
+            &sim.map.shared_cell_dummy,
+        )
+        .restore_saved_continuation(self.fallback_cell, terrain)
+        .map_err(InvalidCustomMapContinuation)?;
         sim.substrate
             .raw_cell_occupation
             .restore_saved_fallback_cell(self.raw_occupation, &sim.houses)
@@ -1278,3 +1497,12 @@ impl GameSnapshotHeader {
 
 #[cfg(all(test, tests_sim_p_s))]
 mod tests;
+
+// These files were written by the stock desktop release configurations.
+#[cfg(all(
+    test,
+    tests_release_save_tests,
+    not(any(feature = "phobos", feature = "verax"))
+))]
+#[path = "snapshot/release_save_tests.rs"]
+mod release_save_tests;

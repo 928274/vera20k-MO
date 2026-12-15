@@ -42,7 +42,18 @@
 use std::collections::BTreeMap;
 
 use crate::map::entities::EntityCategory;
+#[cfg(feature = "debug-tools")]
+use crate::sim::cheats::cheat_flags;
+#[cfg(feature = "debug-tools")]
+use crate::sim::cheats::trainer_available;
+#[cfg(feature = "debug-tools")]
+use crate::sim::cheats::trainer_owner;
+#[cfg(feature = "debug-tools")]
+use crate::sim::cheats::trainer_power_forced;
+#[cfg(feature = "debug-tools")]
+use crate::sim::cheats::trainer_unavailable_reason;
 use crate::sim::intern::InternedId;
+use crate::sim::movement::path_batch::path_batch_stats;
 use crate::sim::production::PRODUCTION_STEPS;
 use crate::sim::world::Simulation;
 
@@ -647,6 +658,24 @@ pub struct SessionContext {
     pub local_outcome: Option<crate::sim::house_state::HouseOutcomeKind>,
     /// The running binary's version stamp, from `CARGO_PKG_VERSION`.
     pub build_stamp: String,
+    /// The match is loaded and rendered but waiting for a dashboard's start
+    /// request, so the tick stays where it loaded. The console shows its
+    /// start button only while this is true; a match already running reports
+    /// `false` and the button stays out of the way.
+    pub held: bool,
+    /// The match is paused by a dashboard (`vera-match.pause`). The console
+    /// shows "resume" while this is true and "pause" otherwise; a pause taken
+    /// in the game's own menu is not reported here.
+    pub paused: bool,
+    /// The world is not advancing, for any reason: this console's pause, the
+    /// game's own menu, a debug pause or a network hold. The console couples
+    /// its recording to this, so a frozen picture is never filmed.
+    pub world_paused: bool,
+    /// The match is the screen: the in-game screen, not merely a started
+    /// session. False on the score page and in the shell, which the retained
+    /// runtime outlives. The console shows its end button only while this is
+    /// true and closes its recording when it turns false.
+    pub live: bool,
 }
 
 /// One dashboard sample: the whole wire payload per snapshot.
@@ -925,7 +954,7 @@ impl Simulation {
             debug: None,
             process: None,
             profile: self.frame_profile().report(),
-            path_batch: self.path_batch_stats(),
+            path_batch: path_batch_stats(self.path_batch.as_ref()),
             history: None,
             report_points: None,
             report_point: None,
@@ -934,27 +963,36 @@ impl Simulation {
             network: None,
             #[cfg(feature = "debug-tools")]
             debug_tools: {
-                let flags = self.cheat_flags();
+                let flags = cheat_flags(&self.debug_tools);
                 DebugToolsReport {
-                    enabled: self.trainer_available(),
-                    unavailable_reason: self.trainer_unavailable_reason().map(str::to_owned),
+                    enabled: trainer_available(&self.session, &self.debug_tools, &self.houses),
+                    unavailable_reason: trainer_unavailable_reason(
+                        &self.session,
+                        &self.debug_tools,
+                        &self.houses,
+                    )
+                    .map(str::to_owned),
                     session: None,
-                    cheats: self.trainer_available().then(|| CheatReport {
-                        infinite_money: flags.infinite_money,
-                        money_target: flags.money_target,
-                        infinite_power: flags.infinite_power,
-                        instant_build: flags.instant_build,
-                        invincible: flags.invincible,
-                        damage_scale: flags.damage_scale,
-                        reveal_map: flags.reveal_map,
-                        tech_all: flags.tech_all,
-                        tech_boost: flags.tech_boost,
-                        build_anywhere: flags.build_anywhere,
-                        owner: self
-                            .trainer_owner()
-                            .map(|owner| bounded_name(self.interner.resolve(owner))),
-                        power_forced: self.trainer_power_forced(),
-                    }),
+                    cheats: trainer_available(&self.session, &self.debug_tools, &self.houses).then(
+                        || CheatReport {
+                            infinite_money: flags.infinite_money,
+                            money_target: flags.money_target,
+                            infinite_power: flags.infinite_power,
+                            instant_build: flags.instant_build,
+                            invincible: flags.invincible,
+                            damage_scale: flags.damage_scale,
+                            reveal_map: flags.reveal_map,
+                            tech_all: flags.tech_all,
+                            tech_boost: flags.tech_boost,
+                            build_anywhere: flags.build_anywhere,
+                            owner: trainer_owner(&self.debug_tools)
+                                .map(|owner| bounded_name(self.interner.resolve(owner))),
+                            power_forced: trainer_power_forced(
+                                &self.debug_tools,
+                                &self.power_states,
+                            ),
+                        },
+                    ),
                 }
             },
         }
@@ -1003,7 +1041,7 @@ impl Simulation {
             timing: None,
             profile: self.frame_profile().report(),
             render: None,
-            path_batch: self.path_batch_stats(),
+            path_batch: path_batch_stats(self.path_batch.as_ref()),
         }
     }
 }

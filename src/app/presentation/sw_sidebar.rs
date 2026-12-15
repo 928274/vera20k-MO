@@ -7,11 +7,11 @@
 
 use crate::app::frontend::state::FrontendState;
 use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::presentation::state::MatchPresentationState;
-use crate::app::process_assets::ProcessAssets;
 use crate::app::renderer_state::RendererState;
 use crate::app::state::PlatformState;
+use crate::app::strings::Strings;
 use crate::rules::phobos_sw_sidebar::SuperWeaponSidebarUi;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::intern::InternedId;
@@ -130,6 +130,15 @@ pub(crate) fn select<'a>(
     selected.into_iter().map(|(_, _, view)| view).collect()
 }
 
+/// Whether the left column publishes entries at all. `UIMD.INI` owns the
+/// switch; a layout without the Powers field has nowhere to draw them.
+pub(crate) fn left_sidebar_published(
+    ui: &crate::rules::phobos_sw_sidebar::SuperWeaponSidebarUi,
+    powers_field_shown: bool,
+) -> bool {
+    ui.enabled && powers_field_shown
+}
+
 /// Compute membership, order and geometry. This is the
 /// AddButton/SortButtons owner; render and input only read `entries` and
 /// `layout`. Returning a plan keeps the caller's simulation borrow intact.
@@ -138,12 +147,13 @@ pub(crate) fn plan(
     renderer: &RendererState,
     frontend: &FrontendState,
     match_state: &MatchState,
-    process_assets: &ProcessAssets,
-    persistence: &PersistenceState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    settings: &RetailOptionsProfile,
     owner: InternedId,
     views: &[SuperWeaponView],
 ) -> (SwSidebarLayout, Vec<SwSidebarRuntimeEntry>) {
-    let Some(rules) = crate::app::state::active_rules(frontend, match_state) else {
+    let Some(rules) = rules else {
         return (SwSidebarLayout::default(), Vec::new());
     };
     let Some(sim) = match_state
@@ -168,8 +178,13 @@ pub(crate) fn plan(
     });
     use crate::app::presentation::field_parts;
     use crate::ui::field_layout::FieldPart;
-    // A layout that leaves the column out has no buttons to place.
-    if !field_parts::shows(&match_state.match_presentation, FieldPart::Powers) {
+    // A disabled UIMD switch or a layout that leaves the column out publishes
+    // no left-side entries. The ordinary right sidebar then keeps its stock
+    // superweapon cameos instead of losing them to an undrawn column.
+    if !left_sidebar_published(
+        &ui,
+        field_parts::shows(&match_state.match_presentation, FieldPart::Powers),
+    ) {
         return (SwSidebarLayout::default(), Vec::new());
     }
     // Phobos lays the left sidebar out on `DSurface::ViewBounds`, so it stays
@@ -180,7 +195,7 @@ pub(crate) fn plan(
     // offset.
     let frame = crate::app::state::sidebar_frame(
         platform,
-        persistence,
+        settings,
         renderer,
         &frontend.screen,
         &match_state.match_presentation.sidebar_layout_spec,
@@ -190,7 +205,7 @@ pub(crate) fn plan(
         renderer,
         &frontend.screen,
         &match_state.match_presentation,
-        persistence,
+        settings,
         FieldPart::Powers,
     );
     let screen_height = if frame.places() == crate::ui::sidebar::PanelPlaces::ORIGINAL {
@@ -201,7 +216,7 @@ pub(crate) fn plan(
     let owner_mask = owner_house_mask(sim, rules, &owner);
     let selected = select(
         rules,
-        process_assets.csf.as_ref(),
+        strings.table(),
         sim.interner(),
         views,
         owner_mask,
@@ -451,5 +466,17 @@ mod tests {
             selected_names(&rules, &interner, &views, americans, 0),
             ["Beta", "Alpha", "Delta"]
         );
+    }
+
+    #[test]
+    fn a_disabled_ui_does_not_claim_superweapons_from_the_right_sidebar() {
+        let disabled = crate::rules::phobos_sw_sidebar::SuperWeaponSidebarUi::default();
+        assert!(!left_sidebar_published(&disabled, true));
+        let enabled = crate::rules::phobos_sw_sidebar::SuperWeaponSidebarUi {
+            enabled: true,
+            ..disabled
+        };
+        assert!(left_sidebar_published(&enabled, true));
+        assert!(!left_sidebar_published(&enabled, false));
     }
 }

@@ -4,10 +4,13 @@
 
 use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
+use crate::sim::entity_store::EntityStore;
+use crate::sim::intern::StringInterner;
 use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::Simulation;
-use std::collections::VecDeque;
+#[cfg(test)]
+use crate::sim::sim_geo::NeighborCountChanges;
 
 #[derive(
     Debug, Default, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
@@ -19,51 +22,12 @@ pub struct FootNeighborState {
 impl FootNeighborState {
     /// Foot+55C: the last map cell recorded by Unlimbo/PerCell, unchanged
     /// while the object is in limbo (a LimboLaunch firer's launch cell).
-    pub(crate) fn cell(&self) -> (i16, i16) {
+    pub fn cell(&self) -> (i16, i16) {
         self.cell
     }
 }
 
-/// Derived bounded journal for movement's cached sum. Readers that fall behind
-/// rebuild from the retained plane; no simulation decision reads this journal.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct NeighborCountChanges {
-    revision: u64,
-    entries: VecDeque<(usize, u8)>,
-}
 
-impl NeighborCountChanges {
-    pub(crate) fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    /// Returns false on revision rollover so the owner can invalidate cache keys.
-    pub(crate) fn record(&mut self, index: usize, add: bool) -> bool {
-        let continued = self.revision != u64::MAX;
-        if !continued {
-            self.revision = 0;
-            self.entries.clear();
-        }
-        self.revision += 1;
-        // Bound idle-reader memory; missed deltas cause an exact rebuild.
-        if self.entries.len() == 4096 {
-            self.entries.pop_front();
-        }
-        self.entries
-            .push_back((index, if add { 1 } else { u8::MAX }));
-        continued
-    }
-
-    pub(crate) fn since(&self, revision: u64) -> Option<impl Iterator<Item = (usize, u8)> + '_> {
-        let count = usize::try_from(self.revision.checked_sub(revision)?).ok()?;
-        (count <= self.entries.len()).then(|| {
-            self.entries
-                .iter()
-                .skip(self.entries.len() - count)
-                .copied()
-        })
-    }
-}
 
 impl Simulation {
     fn foot_neighbor_position(substrate: &ObjectSubstrate, id: u64) -> Option<(i16, i16)> {
@@ -82,42 +46,55 @@ impl Simulation {
             grid.adjust_foot_neighbor_source(resolved_terrain.as_ref(), cell, add);
         }
     }
+}
 
-    fn foot_neighbor_high_flight(&self, id: u64, rules: &crate::rules::ruleset::RuleSet) -> bool {
-        self.substrate.entities.get(id).is_some_and(|entity| {
-            crate::sim::movement::air_movement::is_high_flying(
-                entity,
-                self.resolved_terrain.as_ref(),
-                Some((rules, &self.interner)),
-            )
-        })
+fn foot_neighbor_high_flight(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+    rules: &crate::rules::ruleset::RuleSet,
+) -> bool {
+    entities.get(id).is_some_and(|entity| {
+        crate::sim::movement::air_movement::is_high_flying(entity, terrain, Some((rules, interner)))
+    })
+}
+
+/// Foot Unlimbo4D7248..4D72BF increments before the high-flight query;
+/// high flight leaves the prior (constructor-zero) source unchanged. Return
+/// that same native +54 result for the following AirTracker admission.
+pub(crate) fn foot_neighbors_after_unlimbo(
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    resolved_terrain: &Option<ResolvedTerrainGrid>,
+    overlay_grid: &mut Option<OverlayGrid>,
+    id: u64,
+    rules: &crate::rules::ruleset::RuleSet,
+) -> bool {
+    let Some(cell) = Simulation::foot_neighbor_position(&*substrate, id) else {
+        return false;
+    };
+    Simulation::adjust_foot_neighbors(resolved_terrain, &mut *overlay_grid, cell, true);
+    let high_flight = foot_neighbor_high_flight(
+        &substrate.entities,
+        interner,
+        resolved_terrain.as_ref(),
+        id,
+        rules,
+    );
+    if !high_flight {
+        substrate
+            .entities
+            .get_mut(id)
+            .unwrap()
+            .navigation
+            .neighbor_state_mut()
+            .cell = cell;
     }
+    high_flight
+}
 
-    /// Foot Unlimbo4D7248..4D72BF increments before the high-flight query;
-    /// high flight leaves the prior (constructor-zero) source unchanged. Return
-    /// that same native +54 result for the following AirTracker admission.
-    pub(crate) fn foot_neighbors_after_unlimbo(
-        &mut self,
-        id: u64,
-        rules: &crate::rules::ruleset::RuleSet,
-    ) -> bool {
-        let Some(cell) = Self::foot_neighbor_position(&self.substrate, id) else {
-            return false;
-        };
-        Self::adjust_foot_neighbors(&self.resolved_terrain, &mut self.overlay_grid, cell, true);
-        let high_flight = self.foot_neighbor_high_flight(id, rules);
-        if !high_flight {
-            self.substrate
-                .entities
-                .get_mut(id)
-                .unwrap()
-                .navigation
-                .neighbor_state_mut()
-                .cell = cell;
-        }
-        high_flight
-    }
-
+impl Simulation {
     /// Foot PerCell(reason2)4D8627..4D8757 skips the WHOLE migration on zero.
     /// Call only at native PerCell boundaries, never on every coordinate change.
     pub(crate) fn foot_neighbors_at_per_cell(
@@ -172,26 +149,30 @@ impl Simulation {
             );
         }
     }
+}
 
-    /// Foot ChangeOwner4DBF37..4DBF53 replaces the source without counters.
-    pub(crate) fn foot_neighbors_after_owner_change(
-        &mut self,
-        id: u64,
-        rules: &crate::rules::ruleset::RuleSet,
-    ) {
-        if let Some(cell) = Self::foot_neighbor_position(&self.substrate, id)
-            && !self.foot_neighbor_high_flight(id, rules)
-        {
-            self.substrate
-                .entities
-                .get_mut(id)
-                .unwrap()
-                .navigation
-                .neighbor_state_mut()
-                .cell = cell;
-        }
+/// Foot ChangeOwner4DBF37..4DBF53 replaces the source without counters.
+pub(crate) fn foot_neighbors_after_owner_change(
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+    rules: &crate::rules::ruleset::RuleSet,
+) {
+    if let Some(cell) = Simulation::foot_neighbor_position(&*substrate, id)
+        && !foot_neighbor_high_flight(&substrate.entities, interner, terrain, id, rules)
+    {
+        substrate
+            .entities
+            .get_mut(id)
+            .unwrap()
+            .navigation
+            .neighbor_state_mut()
+            .cell = cell;
     }
+}
 
+impl Simulation {
     /// Ares survivor placement10044762/100447F3 stores retained Cell+24
     /// directly, without a neighbor-count increment/decrement.
     pub(crate) fn foot_neighbors_store_retained_cell(
@@ -264,7 +245,7 @@ mod tests {
 
     fn fixture(width: u16, seed: u8) -> Simulation {
         let mut sim = Simulation::with_seed(31);
-        *sim.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(
+        sim.map.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(
             width,
             width,
             (0..width)
@@ -273,9 +254,10 @@ mod tests {
         ));
         let mut grid = OverlayGrid::new(width, width);
         grid.seed_neighbor_counts_for_tests(seed);
-        *sim.overlay_grid = Some(grid);
+        sim.map.overlay_grid = Some(grid);
         for _ in 0..seed {
-            sim.resolved_terrain
+            sim.map
+                .resolved_terrain
                 .as_ref()
                 .unwrap()
                 .shared_cell_dummy()
@@ -285,6 +267,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow; CI runs it"]
     fn native_foot_counter_history_slices() {
         let rows: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
             "tools/spatial_oracle/foot_neighbors.json",
@@ -345,7 +328,11 @@ mod tests {
             });
             match input["operation"].as_str().unwrap() {
                 "unlimbo" => {
-                    sim.foot_neighbors_after_unlimbo(
+                    foot_neighbors_after_unlimbo(
+                        &mut sim.substrate,
+                        &sim.interner,
+                        &sim.map.resolved_terrain,
+                        &mut sim.map.overlay_grid,
                         1,
                         rules
                             .as_ref()
@@ -354,17 +341,20 @@ mod tests {
                 }
                 "per_cell" => Simulation::foot_neighbors_at_per_cell(
                     &mut sim.substrate,
-                    &sim.resolved_terrain,
-                    &mut sim.overlay_grid,
+                    &sim.map.resolved_terrain,
+                    &mut sim.map.overlay_grid,
                     1,
                 ),
                 "limbo" => Simulation::foot_neighbors_before_limbo(
                     &sim.substrate,
-                    &sim.resolved_terrain,
-                    &mut sim.overlay_grid,
+                    &sim.map.resolved_terrain,
+                    &mut sim.map.overlay_grid,
                     1,
                 ),
-                "owner_change" => sim.foot_neighbors_after_owner_change(
+                "owner_change" => foot_neighbors_after_owner_change(
+                    &mut sim.substrate,
+                    &sim.interner,
+                    sim.map.resolved_terrain.as_ref(),
                     1,
                     rules
                         .as_ref()
@@ -386,6 +376,7 @@ mod tests {
                 "{input}"
             );
             let changed: Vec<_> = sim
+                .map
                 .overlay_grid
                 .as_ref()
                 .unwrap()
@@ -398,7 +389,8 @@ mod tests {
             assert_eq!(serde_json::json!(changed), row["changed"], "{input}");
             assert_eq!(
                 u64::from(
-                    sim.resolved_terrain
+                    sim.map
+                        .resolved_terrain
                         .as_ref()
                         .unwrap()
                         .shared_cell_dummy()
@@ -417,7 +409,10 @@ mod tests {
         entity.set_type_ref_for_test(sim.intern("MTNK"));
         entity.set_owner_for_test(sim.intern("Americans"));
         sim.substrate.entities.insert(entity);
-        sim.set_next_stable_object_id_for_test(2);
+        crate::sim::world::set_next_stable_object_id_for_test(
+            &mut sim.substrate.next_stable_object_id,
+            2,
+        );
         sim.reveal(1);
         assert_eq!(
             sim.substrate
@@ -430,6 +425,7 @@ mod tests {
             (3, 3)
         );
         let before = sim
+            .map
             .overlay_grid
             .as_ref()
             .unwrap()
@@ -438,7 +434,8 @@ mod tests {
         assert_eq!(before.iter().map(|v| u32::from(*v)).sum::<u32>(), 8);
         sim.reveal(1);
         assert_eq!(
-            sim.overlay_grid
+            sim.map
+                .overlay_grid
                 .as_ref()
                 .unwrap()
                 .retained_neighbor_counts(),
@@ -467,6 +464,7 @@ mod tests {
         );
         assert_eq!(
             restored
+                .map
                 .overlay_grid
                 .as_ref()
                 .unwrap()
@@ -475,6 +473,7 @@ mod tests {
         );
         assert_eq!(
             restored
+                .map
                 .overlay_grid
                 .as_ref()
                 .unwrap()
@@ -503,10 +502,11 @@ mod tests {
             .navigation
             .neighbor_state_mut()
             .cell = (3, 3);
-        *restored.resolved_terrain = (*sim.resolved_terrain).clone();
+        restored.map.resolved_terrain = sim.map.resolved_terrain.clone();
         restored.techno_limbo(1);
         assert!(
             restored
+                .map
                 .overlay_grid
                 .as_ref()
                 .unwrap()
@@ -517,6 +517,7 @@ mod tests {
         restored.techno_limbo(1);
         assert!(
             restored
+                .map
                 .overlay_grid
                 .as_ref()
                 .unwrap()
@@ -562,17 +563,19 @@ mod tests {
             );
             sim.substrate.entities.insert(entity);
             let seed = row["input"]["neighbor_seed"].as_u64().unwrap_or(0) as u8;
-            sim.overlay_grid
+            sim.map
+                .overlay_grid
                 .as_mut()
                 .unwrap()
                 .seed_neighbor_counts_for_tests(seed);
             Simulation::foot_neighbors_after_fly_landing(
                 &mut sim.substrate,
-                &sim.resolved_terrain,
-                &mut sim.overlay_grid,
+                &sim.map.resolved_terrain,
+                &mut sim.map.overlay_grid,
                 1,
             );
             let plane = sim
+                .map
                 .overlay_grid
                 .as_ref()
                 .unwrap()
@@ -608,7 +611,7 @@ mod tests {
             journal.since(4096).unwrap().collect::<Vec<_>>(),
             vec![(4096, 1)]
         );
-        journal.revision = u64::MAX;
+        journal.set_revision_for_test(u64::MAX);
         assert!(!journal.record(3, false));
         assert!(journal.since(u64::MAX).is_none());
         assert_eq!(
