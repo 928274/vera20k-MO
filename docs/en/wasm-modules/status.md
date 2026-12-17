@@ -47,7 +47,7 @@ content as work lands; do not append a diary.
 | House orders: `order` checks and queues per module slot; `take_due_orders` turns them into player commands | `src/sim/ext_modules/orders.rs`; executed by `Simulation::run_ext_module_orders` (`src/sim/world/command_schedule.rs`) from `run_network_command_tail` in `master_frame.rs` |
 | Cell and global properties, `find` over cells | `src/sim/ext_modules/cells.rs` |
 | House domain claims (RFC 6i): `ControlDomains`, the claim store, "mod AI" seats, `Simulation::module_claims` that the native AI asks | `src/sim/ext_state/claims.rs` (gates listed in its module doc); seats from `SkirmishLaunchSession::mod_ai_slots` in `initialize_skirmish_launch_houses`; tests `ext_modules_claim_tests.rs` |
-| Bot seats (RFC 6j): `ModuleSource::Bot(seat)`, the bot's permissions (`Host::set`, `order`, `trigger_create`, `order_mission`), `SeatHouse`, a stopped bot keeping its claims | `src/sim/ext_modules/mod.rs`; seats in the claim store (`HouseClaim::bot_seat`, `seat_bot_houses`) in `src/sim/ext_state/claims.rs`, called from `initialize_skirmish_launch_houses`; files and digests `src/skirmish_launch/bot_files.rs`, read by `PreparedExtModules::add_launch_bots`; launch `SkirmishLaunchSession::bot_seats` (`src/skirmish_launch/mod.rs`); spawn.ini `[HouseBots]` in `src/app/frontend/cncnet_spawn.rs`; Skirmish `SkirmishAiRowType::Bot` and `BotChoices` (`src/ui/skirmish_shell/state`); tests `src/sim_in_headless/ext_modules/ext_modules_bot_tests.rs` |
+| Bot seats (RFC 6j): `ModuleSource::Bot(seat)`, the bot's permissions (`Host::set`, `order`, `trigger_create`, `order_mission`), `SeatHouse`, a stopped bot keeping its claims | `src/sim/ext_modules/mod.rs`; seats in the claim store (`HouseClaim::bot_seat`, `seat_bot_houses`) in `src/sim/ext_state/claims.rs`, called from `initialize_skirmish_launch_houses`; files and digests `src/skirmish_launch/bot_files.rs`, read by `PreparedExtModules::add_launch_bots`; launch `SkirmishLaunchSession::bot_seats` (`src/skirmish_launch/mod.rs`); spawn.ini `[HouseBots]` in `src/app/frontend/cncnet_spawn.rs`; Skirmish `SkirmishAiRowType::Bot` and `BotChoices` (`src/ui/skirmish_shell/state`); tests `src/headless_scenario/ext_module_tests/ext_modules_bot_tests.rs` |
 | Superweapon references, properties and `find` over superweapons | `src/sim/ext_modules/supers.rs` |
 | 6i reads: `Visible` (`Simulation::object_seen_by`, `techno_ai/common_body.rs`), `Engage` (`Simulation::engage_check`, `techno_ai/target_scan.rs`), factories (`FactoryRegistry::owner_view`, `production/factory.rs`); tests | `src/sim/ext_modules/props.rs`; `ext_modules_drive_tests.rs` |
 | Rules stage: `[VeraWasm]` policy, `VeraMinVersion`, `PreparedExtModules` (the `ExtRulesHook`), `RulesHost` for `vera_init`/`on_rules`, `rules_get`/`rules_set` | `src/sim/ext_modules/rules.rs`; hook trait `ExtRulesHook` and the extra pass in `src/rules/native_processing.rs`; entry `NativeRulesProcessOwner::load_scenario_with_ext_rules` (`process_owner.rs`) |
@@ -102,7 +102,7 @@ module (merge timers into one function).
 - Fast client: `python3 -m tools.cargo_run -- build --profile fast -p vera20k --bin
   vera20k --bin asset`, with `CARGO_TARGET_DIR` set to a build directory of your
   choice; the binaries land in `owned-worktrees/<sha256(worktree path)[:16]>/fast/`. Put a
-  `config.toml` beside them (`[paths] ra2_dir = "<retail install>"`), or the client
+  `VERA.INI` beside them (`[Paths] GameDir = "<retail install>"`), or the client
   finds no `ra2md.mix` and the mod fails to start. `cargo_run`'s cache retention
   deletes the namespaces of removed worktrees, binaries included.
 - Mods go in the user data folder (`~/Library/Application Support/VERA20k/Mods/<Name>/`
@@ -580,12 +580,15 @@ Items 1 and 2 of the control-point plan:
 - References: object = entity `stable_id`; house = bit 47 over the house index (the RFC
   wants houses on the shared creation counter); superweapon = bit 46 over
   `(house index << 16) | [SuperWeaponTypes] index` (same reason; documented at
-  `SUPER_REF_BIT`); type `(1<<48)|(kind<<32)|id`;
+  `SUPER_REF_BIT`); trigger/modifier = bit 45 over `(frame << 16) | n`
+  (`MODULE_HANDLE_BIT`, RFC 0001 0.5.1, kept off the object serial counter so passive
+  watches do not renumber later objects); type `(1<<48)|(kind<<32)|id`;
   cell `(2<<48)|(x<<16)|y`; global `4<<48`.
 - `Command` numbers (appendix 8.3) 0..25 as the SDK's `Command` lists them; the
   `Order` layout is a 24-byte header (kind, count, target, value) and the unit handles.
-- Modifier and trigger handles: serials from the objects' shared creation counter
-  (`allocate_stable_id`), as the RFC asks.
+- Modifier and trigger handles: kind-0 handles from the module handle band
+  (`MODULE_HANDLE_BIT`, `Simulation::allocate_module_handle`), never from the objects'
+  shared creation counter.
 - Variable IDs: 1000 on, mod module's declarations then the map's, in declaration order.
 
 ## Cost without modules (2026-11-24)

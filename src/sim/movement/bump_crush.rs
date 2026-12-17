@@ -50,10 +50,15 @@ pub(crate) fn build_blocker_neighbor_counts_with_overlays(
         overlay_grid,
     );
     let retained_foot = overlay_grid.is_some();
-    for entity in entities.values() {
-        if let Some(source) =
-            blocker_plane_source(entity, resolved_terrain, interner, rules, retained_foot)
-        {
+    for (entity, status) in entities.values_with_status() {
+        if let Some(source) = blocker_plane_source(
+            entity,
+            status,
+            resolved_terrain,
+            interner,
+            rules,
+            retained_foot,
+        ) {
             source.add_to(&mut counts);
         }
     }
@@ -152,6 +157,7 @@ impl BlockerPlaneSource {
 /// (`0x00440CD9..0x00440CEA`), which `BuildingClass::Limbo` undoes (`0x00445D11..0x00445D22`).
 pub(crate) fn blocker_plane_source(
     entity: &GameEntity,
+    status: crate::sim::entity_store::HotStatus,
     terrain: Option<&ResolvedTerrainGrid>,
     interner: &crate::sim::intern::StringInterner,
     rules: &crate::rules::ruleset::RuleSet,
@@ -163,11 +169,11 @@ pub(crate) fn blocker_plane_source(
     // An object on the SHP death sequence adds nothing. An infantry corpse
     // stays Marked (`+0x74`) until its UnInit's Limbo, as the retained Foot
     // counters follow Mark and Limbo, and keeps blocking.
-    if entity.death.is_dying() || !entity.lifecycle.cell_marked() {
+    if status.is_dying() || !status.cell_marked() {
         return None;
     }
     if entity.passenger_role().is_inside_transport()
-        || crate::sim::occupancy::cell_list_layer_for_entity(entity, terrain).is_none()
+        || crate::sim::occupancy::cell_list_layer_for_entity(entity, status, terrain).is_none()
     {
         return None;
     }
@@ -196,12 +202,12 @@ fn ground_gate_is_open(
 ) -> bool {
     occupancy
         .first_building_on_layer(cell.0, cell.1, MovementLayer::Ground)
-        .and_then(|id| entities.get(id))
-        .is_some_and(|building| {
+        .and_then(|id| entities.get_with_hot(id))
+        .is_some_and(|(building, hot)| {
             interner
                 .object_type(building.type_ref(), rules)
                 .is_some_and(|object| object.gate)
-                && building.is_open_gate()
+                && building.is_open_gate(hot.mission())
         })
 }
 
@@ -385,46 +391,22 @@ impl crate::sim::world::Simulation {
         Self::place_infantry_in_ground_key(interner, scenario_rng, substrate, rules, key, point)
     }
 
-    /// PlaceInfantryInCell with useCellCoords (`0x00481212`) on `cell`, the
-    /// two Approach calls (`0x004D5EC6`, `0x004D60E4`): `request` picks the
-    /// spot as [`Self::place_infantry_in_ground_cell`] does, the spot's XY is
-    /// the cell's own origin (its `vt+0x48` centre, low byte cleared) plus the
-    /// spot's offset, and its Z the ground at `request` (`0x00578080` at
-    /// `0x0048146E`). `None` is the empty coordinate.
-    pub(crate) fn place_infantry_spot_in_cell(
-        interner: &StringInterner,
-        scenario_rng: &mut SimRng,
-        substrate: &ObjectSubstrate,
-        resolved_terrain: &Option<ResolvedTerrainGrid>,
+    /// [`place_infantry_spot_in_cell`] over this world.
+    pub fn place_infantry_spot_in_cell(
+        &mut self,
         rules: &crate::rules::ruleset::RuleSet,
         cell: crate::map::cell_index::NativeCellIdentity,
         request: DriveCoord,
     ) -> Result<Option<DriveCoord>, String> {
-        let terrain = resolved_terrain
-            .as_ref()
-            .ok_or("PlaceInfantryInCell requires map cells")?;
-        let key = crate::sim::occupancy::RawCellKey::from_native(terrain, cell);
-        let Some(slot) = Self::place_infantry_in_ground_key(
-            interner,
-            scenario_rng,
-            substrate,
+        place_infantry_spot_in_cell(
+            &self.interner,
+            &mut self.scenario_rng,
+            &self.substrate,
+            &self.map.resolved_terrain,
             rules,
-            key,
+            cell,
             request,
-        ) else {
-            return Ok(None);
-        };
-        let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(
-            resolved_terrain.as_ref().unwrap(),
-        );
-        let [x, y] = cell_kernel::native_cell_own_xy(cell, &cells);
-        let z = super::ground_pose::query_ground_height(&cells, request)?;
-        Ok(Some(super::walk_head::selected_head(
-            DriveCoord { x, y, z },
-            slot,
-            z,
-            false,
-        )))
+        )
     }
 
     /// [`place_infantry_in_native_cell`] on `key`'s ground plane without
@@ -452,6 +434,48 @@ impl crate::sim::world::Simulation {
             scenario_rng,
         )
     }
+}
+
+/// PlaceInfantryInCell with useCellCoords (`0x00481212`) on `cell`, the
+/// two Approach calls (`0x004D5EC6`, `0x004D60E4`): `request` picks the
+/// spot as [`crate::sim::world::Simulation::place_infantry_in_ground_cell`] does, the spot's XY is
+/// the cell's own origin (its `vt+0x48` centre, low byte cleared) plus the
+/// spot's offset, and its Z the ground at `request` (`0x00578080` at
+/// `0x0048146E`). `None` is the empty coordinate.
+pub(crate) fn place_infantry_spot_in_cell(
+    interner: &StringInterner,
+    scenario_rng: &mut SimRng,
+    substrate: &ObjectSubstrate,
+    resolved_terrain: &Option<ResolvedTerrainGrid>,
+    rules: &crate::rules::ruleset::RuleSet,
+    cell: crate::map::cell_index::NativeCellIdentity,
+    request: DriveCoord,
+) -> Result<Option<DriveCoord>, String> {
+    let terrain = resolved_terrain
+        .as_ref()
+        .ok_or("PlaceInfantryInCell requires map cells")?;
+    let key = crate::sim::occupancy::RawCellKey::from_native(terrain, cell);
+    let Some(slot) = crate::sim::world::Simulation::place_infantry_in_ground_key(
+        interner,
+        scenario_rng,
+        substrate,
+        rules,
+        key,
+        request,
+    ) else {
+        return Ok(None);
+    };
+    let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(
+        resolved_terrain.as_ref().unwrap(),
+    );
+    let [x, y] = cell_kernel::native_cell_own_xy(cell, &cells);
+    let z = super::ground_pose::query_ground_height(&cells, request)?;
+    Ok(Some(super::walk_head::selected_head(
+        DriveCoord { x, y, z },
+        slot,
+        z,
+        false,
+    )))
 }
 
 // ---------------------------------------------------------------------------

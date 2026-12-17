@@ -21,7 +21,7 @@ use crate::sim::pathfinding::zone_map::ZoneGrid;
 use crate::sim::power_system::PowerStates;
 use crate::sim::projectile::ProjectileStore;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::vision::FogState;
@@ -373,9 +373,9 @@ pub(crate) fn deselect_over_player_shroud(
     let (Some(player), Some(terrain)) = (session.current_house(), resolved_terrain) else {
         return;
     };
-    let Some(entity) = entities
-        .get(id)
-        .filter(|entity| entity.seldom.selection.is_selected())
+    let Some((entity, status)) = entities
+        .get_with_status(id)
+        .filter(|(entity, _)| entity.seldom.selection.is_selected())
     else {
         return;
     };
@@ -389,7 +389,11 @@ pub(crate) fn deselect_over_player_shroud(
     ) {
         return;
     }
-    let location = crate::sim::movement::ground_pose::object_location(entity, Some(terrain));
+    let location = crate::sim::movement::ground_pose::object_location(
+        entity,
+        status.on_bridge(),
+        Some(terrain),
+    );
     let cells = crate::map::resolved_terrain::NativeCellQuery::for_local_input(
         terrain,
         session.execution_topology().is_lockstep(),
@@ -1207,11 +1211,12 @@ pub(crate) fn reveal_talk_bubble_actor(
     actor: u64,
     mut context: UninitContext<'_>,
 ) {
-    let Some(entity) = entities.get(actor) else {
+    let Some((entity, status)) = entities.get_with_status(actor) else {
         return;
     };
     let coord = crate::sim::movement::ground_pose::object_get_coords(
         entity,
+        status.on_bridge(),
         context.terrain().or(resolved_terrain.as_ref()),
     );
     let config = sight_reveal_config(
@@ -1255,7 +1260,7 @@ pub(crate) fn reveal_talk_bubble_actor(
                 resolved_terrain,
                 viewer,
                 origin,
-                5,
+                config.area_border_radius(2),
                 context.reborrow(),
             );
         }
@@ -1479,6 +1484,11 @@ pub(crate) fn apply_reveal_map_cell(
         fog.clear_pending_fog(viewer, cell, native_cells.as_ref());
     }
     if projection == vision::MapRevealProjection::FogProtect {
+        // Ares ground units cancel pending regrowth without revealing
+        // a cell that has already gone back under fog.
+        if context.rules().ares() {
+            return;
+        }
         let admitted = {
             let native_cells = context
                 .terrain()
@@ -2504,7 +2514,7 @@ impl Simulation {
     /// represented player's map, in House order. The radar refresh
     /// (`0x00657CE0`) and redraw (`vt+0x38`) are presentation. No RNG draw,
     /// timer write or detach.
-    pub(crate) fn reset_shroud_keeping_counters(&mut self, context: UninitContext<'_>) {
+    pub fn reset_shroud_keeping_counters(&mut self, context: UninitContext<'_>) {
         reset_shroud_keeping_counters(
             self.playfield_bounds(),
             self.playfield_size_height(),
@@ -3615,6 +3625,15 @@ fn transition_house_map(
         )
     };
     fog.store_map_transition(owner, cells, transition);
+    // VERA, Fix Original Gameplay Bugs in a FogOfWar game
+    // (docs/en/original-bug-fixes.md): the bulk stores neither thaw nor
+    // stamp, so the original leaves every building a reveal exposes frozen
+    // and lets none freeze again after a reset.
+    let fixes_fog = session.game_options().fog_of_war && rules.fixes_original_bugs();
+    if fixes_fog && reset {
+        // Before the sight walk below, whose reveals clean the cells in view.
+        fog.stamp_unmapped_objects_fogged(owner);
+    }
     walk_map_sight(
         playfield_bounds,
         playfield_size_height,
@@ -3636,6 +3655,16 @@ fn transition_house_map(
         Some(&[owner]),
         false,
     );
+    if fixes_fog && transition == vision::MapTransition::Reveal {
+        // Reveal577D90 leaves the whole map visible for `owner`, so every
+        // picture its fog froze has to go, and so does every Cell140 object
+        // stamp: `CleanFog` never runs here because the bulk store above
+        // dispatches no occupied-object callbacks. Left in place, the freeze
+        // keeps `IsFogged` refusing ProcessClickCoords (a neutral oil derrick
+        // cannot be captured) and keeps the frozen picture in place of the
+        // live one, which drops its animation slots.
+        fog.thaw_all_fogged_objects(owner);
+    }
     if reset {
         //577B8B/577D72 clear240 AFTER post-admission and nested Tags.
         fog.invalidate_whole_map_reveal_for_owner(owner);
@@ -3824,8 +3853,8 @@ impl Simulation {
     /// sits only on objects whose UnInit native has already run (its Limbo,
     /// or the SHP death sequence that stands for it, [`vision::holds_sight`]),
     /// so they are skipped too.
-    fn in_ally_bracket_walk(entity: &crate::sim::game_entity::GameEntity) -> bool {
-        !entity.lifecycle.in_limbo() && !entity.death.is_dying()
+    fn in_ally_bracket_walk(status: crate::sim::entity_store::HotStatus) -> bool {
+        !status.in_limbo() && !status.is_dying()
     }
 }
 
@@ -3885,17 +3914,19 @@ pub(super) fn refresh_high_flying_sight_before_process(
     effects: &mut FrameEffects<'_>,
 ) {
     let frame = session.binary_frame();
-    let Some(entity) = entities.get(stable_id) else {
+    let Some((slot, entity)) = entities.get_in_hot_slot(stable_id) else {
         return;
     };
-    if entity.death.is_dying()
-        || entity.lifecycle.in_limbo()
+    let status = entities.status_at(slot);
+    if status.is_dying()
+        || status.in_limbo()
         || !matches!(
             entity.category(),
             EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Aircraft
         )
         || !crate::sim::movement::motion_query::is_moving_now(
             entity,
+            entities.body_facing_at(slot),
             crate::sim::movement::SpeedRules::new(rules, interner, &*houses),
             frame,
         )
@@ -3904,6 +3935,7 @@ pub(super) fn refresh_high_flying_sight_before_process(
     }
     let high = crate::sim::movement::air_movement::is_high_flying(
         entity,
+        status,
         resolved_terrain.as_ref(),
         Some((rules, interner)),
     );
@@ -3975,43 +4007,49 @@ pub(super) fn refresh_high_flying_sight_before_process(
         context.reborrow(),
     );
     for viewer in due {
-        let Some(entity) = entities.get(stable_id) else {
+        let Some((entity, status)) = entities.get_with_status(stable_id) else {
             break;
         };
         let terrain = context.terrain().or(resolved_terrain.as_ref());
         let _seat = seat_map_walk(session, &*houses, terrain, viewer);
         // Foot4DA710..4DA77B rereads height, current XYZ and cached260
         // after both sight callbacks, even if UpdateReveal refused sight.
-        let height = crate::sim::movement::air_movement::current_fly_height(entity, terrain);
+        let height = crate::sim::movement::air_movement::current_fly_height(
+            entity,
+            status.on_bridge(),
+            terrain,
+        );
         let radius = fog
             .source_sight(stable_id, viewer)
             .map_or(0, |source| source.radius);
-        let inner = if height == entity.seldom.sight_refresh_timers.last_height(viewer) {
-            radius.wrapping_sub(3)
-        } else {
-            0
-        };
+        let (outer, inner) = vision::moving_sight_border(radius, context.rules().ares());
+        let changed_height = height != entity.seldom.sight_refresh_timers.last_height(viewer);
         let origin = (
             entity.position.rx(),
             entity.position.ry(),
-            crate::sim::movement::ground_pose::object_world_z_leptons(entity, terrain),
+            crate::sim::movement::ground_pose::object_world_z_leptons(
+                entity,
+                status.on_bridge(),
+                terrain,
+            ),
         );
         crate::sim::world::Simulation::refresh_sight_border_range(
             &mut *fog,
             resolved_terrain,
             viewer,
             origin,
-            radius.wrapping_add(3),
-            inner,
+            outer,
+            if changed_height { 0 } else { inner },
             context.reborrow(),
         );
-        let Some(entity) = entities.get(stable_id) else {
+        let Some((entity, status)) = entities.get_with_status(stable_id) else {
             break;
         };
         //4DA784..4DA7AA samples relative height again after the border's
         //canonical cell queries, stores264, then reloads the countdown.
         let height = crate::sim::movement::air_movement::current_fly_height(
             entity,
+            status.on_bridge(),
             context.terrain().or(resolved_terrain.as_ref()),
         );
         let now = session.binary_frame();

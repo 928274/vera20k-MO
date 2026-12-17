@@ -24,8 +24,8 @@
 //!   `0x0070159D`/`0x0070178E`): per-type counters (`+0x5564` units,
 //!   `+0x5578` infantry, `+0x558C` aircraft, `+0x5550` buildings). The
 //!   normal game's defeat gate reads the first three's totals and one building
-//!   type; the AI trigger conditions read one type of any
-//!   (`sim::ai_team_creation`). `DontScore=` skips them, except that a
+//!   type; the AI trigger conditions read one type of any (`ai_team_creation`
+//!   in `vera20k-sim-teams`). `DontScore=` skips them, except that a
 //!   Unit is added without the test (`0x00502CF9`) but removed with it, and
 //!   an infantry survivor flagged `+0x6D9` is not added (`0x00502C3C`) but is
 //!   removed.
@@ -299,6 +299,15 @@ impl TrackingFacts {
     /// `RemoveFromLimboTracking`, `Ext/House/Body.cpp`).
     pub(crate) const fn counts_toward_limbo_tracking(self) -> bool {
         !self.insignificant && !self.dont_score
+    }
+
+    /// Does this structure keep a Short Game player in the match?
+    pub(crate) const fn sustains_base(self, ares: bool) -> bool {
+        if ares {
+            self.keep_alive
+        } else {
+            self.counts_toward_limbo_tracking() && !self.unit_like_building
+        }
     }
 
     /// The retained type admission used by both tracking writers and hashing.
@@ -969,16 +978,34 @@ impl HouseTracking {
         self.force_values
     }
 
-    /// The on-map count of one type of `category` (`0x0049FAE0` on
-    /// `+0x5564`, `+0x5578`, `+0x558C` or `+0x5550`).
-    pub fn active_count(&self, category: EntityCategory, type_id: InternedId) -> i32 {
-        let counts = match category {
+    fn active_type_map(&self, category: EntityCategory) -> &BTreeMap<InternedId, i32> {
+        match category {
             EntityCategory::Unit => &self.active_unit_types,
             EntityCategory::Infantry => &self.active_infantry_types,
             EntityCategory::Aircraft => &self.active_aircraft_types,
             EntityCategory::Structure => &self.active_building_types,
-        };
-        counts.get(&type_id).copied().unwrap_or(0)
+        }
+    }
+
+    /// The on-map count of one type of `category` (`0x0049FAE0` on
+    /// `+0x5564`, `+0x5578`, `+0x558C` or `+0x5550`).
+    pub fn active_count(&self, category: EntityCategory, type_id: InternedId) -> i32 {
+        self.active_type_map(category)
+            .get(&type_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Iterate the retained on-map type counters for `category`. These are the
+    /// same counters `HouseClass::CountOwnedAndPresent` reads, including the
+    /// native DontScore exclusions applied by Add/Remove_Tracking.
+    pub(crate) fn active_type_counts(
+        &self,
+        category: EntityCategory,
+    ) -> impl Iterator<Item = (InternedId, i32)> + '_ {
+        self.active_type_map(category)
+            .iter()
+            .map(|(&type_id, &count)| (type_id, count))
     }
 
     /// The sum of the four on-map counters' totals (`CounterClass+0x10` of
@@ -1330,7 +1357,7 @@ impl HouseTracking {
     }
 
     /// Set one type's on-map count (`+0x5550..`).
-    pub(crate) fn set_active_for_test(
+    pub fn set_active_for_test(
         &mut self,
         category: EntityCategory,
         type_id: InternedId,
@@ -1375,3 +1402,11 @@ mod storage_capacity_tests;
 #[cfg(all(test, tests_sim_h_o))]
 #[path = "ares_house_survival_tests.rs"]
 mod ares_survival_tests;
+
+#[cfg(any(test, feature = "test-support"))]
+impl HouseTracking {
+    /// [`Self::owned_count`] for a fixture's assertion.
+    pub fn owned_count_for_test(&self, category: EntityCategory, type_id: InternedId) -> i32 {
+        self.owned_count(category, type_id)
+    }
+}

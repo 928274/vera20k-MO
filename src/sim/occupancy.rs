@@ -11,6 +11,9 @@
 //! - Part of sim/ — depends on sim/movement/locomotor (MovementLayer).
 //! - sim/ NEVER depends on render/, ui/, audio/, net/.
 
+#[path = "occupancy_scan.rs"]
+mod scan;
+
 use std::collections::BTreeSet;
 
 use crate::map::entities::EntityCategory;
@@ -179,11 +182,12 @@ pub(crate) fn air_spatial_query_bucket_order(
 /// [`entity_layer`]: crate::sim::world::entity_layer
 pub(crate) fn cell_list_layer_for_entity(
     entity: &GameEntity,
+    status: crate::sim::entity_store::HotStatus,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
 ) -> Option<MovementLayer> {
-    (crate::sim::world::entity_layer(entity, terrain, None)
+    (crate::sim::world::entity_layer(entity, status, terrain, None)
         == crate::sim::world::display_layers::DisplayLayer::GROUND)
-        .then_some(if entity.on_bridge() {
+        .then_some(if status.on_bridge() {
             MovementLayer::Bridge
         } else {
             MovementLayer::Ground
@@ -376,13 +380,18 @@ impl PartialEq for RawCellOccupationGrid {
 impl Eq for RawCellOccupationGrid {}
 
 impl RawCellOccupationGrid {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_for_test() -> Self {
+        Self::new()
+    }
+
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Monotonic counter bumped on every raw occupation mutation.
     #[inline]
-    pub(crate) const fn writes(&self) -> u64 {
+    pub const fn writes(&self) -> u64 {
         self.writes
     }
 
@@ -419,6 +428,15 @@ impl RawCellOccupationGrid {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn occupant_at_for_test(
+        &self,
+        key: RawCellKey,
+        layer: MovementLayer,
+    ) -> (u8, Option<InternedId>) {
+        self.occupant_at(key, layer)
+    }
+
     /// The receiver's raw byte on `layer` and the infantry owner retained
     /// beside it, from one lookup.
     pub(crate) fn occupant_at(
@@ -443,7 +461,7 @@ impl RawCellOccupationGrid {
     /// particular, a later missing lookup does not allocate a cell. `owner` is
     /// the object's vtable `+0x38` answer: an infantryman's house, `None` (-1)
     /// for an anim (`0x00410490`).
-    pub(crate) fn write_occupant(
+    pub fn write_occupant(
         &mut self,
         key: RawCellKey,
         layer: MovementLayer,
@@ -498,7 +516,7 @@ impl RawCellOccupationGrid {
         *self.dummy_mut() = RawCellOccupation::default();
     }
 
-    pub(crate) fn dummy_for_hash(
+    pub fn dummy_for_hash(
         &self,
     ) -> Option<(u8, u8, Option<InternedId>, Option<InternedId>)> {
         (self.dummy != RawCellOccupation::default()).then_some((
@@ -569,7 +587,7 @@ impl RawCellOccupationGrid {
     /// changes, matching native's retained House index. Repair CanEnter uses
     /// this raw slot even when no infantry object remains in the selected list.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn mark_ground_infantry(&mut self, rx: u16, ry: u16, mask: u8, owner: InternedId) {
+    pub fn mark_ground_infantry_for_test(&mut self, rx: u16, ry: u16, mask: u8, owner: InternedId) {
         let key = RawCellKey::Real(rx, ry);
         self.write_occupant(key, MovementLayer::Ground, mask, Some(owner), true);
     }
@@ -613,7 +631,7 @@ impl RawCellOccupationGrid {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn mark_deck_infantry(&mut self, rx: u16, ry: u16, mask: u8, owner: InternedId) {
+    pub fn mark_deck_infantry_for_test(&mut self, rx: u16, ry: u16, mask: u8, owner: InternedId) {
         let key = RawCellKey::Real(rx, ry);
         self.write_occupant(key, MovementLayer::Bridge, mask, Some(owner), true);
     }
@@ -672,7 +690,22 @@ impl HiddenOccupationGrid {
         self.cells.get(&(rx, ry)).copied().unwrap_or(0)
     }
 
-    /// Apply the post-object-list enter contribution for one building.
+    /// A positive hidden count hides objects unless a ground building stands
+    /// on the cell and accounts for its only contribution. Only a count of
+    /// one needs the ground occupancy lookup.
+    pub(crate) fn cell_hides_objects(&self, occupancy: &OccupancyGrid, rx: u16, ry: u16) -> bool {
+        match self.count(rx, ry) {
+            0 => false,
+            1 => occupancy
+                .first_building_on_layer(rx, ry, MovementLayer::Ground)
+                .is_none(),
+            _ => true,
+        }
+    }
+
+    /// Apply the building's contribution. Return every cell we visited,
+    /// including any explicit additions or removals, so the caller can
+    /// invalidate the sleep decisions that read those cells.
     /// `ares` is the caller's `rules.ares_form()`, for the guarded decrement.
     pub(crate) fn enter_building(
         &mut self,
@@ -681,27 +714,31 @@ impl HiddenOccupationGrid {
         profile: crate::rules::object_type::BuildingHiddenOccupancyProfile,
         map_size: Option<(u16, u16)>,
         ares: bool,
-    ) -> bool {
+    ) -> Option<BTreeSet<(u16, u16)>> {
         if !profile.can_hide_things {
-            return false;
+            return None;
         }
 
-        for cell in hidden_diagonal_cells(origin, foundation, profile.occupy_height, map_size) {
+        let mut affected =
+            hidden_diagonal_cells(origin, foundation, profile.occupy_height, map_size);
+        for &cell in &affected {
             self.increment(cell);
         }
         for slot in 0..crate::rules::object_type::HIDDEN_OCCUPY_SLOT_COUNT {
             if let Some(offset) = profile.add_occupy[slot]
                 && let Some(cell) = hidden_offset_cell(origin, offset, map_size)
             {
+                affected.insert(cell);
                 self.increment(cell);
             }
             if let Some(offset) = profile.remove_occupy[slot]
                 && let Some(cell) = hidden_offset_cell(origin, offset, map_size)
             {
+                affected.insert(cell);
                 self.decrement_guarded(cell, ares);
             }
         }
-        true
+        Some(affected)
     }
 
     /// Reverse the post-object-list contribution for one building. RemoveOccupy
@@ -714,20 +751,23 @@ impl HiddenOccupationGrid {
         profile: crate::rules::object_type::BuildingHiddenOccupancyProfile,
         map_size: Option<(u16, u16)>,
         ares: bool,
-    ) -> bool {
+    ) -> Option<BTreeSet<(u16, u16)>> {
         if !profile.can_hide_things {
-            return false;
+            return None;
         }
 
-        for cell in hidden_diagonal_cells(origin, foundation, profile.occupy_height, map_size) {
+        let mut affected =
+            hidden_diagonal_cells(origin, foundation, profile.occupy_height, map_size);
+        for &cell in &affected {
             self.decrement_guarded(cell, ares);
         }
         for offset in profile.add_occupy.into_iter().flatten() {
             if let Some(cell) = hidden_offset_cell(origin, offset, map_size) {
+                affected.insert(cell);
                 self.decrement_guarded(cell, ares);
             }
         }
-        true
+        Some(affected)
     }
 
     fn increment(&mut self, cell: (u16, u16)) {
@@ -1185,6 +1225,8 @@ impl CellOccupancy {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct OccupancyGrid {
     cells: CellMap<CellOccupancy>,
+    #[serde(skip)]
+    targets: scan::TargetGrid,
     /// VERA-only: the emptied list of a cell an object last left, kept for
     /// the next vacant cell an object enters, so a cell crossing and a
     /// blocked mover's lift and put-back free and allocate nothing. Always
@@ -1318,6 +1360,7 @@ impl OccupancyGrid {
             }
         }
         self.entry_dirty.mark_all();
+        self.targets = scan::TargetGrid::default();
         self.synced_layout = Some(entities.slot_layout_version());
         self.has_unresolved_slots = false;
         Ok(())
@@ -1365,20 +1408,21 @@ impl OccupancyGrid {
     #[cfg(test)]
     pub fn rebuild(entities: &crate::sim::entity_store::EntityStore) -> Self {
         let mut grid = Self::new();
-        let mut ordered: Vec<&GameEntity> = entities.values().collect();
-        ordered.sort_by_key(|entity| entity.stable_id());
-        for entity in ordered {
+        let mut ordered: Vec<(&GameEntity, crate::sim::entity_store::HotStatus)> =
+            entities.values_with_status().collect();
+        ordered.sort_by_key(|(entity, _)| entity.stable_id());
+        for (entity, status) in ordered {
             // Global storage, native-alive, limbo, and cell-list membership are
             // independent facts. Only an object whose Mark transaction succeeded
             // participates in this rebuilt cache.
-            if !entity.lifecycle.cell_marked() {
+            if !status.cell_marked() {
                 continue;
             }
             // Entities inside transports don't occupy cells.
             if entity.passenger_role().is_inside_transport() {
                 continue;
             }
-            let Some(layer) = cell_list_layer_for_entity(entity, None) else {
+            let Some(layer) = cell_list_layer_for_entity(entity, status, None) else {
                 continue;
             };
             let sid = entity.stable_id();
@@ -1434,6 +1478,7 @@ impl OccupancyGrid {
     pub fn new() -> Self {
         Self {
             cells: CellMap::new(),
+            targets: scan::TargetGrid::default(),
             spare_list: Vec::new(),
             building_entries: 0,
             building_changes: 0,
@@ -1540,6 +1585,7 @@ impl OccupancyGrid {
     ) {
         self.bump_generation();
         self.entry_dirty.note(rx, ry);
+        self.targets.note(rx, ry);
         let is_building = insertion == CellListInsertion::AppendBuilding;
         if is_building {
             self.building_entries = self.building_entries.wrapping_add(1);
@@ -1568,6 +1614,7 @@ impl OccupancyGrid {
     pub fn remove(&mut self, rx: u16, ry: u16, entity_id: u64) {
         self.bump_generation();
         self.entry_dirty.note(rx, ry);
+        self.targets.note(rx, ry);
         let spare = &mut self.spare_list;
         let mut removed_building = false;
         if let Some(occ) = self.cells.get_mut(&(rx, ry)) {
@@ -1605,6 +1652,7 @@ impl OccupancyGrid {
     pub fn remove_on_layer(&mut self, rx: u16, ry: u16, entity_id: u64, layer: MovementLayer) {
         self.bump_generation();
         self.entry_dirty.note(rx, ry);
+        self.targets.note(rx, ry);
         let spare = &mut self.spare_list;
         let mut removed_building = false;
         if let Some(occ) = self.cells.get_mut(&(rx, ry)) {
@@ -1810,12 +1858,14 @@ impl OccupancyGrid {
             building_entries: _,
             building_changes: _,
             generation,
+            targets: _,
             entry_dirty: _,
             synced_layout: _,
             has_unresolved_slots: _,
         } = self;
         cells.sync_into(&mut mirror.cells);
         mirror.generation = *generation;
+        mirror.targets = scan::TargetGrid::default();
         mirror.entry_dirty.mark_all();
         mirror.synced_layout = None;
         mirror.has_unresolved_slots = true;
@@ -1860,9 +1910,9 @@ mod tests {
     #[test]
     fn infantry_owner_indices_follow_selected_plane_and_functional_bits() {
         let mut grid = RawCellOccupationGrid::new();
-        grid.mark_ground_infantry(7, 9, 1 << 2, InternedId::from_index(41));
-        grid.mark_ground_infantry(7, 9, 1 << 3, InternedId::from_index(42));
-        grid.mark_deck_infantry(7, 9, 1 << 4, InternedId::from_index(99));
+        grid.mark_ground_infantry_for_test(7, 9, 1 << 2, InternedId::from_index(41));
+        grid.mark_ground_infantry_for_test(7, 9, 1 << 3, InternedId::from_index(42));
+        grid.mark_deck_infantry_for_test(7, 9, 1 << 4, InternedId::from_index(99));
 
         assert_eq!(grid.ground_bits(7, 9) & 0x1C, 0x0C);
         assert_eq!(
@@ -2195,5 +2245,16 @@ mod tests {
             grid.get(2000, 5).unwrap().as_slice()[0].slot,
             store.slot_of(999)
         );
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl OccupancyGrid {
+    /// [`Self::validate_memberships`] for a fixture's closing check.
+    pub fn validate_memberships_for_test(
+        &self,
+        entities: &crate::sim::entity_store::EntityStore,
+    ) -> Result<(), String> {
+        self.validate_memberships(entities)
     }
 }

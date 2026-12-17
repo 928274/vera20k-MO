@@ -53,17 +53,17 @@ mod lookup;
 pub mod sections;
 pub mod sound_names;
 
-pub use general::GeneralRules;
+pub use general::DEFAULT_MISSING_CAMEO;
 // MO `[AI]` base-plan categories and tail rules; upstream v0.4.8 dropped the
 // re-export but the types are still authored in `general.rs`.
 pub use general::{AI_BUILD_CATEGORIES, AI_BUILD_CATEGORY_COUNT, AiBaseSizeRules, AiBuildCategory};
+pub use general::GeneralRules;
+pub(crate) use general::default_missing_cameo;
 pub use general::{
     DEFAULT_AMBIENT_CHANGE_RATE, DEFAULT_AMBIENT_CHANGE_STEP, DEFAULT_MAXIMUM_CHEER_RATE,
     DEFAULT_SURVIVOR_DIVISORS, ambient_change_terms, default_fog_rate, default_shroud_rate,
     read_cliff_back_impassability,
 };
-#[cfg(feature = "phobos")]
-pub use general::{DEFAULT_MISSING_CAMEO, default_missing_cameo};
 pub use sections::{
     BridgeRules, DetailRules, DifficultyRules, ElevationModel, GarrisonRules, GeneralBuildingTypes,
     ParadropList, PrismSupportRules, ProductionRules, RadiationRules,
@@ -122,6 +122,10 @@ pub struct CountryRules {
     pub attach_effect_recreation_delays: Vec<i32>,
     /// `AttachEffect.AttachOnOwnerChange`; `None` inherits `[General]`.
     pub attach_effect_attach_on_owner_change: Option<bool>,
+    /// Phobos `HouseTypeExt::DisguiseBlinkingVisibility`: `None` inherits
+    /// `[General] DisguiseBlinkingVisibility`; `Some(AffectedHouse::NONE)`
+    /// is an explicit `none` audience. Read only through the Phobos switch.
+    pub disguise_blinking_visibility: Option<crate::rules::phobos_shields::AffectedHouse>,
     /// HouseType+148: ReadDouble511D0B -> FSTP float511D10, default1.0.
     /// Both base and purifier deposits read these exact retained float bits.
     pub income_mult: NativeF32Bits,
@@ -275,6 +279,7 @@ impl Default for CountryRules {
             attach_effect_initial_delays: Vec::new(),
             attach_effect_recreation_delays: Vec::new(),
             attach_effect_attach_on_owner_change: None,
+            disguise_blinking_visibility: None,
             income_mult: NativeF32Bits::ONE,
             armor_infantry_mult: 1.0,
             armor_units_mult: 1.0,
@@ -347,6 +352,23 @@ impl CountryRules {
                 section.read_phobos_nullable_bool(
                     "AttachEffect.AttachOnOwnerChange",
                     Self::default().attach_effect_attach_on_owner_change,
+                )
+            }),
+            // Phobos `HouseTypeExt::DisguiseBlinkingVisibility` is
+            // `Nullable<AffectedHouse>` read with allowNone=true: `<default>`
+            // clears it, while `none` is an explicit AffectedHouse::NONE.
+            disguise_blinking_visibility: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_string_with(
+                    "DisguiseBlinkingVisibility",
+                    0x40,
+                    None,
+                    |current, raw| {
+                        if raw.eq_ignore_ascii_case("<default>") {
+                            None
+                        } else {
+                            crate::rules::phobos_shields::AffectedHouse::parse(raw).or(current)
+                        }
+                    },
                 )
             }),
             // IncomeMult is a raw multiplier (NOT a percent). Round in f64 to avoid f32
@@ -850,6 +872,9 @@ pub struct RuleSet {
     side_extensions: Vec<crate::rules::ares_side_extension::AresSideExtension>,
     /// Uppercase side identity -> source-order index.
     side_indices: HashMap<String, SideIdx>,
+    /// Phobos `[SOME SIDE] Sidebar.WeedsCounter.*`, in `[Sides]` order: the
+    /// offset and single nullable colour of the sidebar weed total.
+    side_weeds_counter: Vec<crate::rules::phobos_weeds_counter::WeedsCounterSideSettings>,
     /// Phobos `[SOMESIDE] Sidebar.GDIPositions=`, in `[Sides]` order.
     /// The first side defaults to GDI positions; all others default to the
     /// NOD table. Unlike SideExt+88 this is read in stock games too.
@@ -865,15 +890,19 @@ pub struct RuleSet {
     /// Phobos `[AudioVisual] FlyNoWobbles=`: the default a TechnoType's own
     /// `FlyNoWobbles` overrides. `None` keeps the retail rule, where
     /// `IsDropship` alone disables the Fly wobble.
-    #[cfg(feature = "phobos")]
     fly_no_wobbles: Option<bool>,
+    /// Phobos `[General] AircraftFiringForceScatter=`: the default an
+    /// AircraftType's `FiringForceScatter` overrides. True keeps retail's
+    /// forced Scatter on the target cell.
+    aircraft_firing_force_scatter: bool,
     /// Phobos `[AudioVisual] ShowPowerPlantEnhancerRange=`: the rules switch
     /// for the placement-time enhancer rings.
     pub power_plant_enhancer: crate::rules::phobos_power_plant_enhancer::PowerPlantEnhancerGlobals,
     /// Phobos `[CombatDamage]` airburst/splits defaults, consumed by the
     /// projectile emitter's nullable type keys.
-    #[cfg(feature = "phobos")]
     pub phobos_airburst: crate::rules::phobos_airburst::PhobosAirburstGlobals,
+    /// Phobos `[CombatDamage]` shrapnel defaults.
+    pub phobos_globals: crate::rules::phobos_globals::PhobosGlobals,
     /// Phobos `[SIDE] SuperWeaponSidebar.*PCX=` names, in `[Sides]` order.
     side_sw_sidebar_art: Vec<crate::rules::phobos_sw_sidebar::SuperWeaponSidebarSideArt>,
     /// Effective side for each country after `[Sides]` membership and the
@@ -1093,10 +1122,8 @@ pub struct RuleSet {
     /// Process owner. Empty in builds without the capability.
     pub(crate) shield_types: crate::rules::phobos_shields::ShieldTypeCatalog,
     /// Phobos `[InsigniaTypes]` catalog.
-    #[cfg(feature = "phobos")]
     pub insignia_types: crate::rules::insignia_type::InsigniaTypeCatalog,
     /// Phobos `[General]`/`[AudioVisual]` insignia settings.
-    #[cfg(feature = "phobos")]
     pub phobos_draw_globals: crate::rules::insignia_type::PhobosDrawGlobals,
     /// Phobos shield globals: `[CombatDamage] ShieldApplyArmorMult` and
     /// `[AudioVisual] Shield.ConditionYellow/ConditionRed`.
@@ -1108,7 +1135,6 @@ pub struct RuleSet {
     #[cfg(feature = "phobos")]
     pub invulnerability_globals: crate::rules::invulnerability_rules::InvulnerabilityGlobals,
     /// Phobos `[General]` warhead animation defaults.
-    #[cfg(feature = "phobos")]
     pub phobos_warhead_anim: crate::rules::phobos_warhead_anim::PhobosWarheadAnimGlobals,
     /// Phobos `[DigitalDisplayTypes]` catalog, read per Rules pass by the
     /// ordered Process owner. Empty when no game data registers it.

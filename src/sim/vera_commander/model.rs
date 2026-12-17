@@ -414,7 +414,7 @@ impl Profile {
         boost(&mut profile.vs_ground);
         boost(&mut profile.vs_plain);
         boost(&mut profile.vs_air);
-        let reach = crate::sim::combat::combat_weapon::occupied_reach_cells(shell, rules).max(1);
+        let reach = crate::sim::commander_bridge::occupied_reach_cells(shell, rules).max(1);
         profile.range = reach;
         if profile.ground_range > 0 {
             profile.ground_range = reach;
@@ -433,9 +433,7 @@ impl Profile {
             cost: object.cost.max(0),
             hp: object.strength.max(1),
             armor: armor_index(&object.armor).index().min(ARMORS - 1),
-            sight: object
-                .sight
-                .clamp(0, i32::from(crate::sim::vision::MAX_SIGHT_RANGE)),
+            sight: i32::from(crate::sim::vision::sight_radius(object.sight, rules.ares())),
             speed: object.speed.max(0),
             range: 0,
             ground_range: 0,

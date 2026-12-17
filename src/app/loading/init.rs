@@ -158,8 +158,6 @@ mod map_wall_owner_candidate_tests {
             .seldom
             .type_facts
             .set_foundation_for_test(foundation.to_string().into());
-        entity.lifecycle.set_object_alive_for_test(true);
-        entity.lifecycle.set_cell_marked_for_test(true);
         entity
     }
 
@@ -168,8 +166,14 @@ mod map_wall_owner_candidate_tests {
         let terrain = flat_terrain(15, 10);
         let gacnst = building(1, "GACNST", "GDI", 8, 8, "4x4");
         let cabhut = building(2, "CABHUT", "Neutral", 14, 9, "1x1");
-        let gacnst_candidate = map_wall_owner_candidate_from_building(&gacnst, &terrain, true);
-        let cabhut_candidate = map_wall_owner_candidate_from_building(&cabhut, &terrain, true);
+        let mut status = crate::sim::entity_store::HotStatus::default();
+        let lifecycle = status.lifecycle_mut_for_test();
+        lifecycle.set_in_limbo_for_test(false);
+        lifecycle.set_cell_marked_for_test(true);
+        let gacnst_candidate =
+            map_wall_owner_candidate_from_building(&gacnst, status, &terrain, true);
+        let cabhut_candidate =
+            map_wall_owner_candidate_from_building(&cabhut, status, &terrain, true);
 
         assert_eq!(
             (gacnst_candidate.world_x, gacnst_candidate.world_y),
@@ -269,38 +273,38 @@ mod map_wall_owner_candidate_tests {
             ("GAPOWR", computer, (84, 46)),
             ("SPY", current, (90, 41)),
         ] {
-            let entity = sim
+            let (entity, status) = sim
                 .entities()
-                .iter_sorted()
-                .find_map(|(_, entity)| {
+                .iter_with_status()
+                .find_map(|(_, entity, status)| {
                     (sim.interner().resolve(entity.type_ref()) == name
                         && entity.owner() == owner
                         && (entity.position.rx(), entity.position.ry()) == origin)
-                        .then_some(entity)
+                        .then_some((entity, status))
                 })
                 .unwrap_or_else(|| {
                     let observed: Vec<_> = sim
                         .entities()
-                        .iter_sorted()
-                        .filter(|(_, entity)| {
+                        .iter_with_status()
+                        .filter(|(_, entity, _)| {
                             entity.owner() == current
                                 || sim.interner().resolve(entity.type_ref()) == name
                         })
-                        .map(|(id, entity)| {
+                        .map(|(id, entity, status)| {
                             (
                                 id,
                                 sim.interner().resolve(entity.type_ref()),
                                 sim.interner().resolve(entity.owner()),
                                 (entity.position.rx(), entity.position.ry()),
-                                entity.lifecycle.in_limbo(),
+                                status.in_limbo(),
                             )
                         })
                         .collect();
                     panic!("normal authored {name}/{origin:?} admission; observed {observed:?}")
                 });
-            assert!(entity.lifecycle.object_alive());
-            assert!(entity.lifecycle.cell_marked());
-            assert!(!entity.lifecycle.in_limbo());
+            assert!(status.is_object_alive());
+            assert!(status.cell_marked());
+            assert!(!status.in_limbo());
             if entity.category() == EntityCategory::Structure {
                 for (dx, dy) in entity.seldom.type_facts.foundation().cell_offsets() {
                     let cell = terrain
@@ -413,8 +417,8 @@ mod map_wall_owner_candidate_tests {
             Some(product),
             "foreign-wall refusal keeps the same completed product"
         );
-        let held = scene.sim().entities().get(product).unwrap();
-        assert!(held.lifecycle.object_alive() && held.lifecycle.in_limbo());
+        let held_status = scene.sim().entities().status(product).unwrap();
+        assert!(held_status.is_object_alive() && held_status.in_limbo());
         let wall = scene.sim().overlay_grid().unwrap().cell(90, 44);
         assert_eq!(wall.wall_owner, Some(neutral));
         assert_eq!(
@@ -490,7 +494,7 @@ mod map_wall_owner_candidate_tests {
         let mut id = 100;
         for ry in [24, 64, 104] {
             for rx in [24, 64, 104] {
-                let mut lamp = GameEntity::new_at_frame_zero_for_test(
+                let (lamp, mut lamp_hot) = GameEntity::new_at_frame_zero_for_test(
                     id,
                     rx,
                     ry,
@@ -504,10 +508,15 @@ mod map_wall_owner_candidate_tests {
                     0,
                     false,
                 );
-                lamp.lifecycle.set_object_alive_for_test(true);
-                lamp.lifecycle.set_in_limbo_for_test(false);
-                lamp.lifecycle.set_cell_marked_for_test(true);
-                sim.entities_mut_for_test().insert(lamp);
+                let status = lamp_hot.status_mut_for_test();
+                status
+                    .lifecycle_mut_for_test()
+                    .set_object_alive_for_test(true);
+                status.lifecycle_mut_for_test().set_in_limbo_for_test(false);
+                status
+                    .lifecycle_mut_for_test()
+                    .set_cell_marked_for_test(true);
+                sim.entities_mut_for_test().insert_pair((lamp, lamp_hot));
                 sim.light_building_for_test(id, &rules);
                 id += 1;
             }
@@ -829,7 +838,7 @@ mod map_wall_owner_candidate_tests {
     fn seed_live_lamp(sim: &mut Simulation, rules: &RuleSet) -> crate::sim::intern::InternedId {
         let owner = sim.intern("House");
         let type_ref = sim.intern("LAMP");
-        let mut lamp = GameEntity::new_at_frame_zero_for_test(
+        let (lamp, mut lamp_hot) = GameEntity::new_at_frame_zero_for_test(
             41,
             4,
             5,
@@ -843,10 +852,15 @@ mod map_wall_owner_candidate_tests {
             0,
             false,
         );
-        lamp.lifecycle.set_object_alive_for_test(true);
-        lamp.lifecycle.set_in_limbo_for_test(false);
-        lamp.lifecycle.set_cell_marked_for_test(false);
-        sim.entities_mut_for_test().insert(lamp);
+        sim.entities_mut_for_test().insert_pair((lamp, lamp_hot));
+        let status = sim.entities_mut_for_test().status_mut_for_test(41).unwrap();
+        status
+            .lifecycle_mut_for_test()
+            .set_object_alive_for_test(true);
+        status.lifecycle_mut_for_test().set_in_limbo_for_test(false);
+        status
+            .lifecycle_mut_for_test()
+            .set_cell_marked_for_test(false);
         sim.entities_mut_for_test().install_building_up_for_test(
             41,
             BuildingUp::completing_in_ticks(9, 0),
@@ -1017,6 +1031,8 @@ pub struct PresentationLoadAssets {
     /// it (`presentation::player_layout`).
     pub match_layout_ini: Option<crate::rules::ini_parser::IniFile>,
     pub sw_sidebar_ui: crate::rules::phobos_sw_sidebar::SuperWeaponSidebarUi,
+    /// Phobos `uimd.ini [Sidebar] WeedsCounter.Show`, read from the same file.
+    pub weeds_counter_ui: crate::rules::phobos_weeds_counter::WeedsCounterUi,
     /// Phobos `uimd.ini [Sidebar] CenterPauseMenuBackground`, read from the
     /// same file as the superweapon sidebar settings.
     pub center_pause_menu_background: bool,
@@ -1024,7 +1040,7 @@ pub struct PresentationLoadAssets {
     /// This match's Ares `GraphicalText.Image/Palette` overlay art. `None`
     /// keeps the process InitGame art.
     pub(crate) outcome_banner_side_art:
-        Option<crate::app::presentation::outcome_banner::OutcomeBannerArt>,
+        Option<crate::app::outcome_banner_art::OutcomeBannerArt>,
     /// The local country's `[EndGameScreens]` card for the in-game banner.
     pub(crate) end_game_banner: Option<crate::app::presentation::outcome_banner::EndGameBanner>,
     pub(crate) software_cursor: Option<crate::app::presentation::render::SoftwareCursor>,
@@ -1074,7 +1090,7 @@ pub(crate) struct MapLoadInitial {
     generated_rules: Option<PreparedScenarioRules>,
 }
 
-struct PreparedScenarioRules {
+pub(super) struct PreparedScenarioRules {
     native: crate::rules::process_owner::NativeScenarioRulesLoad,
     team_ai_registry: crate::rules::team_ai_ini::TeamAiIniRegistry,
     rules_at_ai_read: Option<RuleSet>,
@@ -1084,7 +1100,7 @@ struct PreparedScenarioRules {
 
 /// The rules, AI registry, AI-read rules, fixed Art, receipt, Wasm modules
 /// and merged rules text of one scenario rules load.
-type ScenarioRulesParts = (
+pub(super) type ScenarioRulesParts = (
     RuleSet,
     crate::rules::team_ai_ini::TeamAiIniRegistry,
     Option<RuleSet>,
@@ -1095,7 +1111,7 @@ type ScenarioRulesParts = (
 );
 
 impl PreparedScenarioRules {
-    fn into_parts(self) -> ScenarioRulesParts {
+    pub(super) fn into_parts(self) -> ScenarioRulesParts {
         let (rules, processed_ini, art, receipt) = self.native.into_parts();
         (
             rules,
@@ -1135,7 +1151,7 @@ fn load_scenario_ext_modules(
 /// Process state remains in `owner`; this value carries immutable projections
 /// and the constructor receipt, never another live registry. VERA: `ai_file`
 /// is the AI INI the load reads (`LoadingStartup::ai_file`).
-fn prepare_scenario_rules(
+pub(super) fn prepare_scenario_rules(
     owner: &mut crate::rules::process_owner::NativeRulesProcessOwner,
     assets: &mut AssetManager,
     prefix: crate::rules::process_owner::NativeScenarioRulesPrefix<'_>,
@@ -2736,7 +2752,7 @@ pub(crate) fn load_map_from_initial(
 /// the game folder's terrain, as a selected mod's game and every other load
 /// do; its start then agrees on those files
 /// (`ProcessAssets::match_terrain_digest`).
-fn load_match_theater(
+pub(super) fn load_match_theater(
     asset_manager: &mut crate::assets::asset_manager::AssetManager,
     map: &crate::map::map_file::MapFile,
     network: bool,
@@ -3187,7 +3203,8 @@ fn load_map_first_step(
                             // starts.
                             let mut ext_modules = ext_modules;
                             if let Some(launch) = skirmish_launch_session {
-                                ext_modules.add_launch_bots(launch)
+                                ext_modules
+                                    .add_launch_bots(launch)
                                     .map_err(|e| anyhow::anyhow!("Wasm bot module: {e}"))?;
                             }
                             staged_simulation

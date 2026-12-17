@@ -73,6 +73,11 @@ pub struct TerrainObjectState {
     /// `Catch_Fire @ 0x0071C5B0`.
     #[serde(default)]
     on_fire: bool,
+    /// Phobos/TS veinhole monster runtime. `None` for every ordinary Terrain
+    /// object; `Some` only for a `[TerrainType] IsVeinhole=yes` instance the
+    /// overlay loader spawned for an `IsVeinholeMonster=` overlay.
+    #[serde(default)]
+    veinhole: Option<crate::sim::veinhole::VeinholeRuntime>,
 }
 
 impl std::hash::Hash for TerrainObjectState {
@@ -89,6 +94,10 @@ impl std::hash::Hash for TerrainObjectState {
         self.lifecycle.hash(state);
         if self.on_fire {
             b"ares-terrain-on-fire-v1".hash(state);
+        }
+        if let Some(runtime) = &self.veinhole {
+            b"phobos-veinhole-monster-v1".hash(state);
+            runtime.hash(state);
         }
     }
 }
@@ -145,6 +154,7 @@ impl TerrainObjectState {
             spawns_tiberium: terrain_type.spawns_tiberium,
             lifecycle,
             on_fire: false,
+            veinhole: None,
         }
     }
 
@@ -245,7 +255,25 @@ impl TerrainObjectState {
             spawns_tiberium: false,
             lifecycle: TerrainObjectLifecycle::Live,
             on_fire: false,
+            veinhole: None,
         }
+    }
+
+    #[inline]
+    pub fn veinhole(&self) -> Option<&crate::sim::veinhole::VeinholeRuntime> {
+        self.veinhole.as_ref()
+    }
+
+    /// Client tests reach the runtime through a core built with
+    /// `test-support`; production writers stay in `sim::veinhole`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_veinhole_for_test(&mut self, runtime: crate::sim::veinhole::VeinholeRuntime) {
+        self.set_veinhole(runtime);
+    }
+
+    #[inline]
+    pub(crate) fn set_veinhole(&mut self, runtime: crate::sim::veinhole::VeinholeRuntime) {
+        self.veinhole = Some(runtime);
     }
 
     /// Abstract Get_Cell_Packed41BEA0 (Terrain VT+1B8), original instructions:
@@ -513,6 +541,28 @@ pub struct TerrainObjectStore {
     #[serde(skip)]
     cell_fast_ready: bool,
     tiberium_spawning_cells: BTreeSet<(u16, u16)>,
+    /// Phobos veinhole cell ownership: every `OVERLAY_VEINS` cell maps to the
+    /// stable id of its monster. Derived from each monster runtime's `owned`
+    /// set, but kept as a direct O(log n) lookup for area damage and growth.
+    #[serde(default)]
+    veinhole_cells: BTreeMap<(u16, u16), u64>,
+    /// Hole-overlay cell -> monster id. Derived from each runtime's centre and
+    /// kept separate from `veinhole_cells`, whose keys are the mature vein
+    /// cells the Phobos damage hook does not route.
+    #[serde(default)]
+    veinhole_centers: BTreeMap<(u16, u16), u64>,
+    /// Set by test helpers that mutate `objects` directly without going through
+    /// the veinhole index methods, allowing fallback scans only in that case.
+    #[serde(skip)]
+    veinhole_centers_dirty: bool,
+    /// Native `CellClass::IsAnimAttached`: one stored bit per cell, not a
+    /// per-monster or per-animation answer. `CellClass::Trigger_Veins` tests
+    /// it before it walks the occupier chain and sets it only after a
+    /// `VeinAttack` was constructed; `AnimClass::Limbo` clears the flag of its
+    /// own cell when the leaving animation is `IsVeins`. Serialized as the set
+    /// of raised bits, matching `CellClass`'s saved byte.
+    #[serde(default)]
+    vein_anim_attached: BTreeSet<(u16, u16)>,
     #[serde(skip)]
     touched: crate::sim::touch_log::TouchLogs<1>,
     /// Derived movement-cache invalidation; membership changes count even
@@ -531,6 +581,10 @@ impl Default for TerrainObjectStore {
             cell_fast: crate::sim::cell_map::CellMap::default(),
             cell_fast_ready: true,
             tiberium_spawning_cells: BTreeSet::new(),
+            veinhole_cells: BTreeMap::new(),
+            veinhole_centers: BTreeMap::new(),
+            veinhole_centers_dirty: false,
+            vein_anim_attached: BTreeSet::new(),
             touched: crate::sim::touch_log::TouchLogs::default(),
             membership_epoch: 0,
         }
@@ -545,6 +599,12 @@ impl TerrainObjectStore {
             self.cell_fast.insert(cell, id);
         }
         self.cell_fast_ready = true;
+        for (&id, object) in self.objects.iter() {
+            if let Some(runtime) = object.veinhole() {
+                self.veinhole_centers.entry(runtime.center()).or_insert(id);
+            }
+        }
+        self.veinhole_centers_dirty = false;
     }
     /// Every represented object by stable id.
     pub fn objects(&self) -> &BTreeMap<u64, TerrainObjectState> {
@@ -553,6 +613,171 @@ impl TerrainObjectStore {
 
     pub fn get(&self, stable_id: u64) -> Option<&TerrainObjectState> {
         self.objects.get(&stable_id)
+    }
+
+    #[inline]
+    pub fn veinhole_at(&self, cell: (u16, u16)) -> Option<u64> {
+        self.veinhole_cells.get(&cell).copied()
+    }
+
+    /// `CellClass::IsAnimAttached` for one cell.
+    #[inline]
+    pub(crate) fn vein_anim_attached(&self, cell: (u16, u16)) -> bool {
+        self.vein_anim_attached.contains(&cell)
+    }
+
+    /// Set native `IsAnimAttached` after `Trigger_Veins` constructed at least
+    /// one `VeinAttack` on the cell.
+    #[inline]
+    pub(crate) fn attach_vein_anim(&mut self, cell: (u16, u16)) {
+        self.vein_anim_attached.insert(cell);
+    }
+
+    /// `AnimClass::Limbo`'s `Map[PositionCoord].IsAnimAttached = false`.
+    #[inline]
+    pub(crate) fn detach_vein_anim(&mut self, cell: (u16, u16)) {
+        self.vein_anim_attached.remove(&cell);
+    }
+
+    /// The monster whose hole overlay sits on `cell`. Area damage routes to the
+    /// monster only when the hit cell carries a veinhole-monster overlay, not
+    /// for every mature vein cell the monster owns.
+    #[inline]
+    pub(crate) fn veinhole_monster_at(&self, cell: (u16, u16)) -> Option<u64> {
+        if !self.veinhole_centers_dirty {
+            return if self.veinhole_centers.is_empty() {
+                None
+            } else {
+                self.veinhole_centers.get(&cell).copied()
+            };
+        }
+        self.veinhole_centers.get(&cell).copied().or_else(|| {
+            self.objects.values().find_map(|object| {
+                object
+                    .veinhole()
+                    .filter(|runtime| runtime.center() == cell)
+                    .map(|_| object.stable_id)
+            })
+        })
+    }
+
+    /// Admit one monster Terrain instance and index every cell its runtime
+    /// already owns. The instance is intentionally not added to `cells`: a
+    /// veinhole monster is not a cell occupier; its cells are found through
+    /// the overlay index.
+    pub(crate) fn register_veinhole(
+        &mut self,
+        stable_id: u64,
+        runtime: &crate::sim::veinhole::VeinholeRuntime,
+    ) {
+        for cell in runtime.owned() {
+            self.veinhole_cells.insert(cell, stable_id);
+        }
+        self.veinhole_centers.insert(runtime.center(), stable_id);
+        self.membership_epoch = self.membership_epoch.wrapping_add(1);
+    }
+
+    pub fn veinhole_ids(&self) -> Vec<u64> {
+        if !self.veinhole_centers_dirty {
+            if self.veinhole_centers.is_empty() {
+                return Vec::new();
+            }
+            let mut ids: Vec<u64> = self
+                .veinhole_centers
+                .values()
+                .copied()
+                .filter(|id| {
+                    self.objects
+                        .get(id)
+                        .is_some_and(|object| object.veinhole.is_some())
+                })
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            return ids;
+        }
+        self.objects
+            .iter()
+            .filter_map(|(&id, object)| object.veinhole.is_some().then_some(id))
+            .collect()
+    }
+
+    pub(crate) fn take_veinhole_runtime(
+        &mut self,
+        stable_id: u64,
+    ) -> Option<crate::sim::veinhole::VeinholeRuntime> {
+        self.objects.get_mut(&stable_id)?.veinhole.take()
+    }
+
+    pub(crate) fn put_veinhole_runtime(
+        &mut self,
+        stable_id: u64,
+        runtime: crate::sim::veinhole::VeinholeRuntime,
+    ) {
+        if let Some(object) = self.objects.get_mut(&stable_id) {
+            self.veinhole_centers.insert(runtime.center(), stable_id);
+            object.veinhole = Some(runtime);
+        }
+    }
+
+    /// Drop a finished monster and every cell it still claimed.
+    pub(crate) fn remove_veinhole(&mut self, stable_id: u64) {
+        // The tick loop takes the runtime out before it decides to finish, so
+        // the object's own `veinhole` is already `None` here. Fall back to the
+        // centre index; otherwise the stale centre would keep forwarding
+        // damage to the removed object.
+        let center = self
+            .objects
+            .get(&stable_id)
+            .and_then(crate::sim::terrain_object::TerrainObjectState::veinhole)
+            .map(crate::sim::veinhole::VeinholeRuntime::center)
+            .or_else(|| {
+                self.veinhole_centers
+                    .iter()
+                    .find_map(|(&cell, &owner)| (owner == stable_id).then_some(cell))
+            });
+        // A pre-veinhole save may have attached the runtime to an existing
+        // `VEINTREE` Terrain that is still a Cell member. Unlink it before
+        // dropping the object so `cells` never points at a missing id.
+        if let Some(center) = center
+            && self.objects.contains_key(&stable_id)
+        {
+            self.unlink(stable_id, center);
+            self.animations.remove(&stable_id);
+        }
+        if self.objects.remove(&stable_id).is_none() {
+            return;
+        }
+        if let Some(center) = center
+            && self.veinhole_centers.get(&center) == Some(&stable_id)
+        {
+            self.veinhole_centers.remove(&center);
+        }
+        self.veinhole_cells.retain(|_, owner| *owner != stable_id);
+        if let Some(center) = center {
+            self.refresh_spawning_cell(center);
+        }
+        self.membership_epoch = self.membership_epoch.wrapping_add(1);
+        self.touched.note(stable_id, self.objects.len());
+    }
+
+    /// Move one mature vein cell to another monster after growth. Global
+    /// claims follow the first hole that reaches a cell, matching the TS
+    /// GrowthState ownership pass.
+    pub(crate) fn claim_veinhole_cell(&mut self, cell: (u16, u16), stable_id: u64) -> bool {
+        match self.veinhole_cells.get(&cell) {
+            Some(&owner) if owner != stable_id => false,
+            _ => {
+                self.veinhole_cells.insert(cell, stable_id);
+                true
+            }
+        }
+    }
+
+    pub(crate) fn release_veinhole_cell(&mut self, cell: (u16, u16), stable_id: u64) {
+        if self.veinhole_cells.get(&cell) == Some(&stable_id) {
+            self.veinhole_cells.remove(&cell);
+        }
     }
 
     /// First Terrain on each cell, as GetTerrain47C550 selects it.
@@ -763,6 +988,10 @@ impl TerrainObjectStore {
             // including live instances whose empty footprint adds no head.
             self.membership_epoch = self.membership_epoch.wrapping_add(1);
         }
+        if let Some(runtime) = terrain.veinhole() {
+            self.veinhole_centers
+                .insert(runtime.center(), terrain.stable_id);
+        }
         self.touched.note(terrain.stable_id, self.objects.len());
         self.objects.insert(terrain.stable_id, terrain);
     }
@@ -877,6 +1106,14 @@ impl TerrainObjectStore {
         self.refresh_spawning_cell(cell);
     }
 
+    /// Remove one Cell-head membership without retiring the object. A
+    /// pre-veinhole save may hold the old `VEINTREE` Terrain in the Cell list;
+    /// the TS veinhole monster is an `ObjectClass`, not a Terrain footprint,
+    /// so attaching the runtime must take it out of that list.
+    pub(crate) fn detach_from_cell(&mut self, stable_id: u64, cell: (u16, u16)) {
+        self.unlink(stable_id, cell);
+    }
+
     /// Storage disposal cannot erase the successor's animation or membership.
     pub(crate) fn remove(&mut self, stable_id: u64) -> Option<TerrainObjectState> {
         // TerrainDtor71B7B0 delegates active Limbo before ObjectDtor5F3B80;
@@ -884,6 +1121,11 @@ impl TerrainObjectStore {
         // dangling pointers outside the current footprint are unsupported.
         self.animations.remove(&stable_id);
         let terrain = self.objects.remove(&stable_id)?;
+        if let Some(runtime) = terrain.veinhole()
+            && self.veinhole_centers.get(&runtime.center()) == Some(&stable_id)
+        {
+            self.veinhole_centers.remove(&runtime.center());
+        }
         self.refresh_spawning_cell(terrain.cell());
         self.membership_epoch = self.membership_epoch.wrapping_add(1);
         self.touched.note(stable_id, self.objects.len());
@@ -1076,7 +1318,15 @@ impl TerrainObjectStore {
         else {
             return TerrainAreaReceiveResult::Ignored;
         };
-        if !warhead.wood || terrain_type.immune {
+        let is_veinhole_monster = snapshot.veinhole().is_some();
+        if is_veinhole_monster {
+            // Phobos `Hooks.VeinholeMonster.cpp` at `0x00489671`: only a
+            // warhead with `Veinhole=yes` reaches the monster. It is not the
+            // stock Terrain Wood/Immune gate.
+            if !warhead.veinhole {
+                return TerrainAreaReceiveResult::Ignored;
+            }
+        } else if !warhead.wood || terrain_type.immune {
             return TerrainAreaReceiveResult::Ignored;
         }
 
@@ -1138,7 +1388,23 @@ impl TerrainObjectStore {
         let remaining = terrain.health.wrapping_sub(*raw_damage);
         if remaining > 0 {
             terrain.health = remaining;
+            if is_veinhole_monster && let Some(runtime) = terrain.veinhole.as_mut() {
+                // `VeinholeMonsterClass::Take_Damage`'s surviving arm:
+                // `DesiredState = ATTACKING; LogicTimer = 8 * TICKS_PER_SECOND`.
+                runtime
+                    .wake_from_damage(crate::util::fixed_math::RA2_LOGIC_FRAMES_PER_SECOND as i32);
+            }
             return TerrainAreaReceiveResult::Damaged { remaining };
+        }
+        if is_veinhole_monster {
+            // TS `VeinholeMonsterClass::ReceiveDamage` marks the monster
+            // dead and lets its own AI shrink the body; it does not UnInit in
+            // the damage call.
+            terrain.health = 0;
+            if let Some(runtime) = terrain.veinhole.as_mut() {
+                runtime.begin_death();
+            }
+            return TerrainAreaReceiveResult::Damaged { remaining: 0 };
         }
 
         // Take_Damage71B920's ordinary lethal arm (71BAEF..71BB22) sets
@@ -1188,6 +1454,7 @@ impl TerrainObjectStore {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn objects_mut_for_test(&mut self) -> &mut BTreeMap<u64, TerrainObjectState> {
+        self.veinhole_centers_dirty = true;
         self.touched.note_all();
         self.membership_epoch = self.membership_epoch.wrapping_add(1);
         &mut *self.objects
@@ -1426,6 +1693,10 @@ impl TerrainObjectStore {
             cell_fast,
             cell_fast_ready,
             tiberium_spawning_cells,
+            veinhole_cells,
+            veinhole_centers,
+            veinhole_centers_dirty,
+            vein_anim_attached,
             touched,
             membership_epoch,
         } = self;
@@ -1438,6 +1709,10 @@ impl TerrainObjectStore {
         mirror
             .tiberium_spawning_cells
             .clone_from(tiberium_spawning_cells);
+        mirror.veinhole_cells.clone_from(veinhole_cells);
+        mirror.veinhole_centers.clone_from(veinhole_centers);
+        mirror.veinhole_centers_dirty = *veinhole_centers_dirty;
+        mirror.vein_anim_attached.clone_from(vein_anim_attached);
         mirror.touched = touched.clone();
         mirror.membership_epoch = *membership_epoch;
     }
@@ -1847,8 +2122,7 @@ mod tests {
         assert_eq!(store.id_at((3, 4)), Some(42));
         assert_eq!(store.id_at_canonical(3, 4), Some(42));
 
-        let bytes =
-            crate::util::save_codec::serialize(&store).expect("serialize terrain store");
+        let bytes = crate::util::save_codec::serialize(&store).expect("serialize terrain store");
         let mut restored: TerrainObjectStore =
             crate::util::save_codec::deserialize(&bytes).expect("deserialize terrain store");
         // Before configure_cell_grid, transient cell_fast_ready is false and

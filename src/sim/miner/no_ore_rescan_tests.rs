@@ -66,7 +66,7 @@ fn rescan_scene(
     assert_eq!(free.len(), 1, "the refinery comes with a harvester");
     if !harvester {
         for id in free {
-            sim.despawn_entity(id);
+            sim.despawn_entity_for_test(id);
         }
     }
     let mut scene = Scene {
@@ -159,7 +159,7 @@ impl Scene {
             &self.sim.session,
             &self.sim.debug_tools,
             &mut self.sim.scenario_rng,
-            &self.sim.team_script_vm,
+            &*self.sim.team_script_vm,
             &mut self.sim.houses,
             &self.sim.trigger_runtime,
             &self.sim.ext_modules,
@@ -278,9 +278,8 @@ fn vera_ai_parked_harvester_goes_back_to_the_ore_after_the_rescan() {
             .sim
             .substrate
             .entities
-            .get(miner)
+            .mission(miner)
             .unwrap()
-            .mission
             .current(),
         guard
     );

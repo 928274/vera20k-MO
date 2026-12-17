@@ -231,6 +231,8 @@ fn make_art_entry(walk: Option<u16>, firing: Option<u16>) -> ArtEntry {
         primary_fire_dual_offset: false,
         is_anim_delayed_fire: false,
         silo_damage: false,
+        refinery_use_normal_active_anim: false,
+        z_shape_point_move_on_buildup: false,
         delayed_fire_delay: 0,
         walk_frames: walk,
         firing_frames: firing,

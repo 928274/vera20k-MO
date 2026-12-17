@@ -21,10 +21,6 @@ use crate::sim::campaign_carry_over::restore_stage_carry_over;
 use crate::sim::components::AnimClassSpawnDescriptor;
 use crate::sim::native_identity::next_native_load_id;
 use crate::sim::native_identity::take_native_map_tubes_receipt;
-use crate::sim::occupancy::OccupancyGrid;
-use crate::sim::ore_growth::OreGrowthConfig;
-use crate::sim::ore_growth::OreGrowthState;
-use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::trigger_runtime::classify_map_triggers;
 use crate::sim::trigger_runtime::initialize_trigger_definitions;
 use crate::sim::trigger_runtime::install_authored_cell_trigger_tags;
@@ -161,6 +157,12 @@ impl<'a> SimView<'a> {
 
     pub fn houses(&self) -> &'a crate::sim::houses::Houses {
         &self.simulation.houses
+    }
+
+    /// Whether `FogOfWar` concealment applies to `viewer` (false for defeated
+    /// houses and seated observers).
+    pub fn effective_fog_of_war(&self, viewer: Option<crate::sim::intern::InternedId>) -> bool {
+        self.simulation.effective_fog_of_war(viewer)
     }
 
     pub fn resolved_terrain(
@@ -1288,64 +1290,7 @@ where
 /// `TiberiumClass::InitSpreadQueues_All @ 0x00722240`, each freeing and
 /// rebuilding every TiberiumClass's queue from the current cell state.
 /// Returns `None` when no overlay grid exists (queues reset empty).
-pub(crate) fn initialize_native_tiberium_queues(
-    occupancy: &OccupancyGrid,
-    terrain_objects: &TerrainObjectStore,
-    ore_growth_config: &mut OreGrowthConfig,
-    ore_growth_state: &mut OreGrowthState,
-    session: &crate::sim::scenario_session::ScenarioSession,
-    resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
-    overlays: Option<&crate::sim::overlay_grid::OverlayGrid>,
-    basic: &crate::map::basic::BasicSection,
-    rules: &RuleSet,
-    overlay_registry: &crate::rules::overlay_types::OverlayTypeRegistry,
-    native_rect: (u16, u16),
-) -> Result<
-    Option<crate::sim::ore_growth::NativeTiberiumRebuildStats>,
-    crate::rules::overlay_types::TiberiumImageError,
-> {
-    ore_growth_config.reload_for_scenario(basic, session);
-    let overlay_grid = overlays;
-    let (width, height) = overlay_grid
-        .map(|grid| (grid.width(), grid.height()))
-        .or_else(|| resolved_terrain.map(|terrain| (terrain.width(), terrain.height())))
-        .unwrap_or((0, 0));
-    ore_growth_state.reset_for_cell_array(width, height);
-    // `CellClass+0xE4 FirstObject != 0` at this point: terrain objects plus
-    // every ground-list Techno already constructed (none on an authored load,
-    // the generator's own Technos on a generated one).
-    let mut source_object_cells = terrain_objects
-        .cell_index()
-        .keys()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>();
-    source_object_cells.extend(
-        occupancy.occupied_cells_on_layer(crate::sim::movement::locomotor::MovementLayer::Ground),
-    );
-    let Some(overlay_grid) = overlay_grid else {
-        // No overlay grid: no stores to seed, but keep the `[Map] Size` rect
-        // so a later snapshot restore rebuilds from it, not the storage dims.
-        ore_growth_state.reset_native_tiberium_classes_for_rect(
-            native_rect,
-            0,
-            session.binary_frame(),
-        );
-        return Ok(None);
-    };
-    Ok(Some(
-        ore_growth_state.rebuild_native_tiberium_queues_from_overlays(
-            overlay_grid,
-            overlay_registry,
-            &rules.tiberium_types,
-            resolved_terrain,
-            &source_object_cells,
-            ore_growth_config.grows(),
-            ore_growth_config.spreads(),
-            session.binary_frame(),
-            native_rect,
-        )?,
-    ))
-}
+pub use crate::sim::ore_growth::initialize_native_tiberium_queues;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthoredScenarioLoadError {
@@ -1590,18 +1535,22 @@ where
 /// [`object_get_coords`]: crate::sim::movement::ground_pose::object_get_coords
 pub fn map_wall_owner_candidate_from_building(
     entity: &crate::sim::game_entity::GameEntity,
+    status: crate::sim::entity_store::HotStatus,
     resolved_terrain: &crate::map::resolved_terrain::ResolvedTerrainGrid,
     house_wall_owner: bool,
 ) -> crate::sim::overlay_grid::MapWallOwnerCandidate {
-    let coords =
-        crate::sim::movement::ground_pose::object_get_coords(entity, Some(resolved_terrain));
+    let coords = crate::sim::movement::ground_pose::object_get_coords(
+        entity,
+        status.on_bridge(),
+        Some(resolved_terrain),
+    );
     crate::sim::overlay_grid::MapWallOwnerCandidate {
         owner: entity.owner(),
         world_x: coords.x,
         world_y: coords.y,
         world_z: coords.z,
-        object_alive: entity.lifecycle.object_alive(),
-        cell_marked: entity.lifecycle.cell_marked(),
+        object_alive: status.is_object_alive(),
+        cell_marked: status.cell_marked(),
         house_wall_owner,
     }
 }
@@ -1673,9 +1622,11 @@ pub fn finalize_constructed_scenario(
         let buildings: Vec<crate::sim::overlay_grid::MapWallOwnerCandidate> = sim
             .substrate
             .entities
-            .values()
-            .filter(|entity| entity.category() == crate::map::entities::EntityCategory::Structure)
-            .map(|entity| {
+            .values_with_status()
+            .filter(|(entity, _)| {
+                entity.category() == crate::map::entities::EntityCategory::Structure
+            })
+            .map(|(entity, status)| {
                 let country = sim
                     .houses
                     .get(&entity.owner())
@@ -1683,6 +1634,7 @@ pub fn finalize_constructed_scenario(
                     .map(|country| sim.interner.resolve(country));
                 map_wall_owner_candidate_from_building(
                     entity,
+                    status,
                     rt,
                     crate::sim::house_state::resolve_wall_owner(rules, country),
                 )
@@ -1757,6 +1709,7 @@ pub fn finalize_constructed_scenario(
     // lighting owner. Discarding this prefix loses pre-building CellAnim light.
     Ok(output)
 }
+#[cfg(tests_sim_p_s)]
 #[test]
 fn finalization_keeps_populated_neighbor_counts() {
     use crate::map::resolved_terrain::{ResolvedTerrainGrid, test_flat_cell};

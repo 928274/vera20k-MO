@@ -143,125 +143,29 @@ from newly available files. Restart after changing a mod's definition.
 
 ## Host configuration
 
-The host can supply default INI roots in `config.toml`. A selected mod can override them with the declarations above.
+The host can supply default INI roots in `VERA.INI`. A selected mod can override them with the declarations above.
 
-```toml
-[ini]
-profile = "custom"
-rules = "example-rules.ini"
-art = "example-art.ini"
-ai = "example-ai.ini"
-sound = "example-sound.ini"
-eva = "example-eva.ini"
-theater_suffix = "example"
-theme = "example-theme.ini"
-battle = "example-battle.ini"
-mission = "example-mission.ini"
-mapsel = "example-mapselect.ini"
-modes = "example-modes.ini"
-map_catalog = "example-maps.pkt"
+```ini
+[INI]
+Profile=custom
+Rules=example-rules.ini
+Art=example-art.ini
+AI=example-ai.ini
+Sound=example-sound.ini
+EVA=example-eva.ini
+TheaterSuffix=example
+Theme=example-theme.ini
+Battle=example-battle.ini
+Mission=example-mission.ini
+MapSel=example-mapselect.ini
+Modes=example-modes.ini
+MapCatalog=example-maps.pkt
 ```
 
-SOUNDMD and EVAMD take optional roots for any profile:
-
-```toml
-[ini]
-sound = "my-sound.ini"
-eva = "my-eva.ini"
-```
-
-Omitted names keep the profile's pair: `soundmd.ini`/`evamd.ini` for `yr` and
-`custom`, `soundmo.ini`/`evamo.ini` for `mo` (and for `auto` once its rules
-triplet selects MO). Both are unlayered presentation readers: never required,
-never part of the preset completeness or ambiguity checks, and not part of the
-multiplayer rules compatibility hash. A named file that is missing keeps the
-audio owner's tolerated empty catalog instead of failing startup, exactly as
-the fixed names did.
-
-The theater INI takes an optional suffix for any profile:
-
-```toml
-[ini]
-theater_suffix = "mo"
-```
-
-`Read_Theater_TileSets_INI` (`0x00545150`) names the file with `"%sMD.INI"`
-from the theater's control name (`TEMPERAT`, `SNOW`, `URBAN`, `URBANN`,
-`DESERT`, `LUNAR`). The suffix replaces `MD`: `md` for `yr` and `custom`, `mo`
-for `mo` (and for `auto` once it selects MO), so a snow map reads
-`snowmd.ini` or `snowmo.ini`. When the selected file is absent the loader warns
-and reads the stock `snowmd.ini`, so a folder that loaded before keeps loading;
-only when neither exists does that theater load fail. Theater MIX names
-(`%sMD.MIX`) are unchanged. Letters and digits only; the suffix is not probed
-at startup. Online, the rules agreement compares the theater INI each theater
-reads, so players whose theater INIs differ are refused before a match, and
-Quick Match names a theater INI that changes the retail one
-([Networking](Networking.md)).
-
-The profile also selects the theme and campaign files:
-
-| Profile | Theme | Campaigns | Missions | Map select |
-| --- | --- | --- | --- | --- |
-| `yr`, `custom` | `thememd.ini` | `BATTLEMD.INI` | `MISSIONMD.INI` | `MAPSELMD.INI` |
-| `mo` | `thememo.ini` | `BATTLEMO.INI` | `MISSIONMO.INI` | `MAPSELMO.INI` |
-
-`auto` takes the MO names once it selects MO, though it keeps the YR archive
-names ([Archive names](#archive-names)), so an MO folder whose files are packed
-in its archives needs an explicit `mo`. gamemd reads the MD names
-(`THEMEMD.INI`, `BATTLEMD.INI`, `MISSIONMD.INI`, `MAPSELMD.INI`); the MO names
-are the ones Mental Omega's spawner gives them. They have no `[ini]` key and no
-stock fallback, and they are not probed at startup. A missing file does what
-gamemd does without it: no campaigns, no mission briefing or loading text, the
-current map replayed at map select, or no YR theme catalog (VERA still adds
-the RA2 `theme.ini` tracks).
-
-Custom mode requires all three logical Rules/Art/AI basenames. Paths and
-wildcards are rejected; these names are resolved through the existing VFS, not
-arbitrary host file access. Overrides cannot be mixed with a preset. Explicit
-`mo` and `custom` require all three nonempty readable winners before consumers
-build data, and never fall back to YR when a selected root is missing. `yr`
-preserves legacy admission: individual consumers still report unavailable files
-at their original stage, without eagerly requiring gameplay INIs in asset-only
-tools.
-
-`auto` probes only files visible to the assembled resource provider. It accepts
-YR 3/3 with MO 0/3, or MO 3/3 with YR 0/3. Both complete sets, a partial alternate
-set, or no complete set are errors with counts and an explicit-selection hint.
-This conservative policy avoids guessing from a directory name or silently
-combining families. It detects root-file signatures, not a MOD release/version.
-
-The asset manager freezes the resolved names before Rules/Art/AI consumers run.
-Later theater or shell registrations do not rerun Auto. The process asset owner
-retains that choice across a lost-manager reconstruction; it does not silently
-change roots underneath an already constructed Rules registry. This is resource
-configuration, not new gameplay state or a save-layout field.
-Process-source diagnostics retain the selected logical Rules/Art filenames with
-their frozen content hashes, rather than labelling MO/custom snapshots as
-`RULESMD.INI` / `ARTMD.INI`. They do not reopen sources after scenario rebuilds.
-
-### Archive names
-
-Mental Omega's spawner renames gamemd's startup archive names before the game
-opens them (`assets::asset_manager::ArchiveFamily`). An explicit
-`profile = "mo"` mounts those names: `expandmo99.mix` down to `expandmo00.mix`
-in place of the `expandmd` slots, then `mapsmo##.mix`, `multimo.mix`,
-`thememo.mix` and `movmo##.mix` (`MAPSMO*.MIX` and `MOVMO*.MIX` in CD mode).
-The master, cache, local, language, audio, conquer and cameo archives keep their
-YR names. `yr`, `auto` and `custom` keep the YR names: Auto probes the roots
-only after the archives are mounted, so it cannot choose the archives it
-probes, and an MO folder needs an explicit `mo`. MO always plays its Ares
-extension set: under `Ares=Auto`, the explicit `mo` profile reads Ares INI
-syntax and Rules even when a pruned install has no `ares.mix`; `On` and `Off`
-remain explicit overrides. Archive verbs of the `asset`
-tool take `--ini-profile mo` for the same names and do not read the host
-`[ini]`. The headless `headless_scenario::load_with_launch_and_ini` still
-mounts the YR names.
-Since v0.3.8 the startup archive names are resolved from the selected
-folder's numbered archive family (`ArchiveNames`, see `assets::mod_resources`):
-a folder shipping `expandmo##.mix` and `thememo.mix` gets the MO names
-without a host `[ini]` key. Host `[ini]` settings still fix the Rules/Art/AI
-root names; they never select an executable or another directory, and the
-optional entries keep the same defaults and validation as `[Files]`.
+`yr` is the default profile and uses the stock triplet. `custom` requires all
+three Rules/Art/AI names. `auto` validates the stock triplet; it does not
+discover a mod. The optional entries use the same defaults and validation
+as `[Files]`. Host `[INI]` settings do not select archive names.
 
 ## Inspection
 
@@ -274,7 +178,7 @@ asset ini-get TEST Voxel --domain art --reader bool --default false --ra2-dir <g
 
 `--mod-dir` uses the same filename selection as the game, overlays the selected
 folder’s files and applies its extension requirement. It does not use the desktop's selected mod.
-Without it, INI commands use the host's `[ini]` settings unless
+Without it, INI commands use the host's `[INI]` settings unless
 `--ini-profile yr|auto|custom` replaces them as a unit. A CLI custom profile
 must supply `--rules-ini`, `--art-ini` and `--ai-ini` together.
 

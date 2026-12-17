@@ -95,7 +95,7 @@ fn sounds_ship_as_opus(assets: &AssetManager) -> bool {
 /// the language file empty.
 /// Exit 0 allows installation even with optional warnings; exit 1 blocks it.
 /// Failure to write a report is returned separately, so it cannot look valid.
-pub(super) fn check_and_write_report(game_dir: &Path, output_dir: &Path) -> Result<i32> {
+pub fn check_and_write_report(game_dir: &Path, output_dir: &Path) -> Result<i32> {
     let report = inspect(game_dir);
     std::fs::create_dir_all(output_dir).context("create game-data report directory")?;
     for (name, issues) in [
@@ -110,15 +110,14 @@ pub(super) fn check_and_write_report(game_dir: &Path, output_dir: &Path) -> Resu
     Ok(i32::from(!report.required.is_empty()))
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
     use crate::assets::asset_manager::test_support::TestDirectory;
 
     fn fixture() -> TestDirectory {
         let dir = TestDirectory::new("installer-report-尤里");
-        let source =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/release/windows/test-game");
+        let source = crate::test_fixture::checkout_root().join(".github/release/windows/test-game");
         for entry in std::fs::read_dir(source).unwrap() {
             let entry = entry.unwrap();
             if entry.file_name() != "README.md" {
@@ -128,21 +127,30 @@ mod tests {
         dir
     }
 
+    /// One second of mono 8 kHz IMA ADPCM in one playable DEAF chunk. The
+    /// v0.5.0 catalog scan reads the native AUD duration, so a stub no longer
+    /// counts as an available track.
+    fn playable_aud() -> Vec<u8> {
+        let mut aud = Vec::from(8000u16.to_le_bytes());
+        aud.extend(8u32.to_le_bytes());
+        aud.extend(8000u32.to_le_bytes());
+        aud.extend([0, 99]);
+        aud.extend(1u16.to_le_bytes());
+        aud.extend(0u16.to_le_bytes());
+        aud.extend(0xDEAFu32.to_le_bytes());
+        aud.push(0);
+        aud
+    }
+
     #[test]
     fn packed_required_data_allows_install_and_lists_missing_music_only_as_optional() {
         let dir = fixture();
         // The shared player accepts both WAV and AUD, and the catalog scan
         // keeps an AUD-only track in the automatic playlist (MO ships many
         // YR-era tracks as AUD). An AUD file therefore satisfies the track.
-        std::fs::write(dir.path().join("test-song.aud"), b"present").unwrap();
+        std::fs::write(dir.path().join("test-song.aud"), playable_aud()).unwrap();
         let report_dir = TestDirectory::new("installer-output");
-        let result = crate::app::frontend::launch::try_game_data_check([
-            "--check-game-data".into(),
-            dir.path().as_os_str().to_owned(),
-            report_dir.path().as_os_str().to_owned(),
-        ])
-        .unwrap()
-        .unwrap();
+        let result = check_and_write_report(dir.path(), report_dir.path()).unwrap();
         assert_eq!(result, 0);
         let required = std::fs::read_to_string(report_dir.path().join("required.txt")).unwrap();
         let optional = std::fs::read_to_string(report_dir.path().join("optional.txt")).unwrap();
@@ -158,13 +166,7 @@ mod tests {
         // never a required installation failure.
         std::fs::remove_file(dir.path().join("test-song.aud")).unwrap();
         let absent_dir = TestDirectory::new("installer-output-no-aud");
-        let result = crate::app::frontend::launch::try_game_data_check([
-            "--check-game-data".into(),
-            dir.path().as_os_str().to_owned(),
-            absent_dir.path().as_os_str().to_owned(),
-        ])
-        .unwrap()
-        .unwrap();
+        let result = check_and_write_report(dir.path(), absent_dir.path()).unwrap();
         assert_eq!(result, 0);
         let required = std::fs::read_to_string(absent_dir.path().join("required.txt")).unwrap();
         let optional = std::fs::read_to_string(absent_dir.path().join("optional.txt")).unwrap();
@@ -253,14 +255,6 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(output.path().join("language.txt")).unwrap(),
             "2"
-        );
-        assert!(
-            crate::app::frontend::launch::try_game_data_check([
-                "--check-game-data".into(),
-                dir.path().as_os_str().to_owned()
-            ])
-            .unwrap()
-            .is_err()
         );
     }
 

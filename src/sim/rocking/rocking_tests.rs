@@ -227,13 +227,18 @@ fn production_update_materializes_zero_state_for_a_newly_sinking_ship_only() {
         .expect("ordinary stock ship admission");
     let object = rules.object("DEST").unwrap();
     let frame = sim.session.binary_frame();
+    let facing = sim
+        .substrate
+        .entities
+        .body_facing_current(ship, frame)
+        .unwrap();
     let entity = sim.substrate.entities.get_mut(ship).unwrap();
     assert!(entity.rocking.is_none());
     assert!(!super::update(
         entity,
         object,
         rules.general.fallback_coefficient,
-        frame
+        facing,
     ));
     assert!(
         entity.rocking.is_none(),
@@ -247,15 +252,20 @@ fn production_update_materializes_zero_state_for_a_newly_sinking_ship_only() {
         ship,
     );
     sim.apply_call_follow_ups_for_test(&rules);
+    let facing = sim
+        .substrate
+        .entities
+        .body_facing_current(ship, frame)
+        .unwrap();
+    assert_eq!(facing, 0);
     let entity = sim.substrate.entities.get_mut(ship).unwrap();
     assert!(entity.sinking.is_active());
     assert!(entity.rocking.is_none());
-    assert_eq!(entity.body_facing_current(frame), 0);
     assert!(!super::update(
         entity,
         object,
         rules.general.fallback_coefficient,
-        frame
+        facing,
     ));
     let actual = entity
         .rocking
@@ -305,7 +315,9 @@ fn overlay_recoil_retains_original_unit_rate_words() {
             0x3d80_0000,
             word(&row["input"]["velocity_bits"]).bits(),
         ]);
-        value.recoil_after_overlay_crush();
+        value.recoil_after_overlay_crush(crate::util::native_x87::NativeF32Bits::from_bits(
+            0x3ca3_d70a,
+        ));
         assert_eq!(
             value.native_bits(),
             [
@@ -320,4 +332,33 @@ fn overlay_recoil_retains_original_unit_rate_words() {
         admitted += 1;
     }
     assert_eq!(admitted, 144);
+}
+
+#[test]
+fn phobos_crush_tilt_uses_the_authored_rate_and_extra() {
+    let mut value = RockingState::default();
+    value.set_vel_forwards_native(NativeF32Bits::from_bits(0x3e80_0000)); // 0.25
+    value.recoil_after_overlay_crush(NativeF32Bits::from_bits(0x3e80_0000)); // +0.25
+    let extra = f32::from_bits(value.native_bits()[3]);
+    assert!((extra - 0.5).abs() < 1e-6, "{extra}");
+
+    value.tilt_after_unit_crush(
+        NativeF32Bits::from_bits(0xbe99_999a), // -0.3
+        false,
+    );
+    assert_eq!(
+        value.native_bits()[3],
+        0x3f00_0000,
+        "stock keeps a nonzero rate"
+    );
+
+    value.tilt_after_unit_crush(
+        NativeF32Bits::from_bits(0xbe99_999a), // -0.3
+        true,
+    );
+    assert_eq!(
+        value.native_bits()[3],
+        0xbe99_999a,
+        "Phobos writes the authored rate unconditionally"
+    );
 }

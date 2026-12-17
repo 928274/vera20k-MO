@@ -112,9 +112,8 @@ impl Scene {
             self.sim
                 .substrate
                 .entities
-                .get(miner)
+                .mission(miner)
                 .unwrap()
-                .mission
                 .current()
                 .known(),
             Some(MissionType::Harvest)
@@ -198,7 +197,7 @@ impl Scene {
             &self.sim.session,
             &self.sim.debug_tools,
             &mut self.sim.scenario_rng,
-            &self.sim.team_script_vm,
+            &*self.sim.team_script_vm,
             &mut self.sim.houses,
             &self.sim.trigger_runtime,
             &self.sim.ext_modules,

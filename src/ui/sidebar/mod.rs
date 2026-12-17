@@ -16,7 +16,7 @@ mod layout_spec;
 pub mod power_bar_anim;
 mod sidebar_view;
 
-use crate::sim::production::ProductionCategory;
+use crate::sim::production_types::ProductionCategory;
 
 pub use frame::{BOTTOM_STRIP_HEIGHT_PX, Edge, PanelPlaces, SidebarFrame};
 pub use layout_spec::{
@@ -36,7 +36,7 @@ pub use sidebar_view::{
     CameoFactoryStatus, ObjectCameoDrawInputs, draw_object_cameo, six_tab_unit_counts,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -196,8 +196,10 @@ pub enum SidebarAction {
     /// (the only reason a shown build cameo is not buildable).
     CameoPress {
         type_id: String,
+        category: ProductionCategory,
         right: bool,
         shift: bool,
+        endless: bool,
         at_build_limit: bool,
     },
     /// Forward the press to the live SuperClass::CanFire/click owner.
@@ -254,7 +256,7 @@ pub struct SidebarItem {
     /// (SidebarImage), but section names are unique.
     pub super_weapon_section: Option<String>,
     /// Derived native Super display; factories keep their own status owner.
-    pub super_weapon_display: Option<crate::sim::superweapon::SuperWeaponDisplay>,
+    pub super_weapon_display: Option<crate::sim::superweapon_view::SuperWeaponDisplay>,
 }
 
 impl SidebarItem {
@@ -539,8 +541,10 @@ pub fn hit_test_item(item: &SidebarItem, right_click: bool, shift: bool) -> Side
     if !item.is_superweapon {
         return SidebarAction::CameoPress {
             type_id: item.type_id.clone(),
+            category: item.queue_category,
             right: right_click,
             shift,
+            endless: false,
             at_build_limit: item.at_build_limit,
         };
     }

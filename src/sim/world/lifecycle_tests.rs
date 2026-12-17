@@ -25,7 +25,9 @@ use crate::sim::projectile::{
     ProjectileSpawn, ProjectileTarget, ProjectileTrajectory, ProjectileVelocity,
     ProjectileVisualState, TargetExpiryPolicy, cell_target_coord,
 };
-use crate::sim::snapshot::{GameSnapshot, SnapshotRestoreError};
+#[cfg(test)]
+use crate::sim::snapshot::GameSnapshot;
+use crate::sim::snapshot_restore::SnapshotRestoreError;
 use crate::sim::terrain_object::{TerrainObjectLifecycle, TerrainObjectState};
 use crate::sim::wave::{Wave, WaveRecordedCell};
 use crate::util::fixed_math::SimFixed;
@@ -45,22 +47,33 @@ use crate::sim::world::sim_construction::intern_rule_type_ids;
 use crate::sim::world::sim_construction::resolve_type_handles;
 use crate::sim::world::sim_object_admission::admit_projectile;
 
+#[cfg(all(test, tests_sim_world_c_o))]
 mod authority_order_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod base_reservation_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod detach_and_ownership_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod display_and_layers_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod pointer_expiry_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod projectile_logic_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod raw_occupation_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod reveal_placement_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod score_stats_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod teardown_tests;
+#[cfg(all(test, tests_sim_world_c_o))]
 mod wave_tests;
 
 pub(super) fn insert_entity(sim: &mut Simulation, stable_id: u64, category: EntityCategory) {
     let owner = sim.interner.intern("Americans");
     let type_ref = sim.interner.intern("TEST");
-    let mut entity = GameEntity::new_at_frame_zero_for_test(
+    let (mut entity, entity_hot) = GameEntity::new_at_frame_zero_for_test(
         stable_id,
         2,
         3,
@@ -75,7 +88,9 @@ pub(super) fn insert_entity(sim: &mut Simulation, stable_id: u64, category: Enti
         category != EntityCategory::Infantry,
     );
     entity.set_category_for_test(category);
-    sim.substrate.entities.insert(entity);
+    sim.substrate
+        .entities
+        .insert_with_hot_for_test(entity, entity_hot);
 }
 
 /// An Infantry fixture on the Walk locomotor, whose Limbo hook clears his
@@ -107,7 +122,7 @@ fn insert_reservation_building(
         )
     });
     let type_ref = sim.interner.intern(&format!("BUILDING{stable_id}"));
-    let mut entity = GameEntity::new_at_frame_zero_for_test(
+    let (mut entity, entity_hot) = GameEntity::new_at_frame_zero_for_test(
         stable_id,
         rx,
         ry,
@@ -129,7 +144,9 @@ fn insert_reservation_building(
         .seldom
         .type_facts
         .set_base_reservation_spacing_for_test(Some(spacing));
-    sim.substrate.entities.insert(entity);
+    sim.substrate
+        .entities
+        .insert_with_hot_for_test(entity, entity_hot);
     owner
 }
 
@@ -290,6 +307,7 @@ fn insert_anim(sim: &mut Simulation, stable_id: u64, inactive: bool) {
             constructor_reverse: false,
             inactive,
             paused: false,
+            is_veins: false,
             temporal_paused: false,
         },
     );
@@ -341,8 +359,7 @@ pub(super) fn gsi_05_02_projectile(source_id: u64, fuse_frames: Option<u16>) -> 
 /// aircraft's PointerExpired repair loses the missile's target instead of
 /// substituting the pad's ground cell — native's low-flying repair flew the
 /// shot into the airbase.
-#[test]
-fn npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad() {
+fn npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad_with(npatch: bool, fix: bool) {
     let mut rules =
         crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
             "[AircraftTypes]\n0=HORV\n[HORV]\nStrength=200\n\n\
@@ -350,7 +367,8 @@ fn npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad() {
          [Warheads]\n0=AP\n[AP]\nVersus=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
         ))
         .unwrap();
-    rules.set_npatch_for_test(true);
+    rules.set_npatch_for_test(npatch);
+    rules.general.fix_original_bugs = fix;
     let mut sim = Simulation::new();
     crate::sim::arena_fixture::flat_arena(&mut sim, &rules);
     intern_rule_type_ids(&mut sim.interner, &rules);
@@ -360,8 +378,12 @@ fn npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad() {
     insert_entity(&mut sim, 2, crate::map::entities::EntityCategory::Aircraft);
     let aircraft = 2;
     // The downed landing aircraft: dying, docked at its pad.
-    let entity = sim.substrate.entities.get_mut(aircraft).unwrap();
-    entity.death.set_dying_for_test(true);
+    let (entity, status) = sim
+        .substrate
+        .entities
+        .get_mut_with_status_for_test(aircraft)
+        .unwrap();
+    status.death_mut_for_test().set_dying_for_test(true);
     let mut ammo = crate::sim::ammo::TechnoAmmo::new(2);
     ammo.set_dock(Some(999), crate::sim::game_entity::NameNote::fixture());
     entity.install_ammo_for_test(Some(ammo));
@@ -400,6 +422,19 @@ fn npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad() {
         ProjectileTarget::None,
         "the missile loses its target instead of the pad cell"
     );
+}
+
+#[cfg(tests_sim_world_c_o)]
+#[test]
+fn npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad() {
+    npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad_with(true, false);
+}
+
+/// Fix Original Gameplay Bugs plays the same fix without NPatch.
+#[cfg(tests_sim_world_c_o)]
+#[test]
+fn fix_original_bugs_a_downed_landing_aircraft_does_not_repair_to_the_pad() {
+    npatch_a_downed_landing_aircraft_does_not_repair_to_the_pad_with(false, true);
 }
 
 #[cfg(any(test, feature = "test-support"))]

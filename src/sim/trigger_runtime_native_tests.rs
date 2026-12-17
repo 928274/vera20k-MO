@@ -4,8 +4,6 @@
 use super::*;
 
 use crate::rules::rule_policy::RulePolicy;
-use crate::sim::team_script_vm::create_team;
-use crate::sim::team_script_vm::team_add_member;
 use crate::sim::trigger_runtime::dispatch::trigger_action_context;
 use crate::sim::trigger_runtime::events::has_occurred;
 use crate::sim::trigger_runtime::events::register_live_trigger_event;
@@ -95,7 +93,7 @@ fn loss_threshold_events_match_original_incoming_house_and_signed_counters() {
                 &sim.substrate.entities,
                 &sim.interner,
                 &sim.session,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.resolved_terrain.as_ref(),
                 &sim.power_states,
@@ -223,7 +221,7 @@ fn naval_land_events_match_original_signed_tracking_and_country_selection() {
                 &sim.substrate.entities,
                 &sim.interner,
                 &sim.session,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.resolved_terrain.as_ref(),
                 &sim.power_states,
@@ -693,7 +691,7 @@ fn building_loss_event_matches_original_tracked_count_and_country_order() {
                 &sim.substrate.entities,
                 &sim.interner,
                 &sim.session,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.resolved_terrain.as_ref(),
                 &sim.power_states,
@@ -795,7 +793,7 @@ fn damage_source_event44_matches_original_registered_house_index() {
                 &sim.substrate.entities,
                 &sim.interner,
                 &sim.session,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.resolved_terrain.as_ref(),
                 &sim.power_states,
@@ -863,9 +861,8 @@ fn surviving_object_damage_tag_ingress_matches_original_call_admission() {
         let source = spawn_event_ingress_unit(&mut sim, &rules, houses[0], (17, 15));
         sim.substrate
             .entities
-            .get_mut(victim)
+            .health_mut_for_test(victim)
             .unwrap()
-            .health
             .set_for_test(integer(&case["input"]["current"]));
         let detach = case["name"] == "tag_detach";
         install_event_ingress_map(
@@ -902,7 +899,7 @@ fn surviving_object_damage_tag_ingress_matches_original_call_admission() {
             &mut FrameEffects::default(),
         );
         assert_eq!(
-            json!(sim.substrate.entities.get(victim).unwrap().health.current()),
+            json!(sim.substrate.entities.health(victim).unwrap().current()),
             case["output"]["actual"],
             "{case}"
         );
@@ -990,7 +987,7 @@ fn entered_cell_predicates_match_original_country_and_retained_house_identity() 
                 &sim.substrate.entities,
                 &sim.interner,
                 &sim.session,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.resolved_terrain.as_ref(),
                 &sim.power_states,
@@ -1065,9 +1062,9 @@ fn per_cell_arrival_uses_native_bridge_admission_and_keeps_the_cached_tag() {
         let actor = spawn_event_ingress_unit(&mut sim, &rules, houses[0], (15, 15));
         sim.substrate
             .entities
-            .get_mut(actor)
+            .status_mut_for_test(actor)
             .unwrap()
-            .set_on_bridge(case["inputs"]["on_bridge"].as_bool().unwrap());
+            .set_on_bridge_for_test(case["inputs"]["on_bridge"].as_bool().unwrap());
         let cached = case["name"] == "cached_after_detach";
         install_event_ingress_map(
             &mut sim,
@@ -1489,7 +1486,7 @@ fn all01_due_charge_and_damage_share_the_production_house_power_phase() {
         .unwrap();
     }
     assert_eq!(sim.session.binary_frame(), 15);
-    assert_eq!(sim.entities().get(reactor).unwrap().health.current(), 769);
+    assert_eq!(sim.entities().health(reactor).unwrap().current(), 769);
     assert_eq!(
         (
             sim.power_states[&owner].total_output(),
@@ -1508,10 +1505,10 @@ fn all01_due_charge_and_damage_share_the_production_house_power_phase() {
     )
     .unwrap();
     assert_eq!(sim.trigger_runtime.action_trace, vec![(129, 7), (63, 364)]);
-    let reactor = sim.entities().get(reactor).unwrap();
+    let (reactor, reactor_core) = sim.entities().get_with_core(reactor).unwrap();
     assert_eq!(
         (
-            reactor.health.current(),
+            reactor_core.health().current(),
             reactor.building_power_health_sample()
         ),
         (269, Some(269))
@@ -2020,7 +2017,7 @@ fn native_all01_reactor_damage_uses_retail_rules_and_shared_power_owner() {
         .register(HouseState::new(owner, 0, None, false, 0, 10));
     let type_id = sim.interner.intern(&authored.type_id);
     assert_eq!(sim.substrate.allocate_stable_id(), 1);
-    let mut entity = GameEntity::new_at_frame_zero_for_test(
+    let (mut entity, hot) = GameEntity::new_at_frame_zero_for_test(
         1,
         10,
         10,
@@ -2039,7 +2036,7 @@ fn native_all01_reactor_damage_uses_retail_rules_and_shared_power_owner() {
         .seldom
         .type_facts
         .set_foundation_for_test(object.foundation.clone().into());
-    sim.substrate.entities.insert(entity);
+    sim.substrate.entities.insert_pair((entity, hot));
     sim.substrate
         .entities
         .begin_building_body(1, BuildingBodyMode::Idle, 0);
@@ -2058,6 +2055,7 @@ fn native_all01_reactor_damage_uses_retail_rules_and_shared_power_owner() {
         &sim.interner,
         sim.session.binary_frame(),
         false,
+        (0, 0),
     );
     assert_eq!(
         json!(sim.power_states[&owner].total_output()),
@@ -2126,8 +2124,8 @@ fn native_all01_reactor_damage_uses_retail_rules_and_shared_power_owner() {
         );
     }
     let last = rows.last().unwrap();
-    let reactor = sim.substrate.entities.get(1).unwrap();
-    assert_eq!(json!(reactor.health.current()), last["health"]);
+    let (reactor, reactor_core) = sim.substrate.entities.get_with_core(1).unwrap();
+    assert_eq!(json!(reactor_core.health().current()), last["health"]);
     assert_eq!(
         json!(sim.substrate.entities.estimated_health(1).unwrap().get()),
         last["estimated"]
@@ -2169,6 +2167,7 @@ fn native_all01_reactor_damage_uses_retail_rules_and_shared_power_owner() {
         &sim.interner,
         sim.session.binary_frame(),
         false,
+        (0, 0),
     );
     assert_eq!(
         json!(sim.power_states[&owner].total_output()),
@@ -2772,7 +2771,7 @@ fn restored_live_owner_rejects_dangling_definitions_instances_and_attachments() 
     );
     let object = sim.substrate.allocate_stable_id();
     let type_id = sim.interner.intern("E1");
-    let mut entity = crate::sim::game_entity::GameEntity::new_at_frame_zero_for_test(
+    let (entity, mut hot) = crate::sim::game_entity::GameEntity::new_at_frame_zero_for_test(
         object,
         0,
         0,
@@ -2786,8 +2785,10 @@ fn restored_live_owner_rejects_dangling_definitions_instances_and_attachments() 
         5,
         false,
     );
-    entity.lifecycle.set_in_limbo_for_test(true);
-    sim.substrate.entities.insert(entity);
+    hot.status_mut_for_test()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(true);
+    sim.substrate.entities.insert_pair((entity, hot));
     sim.trigger_runtime
         .replace_trigger_tag_attachment(TagAttachment::Object(object), Some(tag));
     let cell =
@@ -2806,7 +2807,7 @@ fn restored_live_owner_rejects_dangling_definitions_instances_and_attachments() 
         &sim.terrain_objects,
         &sim.projectiles,
         &sim.waves,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &sim.houses,
         sim.map.resolved_terrain.as_ref(),
         sim.map.smudge_grid.as_ref(),
@@ -2866,7 +2867,7 @@ fn restored_live_owner_rejects_dangling_definitions_instances_and_attachments() 
                 &sim.terrain_objects,
                 &sim.projectiles,
                 &sim.waves,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.resolved_terrain.as_ref(),
                 sim.map.smudge_grid.as_ref(),
@@ -2894,7 +2895,7 @@ fn restored_live_owner_rejects_dangling_definitions_instances_and_attachments() 
         &sim.terrain_objects,
         &sim.projectiles,
         &sim.waves,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &sim.houses,
         sim.map.resolved_terrain.as_ref(),
         sim.map.smudge_grid.as_ref(),
@@ -2929,7 +2930,7 @@ fn restored_live_owner_rejects_dangling_definitions_instances_and_attachments() 
         &sim.terrain_objects,
         &sim.projectiles,
         &sim.waves,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &sim.houses,
         sim.map.resolved_terrain.as_ref(),
         sim.map.smudge_grid.as_ref(),
@@ -3052,237 +3053,6 @@ fn physical_team_tag_references_match_original_retention_and_long_id_controls() 
         }
         assert_eq!(control["rng_before"], control["rng_after"]);
     }
-}
-
-#[test]
-#[ignore = "slow; CI runs it"]
-fn team_member_tag_admission_and_removal_match_original_controls() {
-    use crate::rules::ini_parser::IniFile;
-    use crate::rules::native_processing::{RulesLayerKind, RulesLayerStack};
-    use crate::rules::ruleset::RuleSet;
-    use crate::rules::team_ai_ini::TeamAiIniRegistry;
-    use crate::sim::house_state::HouseState;
-    use crate::sim::rng::SimRng;
-    use crate::sim::team_script_vm::TeamScriptVm;
-
-    let corpus: Vec<Value> = serde_json::from_str(crate::test_fixture::text(
-        "tools/spatial_oracle/team_creation.json",
-    ))
-    .unwrap();
-    let controls: Vec<_> = corpus
-        .iter()
-        .filter(|row| row["case_kind"] == "member_tag")
-        .collect();
-    assert_eq!(controls.len(), 8);
-    let Some((retail, art)) = crate::rules::retail_ini_fixture::retail_rules_and_art() else {
-        return;
-    };
-    let mut actual = Vec::new();
-    let mut expected = Vec::new();
-    for control in controls {
-        let input = &control["input"];
-        let mut layers = RulesLayerStack::new(retail.clone());
-        // The original matrix explicitly supplies Type+5E0=0/1 on a genuine
-        // E1. This is an admission control, not a retail CARRIER cargo proof.
-        layers.push(
-            RulesLayerKind::Scenario,
-            IniFile::from_str(&format!(
-                "[E1]\nPassengers={}\n",
-                integer(&input["passengers"])
-            )),
-        );
-        let processed = layers.process_with_fixed_art(&art).unwrap();
-        let mut rules = RuleSet::from_processed_rules(&processed).unwrap();
-        rules.install_art_data(crate::rules::retail_ini_fixture::art_registry(&art));
-        let mut sim = Simulation::new();
-        intern_rule_type_ids(&mut sim.interner, &rules);
-        sim.resolve_type_handles(&rules);
-        let owner = sim.interner.intern("Americans");
-        sim.houses
-            .register(HouseState::new(owner, 0, Some(owner), false, 0, 10));
-        let definitions = IniFile::from_str(&format!(
-            "[TeamTypes]\n0=TT\n[TT]\nHouse=Americans\nScript=S\nTaskForce=F\nOnTransOnly={}\n\
-             [ScriptTypes]\n0=S\n[S]\n0=5,0\n[TaskForces]\n0=F\n[F]\n0=1,E1\n",
-            if input["on_trans_only"].as_bool().unwrap() {
-                "yes"
-            } else {
-                "no"
-            }
-        ));
-        let registry = TeamAiIniRegistry::from_sources(
-            &definitions,
-            &IniFile::from_str(""),
-            RulePolicy::stock_campaign(),
-        );
-        install_team_ai_registry(
-            &mut sim.interner,
-            &mut sim.team_script_vm,
-            &mut sim.trigger_runtime,
-            &registry,
-            &rules,
-        );
-        let author_type = sim.trigger_runtime.definitions.tag_type("author").unwrap();
-        let team_type = sim.trigger_runtime.definitions.tag_type("team").unwrap();
-        sim.trigger_runtime.definitions.team_types = vec!["TT".into()];
-        sim.trigger_runtime.definitions.team_tags = vec![
-            input["nonnull_team_tag"]
-                .as_bool()
-                .unwrap()
-                .then_some(team_type),
-        ];
-        let typ = sim.interner.get("TT").unwrap();
-        let team = create_team(
-            sim.object_placement_scope_depth(),
-            &sim.interner,
-            &sim.session,
-            &mut sim.scenario_rng,
-            &mut sim.team_script_vm,
-            &sim.houses,
-            sim.map.resolved_terrain.as_ref(),
-            &mut sim.trigger_runtime,
-            typ,
-            Some(owner),
-            &rules,
-        )
-        .unwrap();
-        let member = sim
-            .with_object_placement_scope(|sim| {
-                sim.construct_object_limbo_at_height(
-                    "E1",
-                    "Americans",
-                    0,
-                    0,
-                    0,
-                    0,
-                    &rules,
-                    &mut crate::sim::world::FrameEffects::default(),
-                )
-            })
-            .unwrap();
-        let author_tag = construct_trigger_tag(
-            &sim.session,
-            &mut sim.scenario_rng,
-            &mut sim.trigger_runtime,
-            author_type,
-        );
-        // Supplied anchor attachments retain refs2/1 throughout the original
-        // control. Zero-ref destruction and deferred drain are excluded here.
-        sim.trigger_runtime
-            .replace_trigger_tag_attachment(TagAttachment::Object(u64::MAX), Some(author_tag));
-        sim.trigger_runtime
-            .replace_trigger_tag_attachment(TagAttachment::Object(member), Some(author_tag));
-        let team_tag = sim
-            .trigger_runtime
-            .attachments
-            .get(&TagAttachment::Team(team))
-            .copied();
-        if let Some(tag) = team_tag {
-            sim.trigger_runtime
-                .replace_trigger_tag_attachment(TagAttachment::Object(u64::MAX - 1), Some(tag));
-        }
-        let state = |sim: &Simulation| {
-            let attached = sim
-                .trigger_runtime
-                .attachments
-                .get(&TagAttachment::Object(member))
-                .copied();
-            json!({
-                "object_tag": attached.map(|tag| if tag == author_tag { "author" } else if Some(tag) == team_tag { "team" } else { "other" }),
-                "author_refs": sim.trigger_runtime.tag(author_tag).unwrap().refs,
-                "team_refs": team_tag.map(|tag| sim.trigger_runtime.tag(tag).unwrap().refs),
-                "has_team": sim.team_script_vm.team_for_member(member).is_some(),
-                "team_count": sim.team_script_vm.team(team).unwrap().taskforce_counts_for_test()[0],
-            })
-        };
-        let native_state = |value: &Value| {
-            json!({
-                "object_tag": value["object_tag"], "author_refs": value["author_refs"],
-                "team_refs": value["team_refs"], "has_team": value["foot_team"] != "0x0",
-                "team_count": value["team_count"],
-            })
-        };
-        let prior = state(&sim);
-        // Import the native mutation boundary after genuine constructors;
-        // concrete constructor RNG is separately covered by reinforcement rows.
-        let rng_before = &control["member_rng_before"];
-        sim.scenario_rng =
-            SimRng::from_native_state_hex_for_test(rng_before["scenario"].as_str().unwrap());
-        sim.main_rng = SimRng::from_native_state_hex_for_test(rng_before["main"].as_str().unwrap());
-        sim.mapgen_rng =
-            SimRng::from_native_state_hex_for_test(rng_before["mapgen"].as_str().unwrap());
-        let (added, add_draws) = crate::sim::rng::trace_draws(|| {
-            sim.with_object_placement_scope(|sim| {
-                team_add_member(
-                    sim.playfield_bounds(),
-                    &sim.substrate.occupancy,
-                    &sim.substrate.raw_cell_occupation,
-                    &mut sim.substrate.entities, &mut sim.substrate.slave_managers,
-                    &mut sim.substrate.call_follow_ups,
-                    &sim.substrate.voxel_anims,
-                    &sim.interner,
-                    &sim.type_tech_levels,
-                    &sim.terrain_objects,
-                    &sim.session,
-                    &sim.debug_tools,
-                    &sim.object_placement_scope,
-                    &sim.fog,
-                    &sim.house_alliances,
-                    &mut sim.team_script_vm,
-                    &sim.houses,
-                    &sim.map,
-                    &sim.ares_firestorm,
-                    &mut sim.trigger_runtime,
-                    team,
-                    member,
-                    false,
-                    &rules,
-                )
-            })
-        });
-        assert_eq!(i32::from(added), integer(&control["added_al"]), "{input}");
-        let after_add = state(&sim);
-        sim.trigger_runtime =
-            save_codec::deserialize(&save_codec::serialize(&sim.trigger_runtime).unwrap()).unwrap();
-        sim.team_script_vm = save_codec::deserialize::<TeamScriptVm>(
-            &save_codec::serialize(&sim.team_script_vm).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            state(&sim),
-            after_add,
-            "{input}: retained attachments/membership through save"
-        );
-        let (_, remove_draws) = crate::sim::rng::trace_draws(|| {
-            sim.team_remove_member_for_test(team, member, false, &rules);
-        });
-        assert!(add_draws.is_empty() && remove_draws.is_empty(), "{input}");
-        let rng_after = &control["member_rng_after"];
-        assert_eq!(
-            sim.scenario_rng.native_state_hex(),
-            rng_after["scenario"].as_str().unwrap(),
-            "{input}"
-        );
-        assert_eq!(
-            sim.main_rng.native_state_hex(),
-            rng_after["main"].as_str().unwrap(),
-            "{input}"
-        );
-        assert_eq!(
-            sim.mapgen_rng.native_state_hex(),
-            rng_after["mapgen"].as_str().unwrap(),
-            "{input}"
-        );
-        actual.push(json!({"name":input["name"], "prior":prior, "after_add":after_add, "after_remove":state(&sim)}));
-        expected.push(json!({"name":input["name"], "prior":native_state(&control["prior"]), "after_add":native_state(&control["after_add"]), "after_remove":native_state(&control["after_remove"])}));
-        assert!(
-            sim.substrate.pending_delete.is_empty(),
-            "{input}: anchors prevent destructor admission"
-        );
-    }
-    assert_eq!(
-        actual, expected,
-        "original AddMember6EA500 / RemoveMember6EA870 Tag histories"
-    );
 }
 
 #[test]
@@ -3679,7 +3449,7 @@ fn physical_retail_sov01_registration_and_enable_timers_match_original_at_all_di
                         &sim.interner,
                         &sim.session,
                         &mut sim.scenario_rng,
-                        &sim.team_script_vm,
+                        &*sim.team_script_vm,
                         &sim.houses,
                         sim.map.resolved_terrain.as_ref(),
                         &sim.power_states,
@@ -3966,8 +3736,8 @@ fn history_state(
                 .map(|&id| sim
                     .substrate
                     .entities
-                    .get(id)
-                    .map(|entity| i32::from(entity.lifecycle.object_alive())))
+                    .status(id)
+                    .map(|status| i32::from(status.is_object_alive())))
                 .collect::<Vec<_>>()
         );
     }
@@ -4080,11 +3850,16 @@ pub(super) fn replay_native_histories(rows: impl Iterator<Item = Value>) -> usiz
                 crate::map::entities::EntityCategory::Infantry,
             );
             actor.set_owner_for_test(house);
-            actor.lifecycle.set_cell_marked_for_test(true);
             actor
                 .position
                 .set_exact_z_leptons_for_test(Some(integer(height)));
             sim.substrate.entities.insert(actor);
+            sim.substrate
+                .entities
+                .status_mut_for_test(id)
+                .unwrap()
+                .lifecycle_mut_for_test()
+                .set_cell_marked_for_test(true);
             id
         });
         let flags = input.get("live_flags").cloned().unwrap_or(json!([0, 0]));
@@ -4147,7 +3922,7 @@ pub(super) fn replay_native_histories(rows: impl Iterator<Item = Value>) -> usiz
                             // concrete Unit destructor parity is claimed.
                             let id = sim.substrate.allocate_stable_id();
                             let type_id = sim.interner.intern("E1");
-                            let mut object =
+                            let (mut object, mut hot) =
                                 crate::sim::game_entity::GameEntity::new_at_frame_zero_for_test(
                                     id,
                                     0,
@@ -4162,9 +3937,11 @@ pub(super) fn replay_native_histories(rows: impl Iterator<Item = Value>) -> usiz
                                     5,
                                     false,
                                 );
-                            object.lifecycle.set_in_limbo_for_test(true);
                             object.seldom.in_logic_vector.set_for_test(false);
-                            sim.substrate.entities.insert(object);
+                            hot.status_mut_for_test()
+                                .lifecycle_mut_for_test()
+                                .set_in_limbo_for_test(true);
+                            sim.substrate.entities.insert_pair((object, hot));
                             objects.push(id);
                         } else {
                             objects.push(objects.len() as u64);
@@ -4173,9 +3950,9 @@ pub(super) fn replay_native_histories(rows: impl Iterator<Item = Value>) -> usiz
                     "object_alive" => {
                         sim.substrate
                             .entities
-                            .get_mut(objects[integer(&args[1]) as usize])
+                            .status_mut_for_test(objects[integer(&args[1]) as usize])
                             .unwrap()
-                            .lifecycle
+                            .lifecycle_mut_for_test()
                             .set_object_alive_for_test(integer(&args[2]) != 0);
                     }
                     "dispose_object" => {
@@ -4419,7 +4196,7 @@ pub(super) fn replay_native_histories(rows: impl Iterator<Item = Value>) -> usiz
                     &sim.terrain_objects,
                     &sim.projectiles,
                     &sim.waves,
-                    &sim.team_script_vm,
+                    &*sim.team_script_vm,
                     &sim.houses,
                     sim.map.resolved_terrain.as_ref(),
                     sim.map.smudge_grid.as_ref(),

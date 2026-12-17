@@ -1,12 +1,10 @@
 //! Browser host boundary. App remains the owner of the frontend and match lifecycle.
 pub(crate) use crate::render::graphics_loss;
-pub(crate) mod ime;
 pub(crate) mod loop_wake;
-pub(crate) mod mobile_hud;
-pub(crate) mod pointer_lock;
 pub(crate) mod retail_reader;
 #[cfg(feature = "wasm-threads")]
-pub(crate) mod sim_worker;
+pub(crate) use vera20k_render::sim_worker;
+pub(crate) use vera20k_app_leaf::web::{host, ime};
 
 use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
@@ -23,24 +21,17 @@ pub use wasm_bindgen_rayon::init_thread_pool;
 // browser's main thread, the only thread that runs these exports and `App`.
 // `App` and the audio code take them from here; nothing else holds them.
 thread_local! {
-    static STATUS: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
     static WRITE: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
     static REMOVE: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
-    static REPLAY: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
     static LIFECYCLE: RefCell<crate::browser_lifecycle::Lifecycle> = RefCell::new(Default::default());
     static ON_LIFECYCLE: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
-    static WAKE: RefCell<Option<winit::event_loop::EventLoopProxy<()>>> = const { RefCell::new(None) };
     /// `spawn_leave()` / `spawn_resign()` requests for the running launch.
     static SPAWN_ACTIONS: RefCell<std::collections::VecDeque<crate::app::SpawnAction>> =
         const { RefCell::new(std::collections::VecDeque::new()) };
     static MUSIC: RefCell<Option<crate::audio::music::MusicPlayer>> = const { RefCell::new(None) };
-    /// The mod folder the next launch plays (`set_mod`); `None` is the original game.
-    static MOD: RefCell<Option<String>> = const { RefCell::new(None) };
     /// A file arriving in parts (`import_begin`, `import_part`).
     static PENDING: RefCell<Option<PendingImport>> = const { RefCell::new(None) };
     static SFX: RefCell<Option<crate::audio::sfx::SfxPlayer>> = const { RefCell::new(None) };
-    /// The Lock Cursor option the page sets (`set_lock_cursor_override`).
-    static LOCK_CURSOR_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Set the Lock Cursor option (`[VERA] LockCursorInMatch=`) on or off over
@@ -49,12 +40,10 @@ thread_local! {
 /// starting.
 #[wasm_bindgen]
 pub fn set_lock_cursor_override(on: Option<bool>) {
-    LOCK_CURSOR_OVERRIDE.with(|slot| slot.set(on));
+    host::set_lock_cursor_override(on);
 }
 
-pub(crate) fn lock_cursor_override() -> Option<bool> {
-    LOCK_CURSOR_OVERRIDE.with(std::cell::Cell::get)
-}
+pub(crate) use host::{status, wake};
 pub(crate) use crate::render::web_host::canvas;
 
 #[wasm_bindgen(module = "/src/web/screenshot.js")]
@@ -67,13 +56,6 @@ extern "C" {
 /// composed canvas as PNG; the desktop's synchronous PCX readback is separate.
 pub(crate) fn download_screenshot() {
     download_canvas_screenshot(&canvas());
-}
-
-pub(crate) fn status(message: &str) {
-    let callback = STATUS.with(|slot| slot.borrow().clone());
-    if let Some(callback) = callback {
-        let _ = callback.call1(&JsValue::NULL, &message.into());
-    }
 }
 
 /// Install before starting. Receives structured match-ended, engine-exited,
@@ -142,7 +124,7 @@ pub(crate) fn engine_exited() {
     ime::remove();
     MUSIC.with(|slot| slot.borrow_mut().take());
     SFX.with(|slot| slot.borrow_mut().take());
-    WAKE.with(|slot| slot.borrow_mut().take());
+    host::clear_wake_proxy();
     crate::render::web_host::set_canvas(None);
     emit_lifecycle(LIFECYCLE.with(|slot| slot.borrow_mut().exited()));
 }
@@ -157,17 +139,8 @@ fn request_spawn_action(action: crate::app::SpawnAction) -> Result<(), JsValue> 
         return Err(JsValue::from_str("No start_spawn launch is running"));
     }
     SPAWN_ACTIONS.with(|actions| actions.borrow_mut().push_back(action));
-    wake();
+    host::wake();
     Ok(())
-}
-
-/// Run the event loop's next pass now, even while it waits.
-fn wake() {
-    WAKE.with(|slot| {
-        if let Some(proxy) = slot.borrow().as_ref() {
-            let _ = proxy.send_event(());
-        }
-    });
 }
 
 /// docs/en/spawn.md "Scripted leave and resign": leave the running multiplayer
@@ -265,7 +238,7 @@ fn relative_path(name: &str) -> Result<(), JsValue> {
     Ok(())
 }
 
-/// Where the retail files are, config.toml's `ra2_dir` (`config_text`).
+/// Where the retail files are, the browser's fixed asset root.
 const RETAIL_DIRECTORY: &str = "/retail";
 
 /// Open the retail files the next games read, on demand, from the page's
@@ -324,9 +297,7 @@ pub fn import_spawn_file(name: &str, bytes: Vec<u8>) -> Result<(), JsValue> {
     Ok(())
 }
 
-/// A mod's folder name in the in-memory Mods folder, as config.toml's
-/// `[paths] mod` names it: one plain folder, nothing a TOML string or a path
-/// would read differently.
+/// One plain folder in the browser's in-memory Mods directory.
 fn mod_folder(folder: &str) -> Result<(), JsValue> {
     if folder.is_empty()
         || folder.len() > 64
@@ -371,8 +342,8 @@ pub fn import_mod_file(folder: &str, name: &str, bytes: Vec<u8>) -> Result<(), J
 pub fn remove_mod(folder: &str) -> Result<u32, JsValue> {
     mod_folder(folder)?;
     idle("Remove mod files")?;
-    if MOD.with(|slot| slot.borrow().as_deref() == Some(folder)) {
-        MOD.with(|slot| *slot.borrow_mut() = None);
+    if crate::util::config::web_mod().as_deref() == Some(folder) {
+        crate::util::config::set_web_mod(None);
     }
     let path = format!("{}/{folder}", crate::util::config::WEB_MODS_DIR);
     Ok(crate::util::file_system::forget_tree(path) as u32)
@@ -380,14 +351,14 @@ pub fn remove_mod(folder: &str) -> Result<u32, JsValue> {
 
 /// The mod the next `start_spawn`, `start_game` or `probe` plays: a folder
 /// imported with `import_mod_file`, or none for the original game. It reads
-/// as config.toml's `[paths] mod` does on the desktop (app::mods).
+/// as VERA.INI's `[Paths] Mod` does on the desktop (app::mods).
 #[wasm_bindgen]
 pub fn set_mod(folder: Option<String>) -> Result<(), JsValue> {
     if let Some(folder) = &folder {
         mod_folder(folder)?;
     }
     idle("Choose the mod")?;
-    MOD.with(|slot| *slot.borrow_mut() = folder);
+    crate::util::config::set_web_mod(folder);
     Ok(())
 }
 
@@ -538,26 +509,7 @@ pub fn set_persistence_callbacks(write: js_sys::Function, remove: js_sys::Functi
 /// Persistence is separate: whatever its callbacks report must be restorable.
 #[wasm_bindgen]
 pub fn set_replay_callback(callback: js_sys::Function) {
-    REPLAY.with(|slot| *slot.borrow_mut() = Some(callback));
-}
-
-pub(crate) fn has_replay_callback() -> bool {
-    REPLAY.with(|slot| slot.borrow().is_some())
-}
-
-pub(crate) fn hand_over_replay(name: &str, bytes: &[u8]) -> anyhow::Result<()> {
-    // Release the slot before calling user JS, which may register a callback.
-    let Some(callback) = REPLAY.with(|slot| slot.borrow().clone()) else {
-        return Ok(());
-    };
-    callback
-        .call2(
-            &JsValue::NULL,
-            &name.into(),
-            &js_sys::Uint8Array::from(bytes),
-        )
-        .map_err(|error| anyhow::anyhow!("Host replay callback failed: {error:?}"))?;
-    Ok(())
+    host::set_replay_callback(callback);
 }
 
 #[wasm_bindgen]
@@ -719,7 +671,6 @@ pub fn version() -> String {
 #[wasm_bindgen]
 pub fn probe(map_name: Option<String>) -> Result<String, JsValue> {
     let error = |error: anyhow::Error| JsValue::from_str(&format!("{error:#}"));
-    install_config();
     let map = match map_name {
         Some(name) => {
             relative_path(&name)?;
@@ -734,18 +685,72 @@ pub fn probe(map_name: Option<String>) -> Result<String, JsValue> {
     let config = crate::util::config::GameConfig::load().map_err(error)?;
     let profile = crate::app::spawn_probe::existing_profile(config.paths.settings_dir());
     crate::app::spawn_probe::init_probe_language(config.paths.settings_dir(), &profile, None);
-    let personal_rules = crate::app::spawn_probe::existing_personal_rules(&profile);
     let report = crate::app::spawn_probe::probe(
         &config,
-        personal_rules,
+        profile.personal_rules(),
         crate::app::frontend::startup_options::RetailStartupOptions::default().media_archive_mode,
         map.as_deref(),
-        // The mod `set_mod` chose, as config.toml names it on the desktop.
+        // The mod `set_mod` chose, as VERA.INI names it on the desktop.
         crate::app::mods::launch_mod(&config.paths, None)
             .map_err(|message| JsValue::from_str(&message))?,
         // The Ares setting the browser's VERA.INI holds, as its start reads it.
         profile.ares(),
         profile.kratos(),
+        None,
+    )
+    .map_err(error)?;
+    serde_json::to_string(&report).map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
+/// docs/en/spawn.md "Start probe": the same report as desktop
+/// `vera20k --probe --start`, as a JSON string, for the launch file imported
+/// as `spawn_name` with `import_spawn_file` beside its map, read as a preview
+/// (its transport is not read), from the retail files mounted with
+/// `mount_retail` and the mod `set_mod` chose. Like `probe`, it needs no
+/// running engine and loads the rules synchronously (seconds).
+#[wasm_bindgen]
+pub fn probe_start(spawn_name: String) -> Result<String, JsValue> {
+    let error = |error: anyhow::Error| JsValue::from_str(&format!("{error:#}"));
+    relative_path(&spawn_name)?;
+    let path = format!("{SPAWN_DIRECTORY}/{spawn_name}");
+    if !crate::util::file_system::is_file(&path) {
+        return Err(JsValue::from_str(&format!(
+            "launch file not found: {spawn_name}"
+        )));
+    }
+    let request =
+        crate::app::frontend::cncnet_spawn::SpawnRequest::read_preview(std::path::Path::new(&path))
+            .map_err(error)?;
+    let config = crate::util::config::GameConfig::load().map_err(error)?;
+    let profile = crate::app::spawn_probe::existing_profile(config.paths.settings_dir());
+    crate::app::spawn_probe::init_probe_language(config.paths.settings_dir(), &profile, None);
+    let report = crate::app::spawn_probe::start_probe(
+        &config,
+        &profile,
+        crate::app::mods::launch_mod(&config.paths, None)
+            .map_err(|message| JsValue::from_str(&message))?,
+        None,
+        request,
+    )
+    .map_err(error)?;
+    serde_json::to_string(&report).map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
+/// docs/en/spawn.md "Art check": the same report as desktop
+/// `vera20k --probe --art-check`, as a JSON string, from the retail files
+/// mounted with `mount_retail` and the mod `set_mod` chose. It needs no
+/// running engine and loads the rules once per theater (seconds).
+#[wasm_bindgen]
+pub fn probe_art() -> Result<String, JsValue> {
+    let error = |error: anyhow::Error| JsValue::from_str(&format!("{error:#}"));
+    let config = crate::util::config::GameConfig::load().map_err(error)?;
+    let profile = crate::app::spawn_probe::existing_profile(config.paths.settings_dir());
+    crate::app::spawn_probe::init_probe_language(config.paths.settings_dir(), &profile, None);
+    let report = crate::app::spawn_probe::art_probe(
+        &config,
+        &profile,
+        crate::app::mods::launch_mod(&config.paths, None)
+            .map_err(|message| JsValue::from_str(&message))?,
         None,
     )
     .map_err(error)?;
@@ -761,7 +766,6 @@ pub fn probe(map_name: Option<String>) -> Result<String, JsValue> {
 /// thread reads the retail files (`retail_reader`).
 #[wasm_bindgen(unchecked_return_type = "Promise<{ report: string; bytes: Uint8Array }>")]
 pub fn generate_map(input: String) -> js_sys::Promise {
-    install_config();
     let map = crate::util::config::GameConfig::load()
         .and_then(|config| crate::app::random_map_file::generate_from_game(&config, None, &input))
         .map_err(|error| format!("{error:#}"));
@@ -786,20 +790,6 @@ fn generated_map(
         &js_sys::Uint8Array::from(map.bytes.as_slice()),
     )?;
     Ok(value.into())
-}
-
-fn install_config() {
-    crate::util::file_system::import_file("/config.toml", config_text().into_bytes());
-}
-
-/// The config.toml the next launch reads: the imported game folder, and the
-/// mod `set_mod` chose (its name holds nothing to escape: `mod_folder`).
-fn config_text() -> String {
-    let mut text = format!("[paths]\nra2_dir = \"{RETAIL_DIRECTORY}\"\n");
-    if let Some(folder) = MOD.with(|slot| slot.borrow().clone()) {
-        text.push_str(&format!("mod = \"{folder}\"\n"));
-    }
-    text
 }
 
 fn run(
@@ -829,10 +819,9 @@ fn run(
     LIFECYCLE
         .with(|slot| slot.borrow_mut().start(external))
         .map_err(|error| JsValue::from_str(&error))?;
-    install_config();
-    WAKE.with(|slot| *slot.borrow_mut() = Some(event_loop.create_proxy()));
+    host::set_wake_proxy(event_loop.create_proxy());
     crate::render::web_host::set_canvas(Some(canvas));
-    STATUS.with(|slot| *slot.borrow_mut() = Some(on_status));
+    host::set_status_callback(on_status);
     status(&crate::i18n::tr("VERA:StartingEngine"));
     event_loop.spawn_app(loop_wake::PacedApp::new(app));
     Ok(())

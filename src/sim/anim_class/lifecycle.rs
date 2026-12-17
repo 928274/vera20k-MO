@@ -629,21 +629,17 @@ pub(super) fn intern_presentation_chain<'r>(
     }
 }
 
-/// Whether presentation anim `id` rides an owner its UnInit has ended.
+/// Whether a presentation anim lost its owner or the owner no longer exists.
 pub(crate) fn presentation_anim_orphaned(
     entities: &EntityStore,
     anims: &AnimStore,
     id: AnimId,
 ) -> bool {
-    anims
-        .get(id)
-        .filter(|anim| anim.is_presentation())
-        .and_then(|anim| anim.owner_entity)
-        .is_some_and(|owner| {
-            entities
-                .get(owner)
-                .is_none_or(|entity| !entity.lifecycle.object_alive())
-        })
+    anims.get(id).is_some_and(|anim| {
+        anim.is_presentation()
+            && (anim.runtime.inactive
+                || anim.owner_entity.is_some_and(|owner| !entities.is_object_alive(owner)))
+    })
 }
 
 impl Simulation {
@@ -714,7 +710,12 @@ pub(crate) fn anim_owner_coords(
             z: centre.z,
         });
     }
-    Some(anim_owner_world_coords(entities.get(owner_id)?, terrain))
+    let (owner, owner_status) = entities.get_with_status(owner_id)?;
+    Some(anim_owner_world_coords(
+        owner,
+        owner_status.on_bridge(),
+        terrain,
+    ))
 }
 
 /// Anim Destroy's owner callback (Techno710410 -> Object5F6DA0) clears
@@ -1049,6 +1050,27 @@ impl crate::sim::world::ObjectSubstrate {
         };
         anim.invoker = invoker;
         anim.invoker_house = house;
+        true
+    }
+
+    /// Phobos `AnimTypeExt::ProcessDestroyAnims`' death-unit facts
+    /// (`Ext/AnimType/Body.cpp:55-70`): `FromDeathUnit` and the inherited
+    /// facing/turret facts a `CreateUnit` anim consumes.
+    pub(crate) fn set_anim_death_facts(
+        &mut self,
+        id: AnimId,
+        from_death_unit: bool,
+        facing: Option<u8>,
+        has_turret: bool,
+        turret_facing: Option<u16>,
+    ) -> bool {
+        let Some(anim) = self.anims.get_mut(id) else {
+            return false;
+        };
+        anim.from_death_unit = from_death_unit;
+        anim.death_unit_facing = facing;
+        anim.death_unit_has_turret = has_turret;
+        anim.death_unit_turret_facing = turret_facing;
         true
     }
 

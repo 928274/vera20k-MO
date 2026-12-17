@@ -25,6 +25,7 @@ pub const LAUNCHER_LABEL_SPECS: &[(&str, &str)] = &[
     ("GUI:OptionsMenu", "Options"),
     ("GUI:MainMenu", "Main Menu"),
     ("GUI:Keyboard", "Keyboard"),
+    ("GUI:Sound", "Sound"),
     ("GUI:DisplayOptions", "Display Options"),
     ("GUI:GameOptions", "Game Options"),
     ("GUI:UIOptions", "UI Options"),
@@ -277,44 +278,24 @@ pub struct AudioOutputChoice {
 pub enum LauncherButton {
     /// Keyboard, Mods or Main Menu: one of gamemd's parent exits.
     Exit(LauncherParentResult),
-    /// A category in the right-hand column: shows that category's page.
+    /// Show a settings category from the column or a Game Controls shortcut.
     Category(Category),
-    /// The in-game menu's Options, under its Game Controls: the main menu's
-    /// column takes the menu's place, on its first page.
-    InGameOptions,
-    /// The foot of that column, where Resume stands on the menu: the menu
-    /// and its Game Controls page again.
+    /// Step out of the categories or return to the pause menu.
     InGameBack,
     /// Check for Updates on the General page.
     CheckForUpdates,
     /// Edit Layout on the Interface page.
     EditLayout,
+    #[cfg(target_os = "android")]
+    ResetPlacementOffset,
     /// The Esc menu's Set Window Size: the window goes back to how a launch opens it.
     SetWindowSize,
-    /// The in-game menu's Keyboard, which opens gamemd's in-game `0xA3`.
+    /// Open the in-game Keyboard dialog.
     InGameKeyboard,
-    /// The in-game menu's Sound, which opens gamemd's Sound Controls (`0xB8`)
-    /// and its song list.
+    /// Open Themes, including music selection and the volume sliders.
     InGameSound,
-    /// VERA's link on the in-game General page to the Experimental page: the
-    /// column's seven rows are all a 640x480 sidebar has.
+    /// Link from the in-game General page to Experimental settings.
     InGameExperimental,
-}
-
-impl LauncherButton {
-    /// Whether it sits among the page's own controls, rather than being one
-    /// of the right-hand column's.
-    pub const fn on_page(self) -> bool {
-        matches!(
-            self,
-            Self::CheckForUpdates
-                | Self::EditLayout
-                | Self::SetWindowSize
-                | Self::InGameKeyboard
-                | Self::InGameSound
-                | Self::InGameExperimental
-        )
-    }
 }
 
 /// VERA's battle zoom: the Options combo that took the place of gamemd's
@@ -915,6 +896,80 @@ impl ClientFont {
     }
 }
 
+/// `[VERA] LeftSupportPowerLayout=`: how the experimental Left Support Powers
+/// & Superweapons sidebar arranges columns. Client presentation only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LeftSupportPowerLayout {
+    /// Separate zones: Tactical Support (left) | Divider | Large Superweapons (right).
+    #[default]
+    Split,
+    /// Continuous multi-column grid flowing top-to-bottom, column-by-column.
+    Flow,
+}
+
+impl LeftSupportPowerLayout {
+    pub const CHOICES: [Self; 2] = [Self::Split, Self::Flow];
+
+    pub fn from_ini_value(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("flow") {
+            Self::Flow
+        } else {
+            Self::Split
+        }
+    }
+
+    pub const fn ini_value(self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::Flow => "flow",
+        }
+    }
+
+    pub fn label(self) -> String {
+        crate::i18n::tr(match self {
+            Self::Split => "VERA:LeftSupportPowerLayoutSplit",
+            Self::Flow => "VERA:LeftSupportPowerLayoutFlow",
+        })
+    }
+}
+
+/// `[VERA] LeftSupportPowerScale=`: cameo scale on the experimental Left
+/// Support Powers & Superweapons sidebar. Client presentation only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LeftSupportPowerScale {
+    /// 75% compact cameos (default) to fit more support powers per column.
+    #[default]
+    Compact75,
+    /// 100% full-size cameos matching the right sidebar.
+    Full100,
+}
+
+impl LeftSupportPowerScale {
+    pub const CHOICES: [Self; 2] = [Self::Compact75, Self::Full100];
+
+    pub fn from_ini_value(value: i32) -> Self {
+        if value == 100 {
+            Self::Full100
+        } else {
+            Self::Compact75
+        }
+    }
+
+    pub const fn ini_value(self) -> i32 {
+        match self {
+            Self::Compact75 => 75,
+            Self::Full100 => 100,
+        }
+    }
+
+    pub fn label(self) -> String {
+        crate::i18n::tr(match self {
+            Self::Compact75 => "VERA:LeftSupportPowerScale75",
+            Self::Full100 => "VERA:LeftSupportPowerScale100",
+        })
+    }
+}
+
 /// The page's lists. Each list's rows, face and picks come from
 /// `OptionsDialogState::shell_list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -950,6 +1005,10 @@ pub enum LauncherComboId {
     /// The `[VERA] AudioOutput=` list: the system default, or one playback
     /// device; applied at once ([`HAS_AUDIO_OUTPUT`]).
     AudioOutput,
+    /// Experimental: layout mode for the Left Support Powers sidebar (`Split` / `Flow`).
+    LeftSupportPowerLayout,
+    /// Experimental: cameo icon scale for the Left Support Powers sidebar (`75%` / `100%`).
+    LeftSupportPowerScale,
 }
 
 /// The retail captions of [`LAUNCHER_LABEL_SPECS`], read from the string table
@@ -984,6 +1043,12 @@ impl LauncherOptionsLabels {
     }
 }
 
+/// Android classic sidebar placement, in density-independent pixels from the finger.
+#[cfg(target_os = "android")]
+pub const DEFAULT_PLACEMENT_OFFSET: [i32; 2] = [-24, -32];
+#[cfg(target_os = "android")]
+pub const PLACEMENT_OFFSET_LIMIT: i32 = 64;
+
 /// The sliders, in [`LauncherOptionsValues::positions`] order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LauncherTrackbarId {
@@ -998,6 +1063,10 @@ pub enum LauncherTrackbarId {
     HouseColorStrength,
     /// Number of build cameos shown per sidebar row.
     SidebarColumns,
+    #[cfg(target_os = "android")]
+    PlacementOffsetX,
+    #[cfg(target_os = "android")]
+    PlacementOffsetY,
     /// The in-game menu's Game Speed, the slider of gamemd's Game Controls
     /// (`0xBBB` control `0x529`). The profile pack leaves it out: the menu
     /// sets it up with [`OptionsDialogState::set_in_game_controls`] and
@@ -1007,6 +1076,9 @@ pub enum LauncherTrackbarId {
 
 impl LauncherTrackbarId {
     pub const COUNT: usize = Self::GameSpeed as usize + 1;
+
+    #[cfg(target_os = "android")]
+    pub const OFFSET_AXES: [Self; 2] = [Self::PlacementOffsetX, Self::PlacementOffsetY];
 
     /// The names a plaque-less slider prints for its positions. The 0x497
     /// init sets each trackbar's range and position; every change sends
@@ -1036,6 +1108,8 @@ impl LauncherTrackbarId {
             Self::Score | Self::Sound | Self::Voice => 10,
             Self::GameSpeed => crate::ui::shell::game_speed::MAX_POSITION as u8,
             Self::SidebarColumns => (SidebarColumns::ALL.len() - 1) as u8,
+            #[cfg(target_os = "android")]
+            Self::PlacementOffsetX | Self::PlacementOffsetY => (PLACEMENT_OFFSET_LIMIT * 2) as u8,
             Self::HouseColorStrength => {
                 crate::rules::house_colors::STRENGTH_MAX - crate::rules::house_colors::STRENGTH_MIN
             }
@@ -1049,6 +1123,8 @@ impl LauncherTrackbarId {
         match self {
             Self::HouseColorStrength => crate::rules::house_colors::STRENGTH_MIN as i32,
             Self::SidebarColumns => 2,
+            #[cfg(target_os = "android")]
+            Self::PlacementOffsetX | Self::PlacementOffsetY => -PLACEMENT_OFFSET_LIMIT,
             _ => 0,
         }
     }
@@ -1058,6 +1134,8 @@ impl LauncherTrackbarId {
     pub const fn plaque_reserve(self) -> i32 {
         match self {
             Self::Score | Self::Sound | Self::Voice | Self::SidebarColumns => 50,
+            #[cfg(target_os = "android")]
+            Self::PlacementOffsetX | Self::PlacementOffsetY => 50,
             _ => 0,
         }
     }
@@ -1090,7 +1168,8 @@ pub enum LauncherCheckboxId {
     OriginalShape,
     /// The startup splash, the menu movie, the offline Skirmish background
     /// and the LAN/WOL lobby backgrounds use Yuri's Revenge's art instead of
-    /// Red Alert 2's.
+    /// Red Alert 2's. The music also plays only Yuri's Revenge's own songs,
+    /// without VERA's appended RA2 ones.
     ///
     /// User-set scope: this box switches only those surfaces. Every other
     /// shell screen follows gamemd's ordinary asset lookup (see
@@ -1112,6 +1191,13 @@ pub enum LauncherCheckboxId {
     /// the command bar, from the next battle (`[VERA] TouchControls=`).
     #[cfg(target_os = "android")]
     TouchControls,
+    #[cfg(target_os = "android")]
+    TouchCameraStick,
+    #[cfg(target_os = "android")]
+    PinchZoom,
+    /// Optional touch gestures with the classic sidebar only.
+    #[cfg(target_os = "android")]
+    ClassicTouch,
     /// Alternative controls: left selects, right commands.
     RightClickOrders,
     /// In Place Beacon mode a left click on the radar places the beacon there.
@@ -1181,10 +1267,30 @@ pub enum LauncherCheckboxId {
     /// Experimental: the sidebar splits Vehicles into Vehicles, Aircraft and
     /// Naval tabs (`[VERA] SidebarSixTabs=`), under `ExperimentalMaster`.
     SidebarSixTabs,
+    /// Experimental: every factory building has its own production queue
+    /// (`[VERA] PerFactoryQueues=`), under `ExperimentalMaster`. A rule
+    /// switch the next offline scenario reads (`rules::personal_rules`);
+    /// network games play without it.
+    PerFactoryQueues,
+    /// Experimental: moves support powers and superweapons to a C&C 3-style
+    /// unlimited multi-column left sidebar (`[VERA] LeftSupportPowerBar=`),
+    /// under `ExperimentalMaster`.
+    LeftSupportPowerBar,
+    /// Experimental: shows `#1..#N` silo index badges on multi-building
+    /// superweapon slots in the Left Support Powers bar
+    /// (`[VERA] LeftSupportPowerNumbers=`), default off.
+    LeftSupportPowerNumbers,
+    /// Experimental: draw the local player's build area perimeter while
+    /// placing a building (`[VERA] BuildPerimeter=`), default on.
+    BuildPerimeter,
+    /// `[VERA] SkirmishCheats=`: allow offline cheat codes and the in-game
+    /// Cheat Panel in offline Skirmish and Campaign. Default off; never
+    /// admitted in online matches or replays.
+    AllowCheats,
 }
 
 impl LauncherCheckboxId {
-    pub const COUNT: usize = Self::SidebarSixTabs as usize + 1;
+    pub const COUNT: usize = Self::AllowCheats as usize + 1;
 
     /// Whether the box is an experimental feature under `ExperimentalMaster`.
     pub const fn is_experimental(self) -> bool {
@@ -1192,7 +1298,14 @@ impl LauncherCheckboxId {
         if matches!(self, Self::TouchHudCompactDrawers) {
             return true;
         }
-        matches!(self, Self::SidebarSixTabs)
+        matches!(
+            self,
+            Self::SidebarSixTabs
+                | Self::PerFactoryQueues
+                | Self::LeftSupportPowerBar
+                | Self::LeftSupportPowerNumbers
+                | Self::BuildPerimeter
+        )
     }
 
     /// Whether a toggle publishes: retail's three apply with the accepted
@@ -1224,7 +1337,7 @@ impl Setting {
 
     /// Whether this build has it: the browser's has no VSync, High Refresh
     /// Rate or HD Map Previews, and only Windows has a Graphics API to pick.
-    const fn available(self) -> bool {
+    pub const fn available(self) -> bool {
         match self {
             Self::Checkbox(
                 LauncherCheckboxId::VSync | LauncherCheckboxId::HighRefreshRateInBattle,
@@ -1240,6 +1353,8 @@ impl Setting {
 /// A row of the settings table: a setting, the page it sits on, its caption
 /// and its status help, retail's string-table keys or VERA's own labels.
 pub struct Row {
+    /// Persistent desktop options protocol ID, independent of row order.
+    pub id: &'static str,
     pub setting: Setting,
     pub page: Category,
     pub caption: &'static str,
@@ -1259,6 +1374,7 @@ macro_rules! row {
     };
     ($page:ident, $kind:ident($id:ident), $caption:expr, $help:expr) => {
         Row {
+            id: stringify!($id),
             setting: Setting::$kind($kind::$id),
             page: Category::$page,
             caption: $caption,
@@ -1328,6 +1444,12 @@ pub const ROWS: &[Row] = {
         row!(Gameplay, Checkbox(CustomEndGameScore), "CustomEndGameScore"),
         row!(Gameplay, Checkbox(CustomEndGameMovie), "CustomEndGameMovie"),
         row!(Gameplay, Checkbox(CommanderFeedback), "CommanderFeedback"),
+        row!(
+            Gameplay,
+            Checkbox(AllowCheats),
+            "VERA:SkirmishCheats",
+            "VERA:SkirmishCheatsHelp"
+        ),
         row!(Interface, List(Sidebar), "Sidebar"),
         row!(Interface, List(SidebarColumns), "SidebarColumns"),
         row!(Interface, Checkbox(HdRadar), "HdRadar"),
@@ -1394,6 +1516,16 @@ pub const ROWS: &[Row] = {
         row!(Controls, Checkbox(ScrollWheelQueue), "ScrollWheelQueue"),
         #[cfg(target_os = "android")]
         row!(Controls, Checkbox(TouchControls), "TouchControls"),
+        #[cfg(target_os = "android")]
+        row!(Controls, Checkbox(TouchCameraStick), "TouchCameraStick"),
+        #[cfg(target_os = "android")]
+        row!(Controls, Checkbox(PinchZoom), "PinchZoom"),
+        #[cfg(target_os = "android")]
+        row!(Controls, Checkbox(ClassicTouch), "ClassicTouch"),
+        #[cfg(target_os = "android")]
+        row!(Controls, Slider(PlacementOffsetX), "PlacementOffsetX"),
+        #[cfg(target_os = "android")]
+        row!(Controls, Slider(PlacementOffsetY), "PlacementOffsetY"),
         row!(Controls, Checkbox(LockCursor), "LockCursor"),
         row!(General, List(Language), "Language"),
         row!(General, List(Font), "Font"),
@@ -1420,12 +1552,34 @@ pub const ROWS: &[Row] = {
             Checkbox(ExperimentalMaster),
             "ExperimentalMaster"
         ),
+        row!(Experimental, Checkbox(BuildPerimeter), "BuildPerimeter"),
         row!(Experimental, Checkbox(SidebarSixTabs), "SidebarSixTabs"),
+        row!(Experimental, Checkbox(PerFactoryQueues), "PerFactoryQueues"),
         #[cfg(target_os = "android")]
         row!(
             Experimental,
             Checkbox(TouchHudCompactDrawers),
             "TouchHudCompactDrawers"
+        ),
+        row!(
+            Experimental,
+            Checkbox(LeftSupportPowerBar),
+            "LeftSupportPowerBar"
+        ),
+        row!(
+            Experimental,
+            List(LeftSupportPowerLayout),
+            "LeftSupportPowerLayout"
+        ),
+        row!(
+            Experimental,
+            List(LeftSupportPowerScale),
+            "LeftSupportPowerScale"
+        ),
+        row!(
+            Experimental,
+            Checkbox(LeftSupportPowerNumbers),
+            "LeftSupportPowerNumbers"
         ),
         // The caption is the in-game menu's own; the help retail's for the Game
         // Options speed slider.
@@ -1435,23 +1589,6 @@ pub const ROWS: &[Row] = {
             "",
             "STT:GameOptSliderSpeed"
         ),
-    ]
-};
-
-/// The in-game menu's Game Controls page: gamemd's `0xBBB` settings and the
-/// three volumes of its Sound child, each also on its own page.
-const GAME_CONTROLS: [Setting; 8] = {
-    use LauncherCheckboxId as Check;
-    use LauncherTrackbarId as Slider;
-    [
-        Setting::Slider(Slider::GameSpeed),
-        Setting::Slider(Slider::Scroll),
-        Setting::Slider(Slider::Score),
-        Setting::Slider(Slider::Sound),
-        Setting::Slider(Slider::Voice),
-        Setting::Checkbox(Check::TargetLines),
-        Setting::Checkbox(Check::ShowHidden),
-        Setting::Checkbox(Check::Tooltips),
     ]
 };
 
@@ -1471,8 +1608,7 @@ pub enum Category {
     /// VERA's Experimental page, beside Enhancements under the main menu's Options.
     Experimental,
     Extensions,
-    /// The in-game menu's first page, which its own Game Controls button
-    /// shows ([`GAME_CONTROLS`]). No column button.
+    /// Quick settings reached from the pause menu.
     GameControls,
 }
 
@@ -1489,14 +1625,12 @@ impl Category {
 
     /// The page's controls, top to bottom: the build's own.
     pub fn settings(self) -> Vec<Setting> {
-        let rows = ROWS
-            .iter()
-            .filter(|row| row.page == self && self != Self::GameControls)
-            .map(|row| row.setting);
-        let game_controls = GAME_CONTROLS
-            .into_iter()
-            .filter(|_| self == Self::GameControls);
-        rows.chain(game_controls)
+        if self == Self::GameControls {
+            return shell::GAME_CONTROLS.map(|(setting, _)| setting).to_vec();
+        }
+        ROWS.iter()
+            .filter(|row| row.page == self)
+            .map(|row| row.setting)
             .filter(|setting| setting.available())
             .collect()
     }
@@ -1561,6 +1695,8 @@ pub enum LauncherOptionsEvent {
     /// The HD art list's pick, applied to the next frame.
     HdLookSelected(HdLook),
     FontSelected(ClientFont),
+    LeftSupportPowerLayoutSelected(LeftSupportPowerLayout),
+    LeftSupportPowerScaleSelected(LeftSupportPowerScale),
     DisplaySelected(DisplayTarget),
     /// The Output Device list's pick: a device id, empty for the system
     /// default. Both outputs move to it at once.
@@ -1573,6 +1709,8 @@ pub enum LauncherOptionsEvent {
     SetWindowSizeRequested,
     /// VERA's team-colour strength, as the level the profile stores.
     HouseColorStrengthChanged(u8),
+    #[cfg(target_os = "android")]
+    PlacementOffsetChanged([i32; 2]),
     ScorePreview(f32),
     SoundPreview(f32),
     VoicePreview(f32),
@@ -1632,6 +1770,8 @@ pub struct LauncherOptionsValues {
     /// Whether HD art is on.
     pub hd_look: HdLook,
     pub font: ClientFont,
+    pub left_support_power_layout: LeftSupportPowerLayout,
+    pub left_support_power_scale: LeftSupportPowerScale,
     /// Whether the running mod brings an HD art pack: without one the list
     /// offers only Off and its help names what it needs.
     pub hd_look_available: bool,
@@ -1648,16 +1788,37 @@ impl Default for LauncherOptionsValues {
             C::RenderInterpolation,
             C::HdMapPreviews,
             C::CommanderFeedback,
+            C::BuildPerimeter,
             #[cfg(target_os = "android")]
             C::TouchControls,
+            #[cfg(target_os = "android")]
+            C::TouchCameraStick,
+            #[cfg(target_os = "android")]
+            C::PinchZoom,
             #[cfg(target_os = "android")]
             C::TouchHudCompactDrawers,
         ] {
             checks[on as usize] = true;
         }
+        use LauncherTrackbarId as S;
+        let mut positions = [0; S::COUNT];
+        for (id, value) in [
+            (S::Detail, 1),
+            (S::Difficulty, 1),
+            (S::Scroll, 3),
+            (S::Score, 4),
+            (S::Sound, 7),
+            (S::Voice, 7),
+        ] {
+            positions[id as usize] = value;
+        }
+        #[cfg(target_os = "android")]
+        for (id, value) in S::OFFSET_AXES.into_iter().zip(DEFAULT_PLACEMENT_OFFSET) {
+            positions[id as usize] = (value - id.value_base()) as u8;
+        }
         Self {
             checks,
-            positions: [1, 1, 3, 4, 7, 7, 0, 0, 0],
+            positions,
             sidebar: SidebarSize::default(),
             sidebar_columns: SidebarColumns::default(),
             health_bars: HealthBarMode::default(),
@@ -1669,6 +1830,8 @@ impl Default for LauncherOptionsValues {
             color_vision: ColorVisionMode::default(),
             hd_look: HdLook::default(),
             font: ClientFont::default(),
+            left_support_power_layout: LeftSupportPowerLayout::default(),
+            left_support_power_scale: LeftSupportPowerScale::default(),
             hd_look_available: false,
         }
     }
@@ -1759,10 +1922,9 @@ pub struct OptionsDialogState {
     /// Window Size button names.
     launch_window_size: (u32, u32),
     /// The in-game menu's Game Speed caption and one value name per
-    /// position, and its Sound button caption.
+    /// position.
     game_speed_caption: String,
     game_speed_names: Vec<String>,
-    in_game_sound_label: String,
     /// Whether the dialog is the in-game menu's: a running match greys what
     /// it keeps as it began.
     in_match: bool,
@@ -1836,7 +1998,6 @@ impl OptionsDialogState {
             launch_window_size: (0, 0),
             game_speed_caption: String::new(),
             game_speed_names: Vec::new(),
-            in_game_sound_label: String::new(),
             in_match: false,
             launcher_audio_available,
             pending_cues: Vec::new(),
@@ -1946,6 +2107,14 @@ impl OptionsDialogState {
     /// output device (`Audio__HasOutputDevice @ 0x00407000`). VERA's in-game
     /// menu also greys the ones a match keeps as it began.
     pub const fn trackbar_enabled(&self, id: LauncherTrackbarId) -> bool {
+        #[cfg(target_os = "android")]
+        if matches!(
+            id,
+            LauncherTrackbarId::PlacementOffsetX | LauncherTrackbarId::PlacementOffsetY
+        ) {
+            return self.values.checks[LauncherCheckboxId::ClassicTouch as usize]
+                && !self.values.checks[LauncherCheckboxId::TouchControls as usize];
+        }
         (!id.is_audio() || self.launcher_audio_available) && !(self.in_match && id.fixed_in_match())
     }
 
@@ -1959,6 +2128,10 @@ impl OptionsDialogState {
             LauncherButton::InGameSound => self.launcher_audio_available,
             LauncherButton::CheckForUpdates => !self.in_match,
             LauncherButton::EditLayout => self.in_match,
+            #[cfg(target_os = "android")]
+            LauncherButton::ResetPlacementOffset => {
+                self.trackbar_enabled(LauncherTrackbarId::PlacementOffsetX)
+            }
             _ => true,
         }
     }
@@ -1984,36 +2157,28 @@ impl OptionsDialogState {
     }
 
     /// Make this the in-game menu's dialog: give its Game Speed slider its
-    /// caption, the name of each position's speed and where it stands, and
-    /// the Sound button its caption. The slider runs over the positions
+    /// caption, the name of each position's speed and where it stands.
+    /// The slider runs over the positions
     /// named; a position past its end shows as its first.
     pub fn set_in_game_controls(
         &mut self,
         speed_caption: String,
         speed_names: Vec<String>,
         speed_position: u8,
-        sound_label: String,
     ) {
         let speed = LauncherTrackbarId::GameSpeed;
         self.game_speed_caption = speed_caption;
         self.game_speed_names = speed_names;
         self.values[speed] =
             admitted_initial_position(speed_position.into(), self.trackbar_maximum(speed));
-        self.in_game_sound_label = sound_label;
         self.in_match = true;
     }
 
     /// After a language or String Keys change: refresh the in-game Game Speed
-    /// and Sound captions without moving the Game Speed slider.
-    pub fn set_in_game_labels(
-        &mut self,
-        speed_caption: String,
-        speed_names: Vec<String>,
-        sound_label: String,
-    ) {
+    /// captions without moving the Game Speed slider.
+    pub fn set_in_game_labels(&mut self, speed_caption: String, speed_names: Vec<String>) {
         self.game_speed_caption = speed_caption;
         self.game_speed_names = speed_names;
-        self.in_game_sound_label = sound_label;
     }
 
     /// The slider's last position. VERA: the in-game Game Speed slider ends
@@ -2055,6 +2220,13 @@ impl OptionsDialogState {
             LauncherTrackbarId::Score => LauncherOptionsEvent::ScorePreview(volume),
             LauncherTrackbarId::Sound => LauncherOptionsEvent::SoundPreview(volume),
             LauncherTrackbarId::Voice => LauncherOptionsEvent::VoicePreview(volume),
+            #[cfg(target_os = "android")]
+            LauncherTrackbarId::PlacementOffsetX | LauncherTrackbarId::PlacementOffsetY => {
+                LauncherOptionsEvent::PlacementOffsetChanged(
+                    LauncherTrackbarId::OFFSET_AXES
+                        .map(|axis| i32::from(self.values[axis]) + axis.value_base()),
+                )
+            }
             LauncherTrackbarId::SidebarColumns => {
                 self.pending_cues.push(PageCue::ListClick);
                 let columns = SidebarColumns::ALL[usize::from(position)];
@@ -2090,7 +2262,28 @@ impl OptionsDialogState {
             return self.values[LauncherCheckboxId::ExperimentalMaster]
                 && self.values[LauncherCheckboxId::SidebarSixTabs];
         }
-        !id.is_experimental() || self.values[LauncherCheckboxId::ExperimentalMaster]
+        match id {
+            #[cfg(target_os = "android")]
+            LauncherCheckboxId::ClassicTouch => !self.values[LauncherCheckboxId::TouchControls],
+            LauncherCheckboxId::LeftSupportPowerNumbers => {
+                self.values[LauncherCheckboxId::ExperimentalMaster]
+                    && self.values[LauncherCheckboxId::LeftSupportPowerBar]
+            }
+            _ => !id.is_experimental() || self.values[LauncherCheckboxId::ExperimentalMaster],
+        }
+    }
+
+    /// Whether a list takes clicks: the Left Support Powers sidebar's sub-lists
+    /// grey out while either the master switch or the left bar box is off, and
+    /// keep their saved selections.
+    pub(crate) fn combo_enabled(&self, id: LauncherComboId) -> bool {
+        match id {
+            LauncherComboId::LeftSupportPowerLayout | LauncherComboId::LeftSupportPowerScale => {
+                self.values[LauncherCheckboxId::ExperimentalMaster]
+                    && self.values[LauncherCheckboxId::LeftSupportPowerBar]
+            }
+            _ => true,
+        }
     }
 
     fn set_checkbox(&mut self, id: LauncherCheckboxId, checked: bool) {
@@ -2136,6 +2329,8 @@ impl OptionsDialogState {
             E::ColorVisionModeSelected(mode) => v.color_vision = *mode,
             E::HdLookSelected(look) => v.hd_look = *look,
             E::FontSelected(font) => v.font = *font,
+            E::LeftSupportPowerLayoutSelected(layout) => v.left_support_power_layout = *layout,
+            E::LeftSupportPowerScaleSelected(scale) => v.left_support_power_scale = *scale,
             E::DisplaySelected(display) if *display == self.display => return,
             E::DisplaySelected(display) => self.display = display.clone(),
             E::AudioOutputSelected(id) if *id == self.audio_output => return,
@@ -2452,6 +2647,26 @@ mod tests {
             state.checkbox_enabled(C::SmoothSidebar),
             "other boxes stay live"
         );
+        // Left Support Powers bar follows the master switch, and its sub-controls
+        // require both the master switch and the left bar box.
+        assert!(!state.checkbox_enabled(C::LeftSupportPowerBar));
+        assert!(!state.checkbox_enabled(C::LeftSupportPowerNumbers));
+        assert!(!state.combo_enabled(LauncherComboId::LeftSupportPowerLayout));
+        assert!(!state.combo_enabled(LauncherComboId::LeftSupportPowerScale));
+        state.set_checkbox(C::ExperimentalMaster, true);
+        assert!(state.checkbox_enabled(C::LeftSupportPowerBar));
+        assert!(!state.checkbox_enabled(C::LeftSupportPowerNumbers));
+        assert!(!state.combo_enabled(LauncherComboId::LeftSupportPowerLayout));
+        state.set_checkbox(C::LeftSupportPowerBar, true);
+        assert!(state.checkbox_enabled(C::LeftSupportPowerNumbers));
+        assert!(state.combo_enabled(LauncherComboId::LeftSupportPowerLayout));
+        assert!(state.combo_enabled(LauncherComboId::LeftSupportPowerScale));
+        state.set_checkbox(C::LeftSupportPowerNumbers, true);
+        state.set_checkbox(C::ExperimentalMaster, false);
+        assert!(state.shell_checkbox_checked(C::LeftSupportPowerBar));
+        assert!(state.shell_checkbox_checked(C::LeftSupportPowerNumbers));
+        assert!(!state.checkbox_enabled(C::LeftSupportPowerNumbers));
+        assert!(!state.combo_enabled(LauncherComboId::LeftSupportPowerLayout));
     }
 
     /// Every control is on exactly one page of the column or the in-game
@@ -2480,9 +2695,10 @@ mod tests {
         );
         assert_eq!(
             count(|s| matches!(s, Setting::List(_))),
-            // Eleven common lists, including Font and HD Art, plus the
-            // platform-dependent Graphics API and Output Device lists.
-            11 + usize::from(HAS_GRAPHICS_API) + usize::from(HAS_AUDIO_OUTPUT)
+            // Thirteen common lists, including Font, HD Art, and Left Support Power
+            // bar layout & scale, plus the platform-dependent Graphics API and
+            // Output Device lists.
+            13 + usize::from(HAS_GRAPHICS_API) + usize::from(HAS_AUDIO_OUTPUT)
         );
         for (index, setting) in placed.iter().enumerate() {
             assert!(!placed[index + 1..].contains(setting), "{setting:?}");

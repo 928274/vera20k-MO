@@ -47,39 +47,7 @@ use crate::sim::mission::MissionType;
 use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::terrain_object::TerrainObjectStore;
 
-/// Which weapon slot the unit is using for this engagement.
-///
-/// Used to resolve the correct FLH (firing offset) from art.ini:
-/// Primary → `PrimaryFireFLH`, Secondary → `SecondaryFireFLH`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub enum WeaponSlot {
-    Primary,
-    Secondary,
-    /// Battle Bunker crew selection. Value 2 is already the delayed support-beam hash tag.
-    BunkerAir = 3,
-}
-
-// Occupants supply this gun. Keeping it outside the authored slots leaves
-// primary/secondary queries (including a garrison's healing role) intact.
-pub(super) const BUNKER_AIR_WEAPON: i32 = i32::MAX;
-
-impl WeaponSlot {
-    pub(crate) fn from_index(index: i32) -> Self {
-        match index {
-            BUNKER_AIR_WEAPON => Self::BunkerAir,
-            1 => Self::Secondary,
-            _ => Self::Primary,
-        }
-    }
-
-    pub(crate) fn index(self) -> i32 {
-        match self {
-            Self::Primary => 0,
-            Self::Secondary => 1,
-            Self::BunkerAir => BUNKER_AIR_WEAPON,
-        }
-    }
-}
+pub use vera20k_sim_world::sim::combat::{BUNKER_AIR_WEAPON, WeaponSlot};
 
 /// The modeled fields of a native WeaponStruct, borrowed at the query point.
 /// An existing record may have no WeaponType and still retain its FLH.
@@ -189,12 +157,14 @@ pub struct AttackerFacts {
 pub(crate) enum TargetFlight<'a> {
     Live {
         entity: &'a GameEntity,
+        status: crate::sim::entity_store::HotStatus,
         terrain: Option<&'a ResolvedTerrainGrid>,
         rules: &'a RuleSet,
         interner: &'a StringInterner,
     },
     InQuery {
         entity: &'a GameEntity,
+        status: crate::sim::entity_store::HotStatus,
         cells: &'a NativeCellQuery<'a>,
         rules: &'a RuleSet,
         interner: &'a StringInterner,
@@ -208,21 +178,25 @@ impl TargetFlight<'_> {
         match self {
             Self::Live {
                 entity,
+                status,
                 terrain,
                 rules,
                 interner,
             } => crate::sim::movement::air_movement::is_high_flying(
                 entity,
+                status,
                 terrain,
                 Some((rules, interner)),
             ),
             Self::InQuery {
                 entity,
+                status,
                 cells,
                 rules,
                 interner,
             } => crate::sim::movement::air_movement::is_high_flying_in_query(
                 entity,
+                status,
                 cells,
                 Some((rules, interner)),
             ),
@@ -295,6 +269,8 @@ impl ParasiteVictimFacts {
     /// `tools/spatial_oracle/parasite_water_gate.json`.
     pub(crate) fn of(
         target: &GameEntity,
+        status: crate::sim::entity_store::HotStatus,
+        health: super::Health,
         target_obj: &ObjectType,
         terrain: Option<&ResolvedTerrainGrid>,
     ) -> Self {
@@ -309,9 +285,9 @@ impl ParasiteVictimFacts {
             infectable: matches!(
                 target.category(),
                 EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Aircraft
-            ) && !target.lifecycle.in_limbo()
-                && target.lifecycle.object_alive()
-                && target.health.current() != 0
+            ) && !status.in_limbo()
+                && status.is_object_alive()
+                && health.current() != 0
                 && target.parasite.eater().is_none()
                 && target_obj.parasiteable
                 && target.bunker.link().installed_in().is_none(),
@@ -412,7 +388,7 @@ pub fn weapon_damage_value(
     super::fire_error::weapon_damage_value(
         obj.turret_count,
         obj.is_gattling,
-        attacker_facts(entity, obj).current_weapon_number,
+        entity.current_weapon_number(),
         |slot| {
             get_weapon(entity, obj, slot, entities, rules, interner)
                 .map(|weapon| weapon.damage.wrapping_add(weapon.ambient_damage))
@@ -521,7 +497,7 @@ pub(crate) fn uses_elite_weapon(obj: &ObjectType, veterancy: u16, index: usize) 
 }
 
 /// `GetWeapon(0)` weapon id at the given veterancy.
-pub(crate) fn primary_for_tier(obj: &ObjectType, veterancy: u16) -> Option<&str> {
+pub fn primary_for_tier(obj: &ObjectType, veterancy: u16) -> Option<&str> {
     weapon_for_index(obj, veterancy, 0).and_then(|record| record.weapon_id)
 }
 
@@ -675,15 +651,6 @@ pub(crate) fn open_topped_cargo_range(
     shortest
 }
 
-fn current_weapon_index(obj: &ObjectType, facts: AttackerFacts) -> i32 {
-    // GetCurrentWeapon70E1A0 reads CurrentWeaponNumber only with HasTurrets.
-    if obj.turret_count > 0 {
-        facts.current_weapon_number
-    } else {
-        0
-    }
-}
-
 /// `TechnoClass::GetCurrentWeapon @ 0x0070E1A0` (vt+0x3F4): GetWeapon
 /// (vt+0x3F8, [`get_weapon`]) of the gunner slot of a `TurretCount>0` type,
 /// slot 0 otherwise, so an occupied building answers its firing occupant's
@@ -695,7 +662,11 @@ pub fn current_weapon<'r>(
     rules: &'r RuleSet,
     interner: &StringInterner,
 ) -> Option<&'r WeaponType> {
-    let index = current_weapon_index(obj, attacker_facts(entity, obj));
+    let index = if obj.turret_count > 0 {
+        entity.current_weapon_number()
+    } else {
+        0
+    };
     get_weapon(entity, obj, index, entities, rules, interner)
 }
 
@@ -1219,7 +1190,7 @@ pub fn resolve_weapon_index<'a>(
         index,
         entities,
         interner,
-        entity.attack_target.target(),
+        entities.attack_target_of(entity.stable_id()),
     )
 }
 
@@ -1282,7 +1253,21 @@ fn open_transport_weapon(in_open_transport: bool, obj: &ObjectType) -> Option<i3
 ///   `MissileSpawn=` child (`0x0054E47D`; any other child crashes). Dormant:
 ///   arms C/D return 0 first for a type without both weapons, as every retail
 ///   `MissileSpawn=` type is.
-pub fn attacker_facts(entity: &GameEntity, obj: &ObjectType) -> AttackerFacts {
+pub fn attacker_facts(
+    entity: &GameEntity,
+    mission: crate::sim::mission::MissionCom,
+    obj: &ObjectType,
+) -> AttackerFacts {
+    attacker_facts_with_effective_mission(entity, mission.effective(), obj)
+}
+
+/// Build [`AttackerFacts`] when the caller already carries the attacker's
+/// effective mission selector without a full [`MissionCom`] copy.
+pub(crate) fn attacker_facts_with_effective_mission(
+    entity: &GameEntity,
+    effective_mission: crate::sim::mission::MissionId,
+    obj: &ObjectType,
+) -> AttackerFacts {
     let kind = TechnoKind::from_category(entity.category());
     let deploy_fire_active = match kind {
         // Infantry5218F3..52190B reads Doing27..30, as predicate522510. The
@@ -1305,7 +1290,7 @@ pub fn attacker_facts(entity: &GameEntity, obj: &ObjectType) -> AttackerFacts {
         // `TechnoClass+0x1CC DrainTarget`, the live drain link (GSI-09.01).
         drain_target_active: entity.drain.target().is_some(),
         // `MissionClass::GetCurrentMission @ 0x005B3040`: current, else queued.
-        mission_is_unload: entity.mission.effective().known() == Some(MissionType::Unload),
+        mission_is_unload: effective_mission.known() == Some(MissionType::Unload),
         is_overpowered_building: entity.building.tesla_charge.is_overpowered(),
         aircraft_spawn_collision: false,
         ammo: entity.ammo().map_or(-1, |ammo| ammo.current()),
@@ -1316,6 +1301,7 @@ pub fn attacker_facts(entity: &GameEntity, obj: &ObjectType) -> AttackerFacts {
 /// (headless fixtures) reads the occupied cell as clear land.
 pub(crate) fn techno_target_facts<'a>(
     target: &'a GameEntity,
+    target_status: crate::sim::entity_store::HotStatus,
     target_obj: &'a ObjectType,
     terrain: Option<&'a ResolvedTerrainGrid>,
     is_ally: bool,
@@ -1332,11 +1318,12 @@ pub(crate) fn techno_target_facts<'a>(
         kind: TechnoKind::from_category(target.category()),
         flight: TargetFlight::Live {
             entity: target,
+            status: target_status,
             terrain,
             rules,
             interner,
         },
-        on_bridge: target.on_bridge(),
+        on_bridge: target_status.on_bridge(),
         cell_land_type,
         submerged: target.cloak().is_some_and(|cloak| cloak.state() != 0),
         is_ally,
@@ -1607,8 +1594,10 @@ fn select_weapon_index_against_in_query_resolved(
                     attacker_entity.owner(),
                     target_entity.owner(),
                 );
+                let target_status = entities.status(target_id).unwrap_or_default();
                 let mut facts = techno_target_facts(
                     target_entity,
+                    target_status,
                     target_obj,
                     terrain,
                     is_ally,
@@ -1621,6 +1610,7 @@ fn select_weapon_index_against_in_query_resolved(
                 {
                     *flight = TargetFlight::InQuery {
                         entity: target_entity,
+                        status: target_status,
                         cells,
                         rules,
                         interner,
@@ -1789,7 +1779,7 @@ pub(crate) fn half_foundation(obj: &ObjectType) -> i32 {
 /// `[CombatDamage] OccupyWeaponRange=` (`Rules+0xF48`). InRange replaces the
 /// range with it shifted to leptons (`0x006F7288..0x006F729F`), and
 /// Greatest_Threat walks one ring beyond it (`0x006F9189..0x006F91A3`).
-pub fn occupied_reach_cells(obj: &ObjectType, rules: &RuleSet) -> i32 {
+pub(crate) fn occupied_reach_cells(obj: &ObjectType, rules: &RuleSet) -> i32 {
     if rules.ra2() {
         // Original RA2 has no [CombatDamage] OccupyWeaponRange override: the
         // garrison gun keeps its own WeaponType Range (AlliedOccupyW /
@@ -1985,7 +1975,7 @@ pub(crate) fn get_weapon_record<'r>(
         entities,
         rules,
         interner,
-        entity.attack_target.target(),
+        entities.attack_target_of(entity.stable_id()),
     )
 }
 
@@ -2149,7 +2139,11 @@ mod tests {
             &rules,
             host,
             obj,
-            &attacker_facts(host, obj),
+            &attacker_facts(
+                host,
+                world.substrate.entities.mission(1).unwrap_or_default(),
+                obj,
+            ),
             Some(&TargetFacts::Cell {
                 land_type: 0,
                 tile_in_water_set: false,
@@ -2293,7 +2287,7 @@ mod tests {
         let obj = rules.object("TURRET").unwrap();
         let mut entity = GameEntity::test_default(1, "TURRET", "Americans", 0, 0);
         entity.set_category_for_test(EntityCategory::Unit);
-        let mut attacker = attacker_facts(&entity, obj);
+        let mut attacker = attacker_facts(&entity, crate::sim::mission::MissionCom::default(), obj);
         attacker.current_weapon_number = 1;
         let sim = Simulation::new();
         let interner = crate::sim::intern::test_interner();

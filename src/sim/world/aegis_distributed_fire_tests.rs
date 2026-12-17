@@ -44,7 +44,7 @@ fn eligible_air_target(sim: &Simulation, rules: &RuleSet, aegis: u64) -> Option<
             rng: &sim.scenario_rng,
             alliances: &sim.house_alliances,
             active_wave_links: &sim.active_wave_links,
-            teams: &sim.team_script_vm,
+            teams: &*sim.team_script_vm,
             houses: &sim.houses,
             bridge_state: sim.map.bridge_state.as_ref(),
             zone_grid: sim.map.zone_grid.as_ref(),
@@ -98,15 +98,16 @@ impl GuardScene {
             // The player has seen the Kirov, a VehicleType: the campaign scan
             // gate needs +0x41B.
             crate::sim::arena_fixture::discover(&mut sim, id);
-            let actor = sim.substrate.entities.get(id).unwrap();
-            assert!(!actor.lifecycle.in_limbo());
-            assert!(actor.lifecycle.cell_marked());
-            assert!(actor.in_playfield());
+            let (actor, actor_status) = sim.substrate.entities.get_with_status(id).unwrap();
+            assert!(!actor_status.in_limbo());
+            assert!(actor_status.cell_marked());
+            assert!(actor_status.in_playfield());
             assert_eq!(actor.air_tracker_cell(), (x as i16, y as i16));
             assert!(actor.air_spatial_bucket().is_some());
             assert_eq!(
                 crate::sim::occupancy::cell_list_layer_for_entity(
                     actor,
+                    actor_status,
                     sim.map.resolved_terrain.as_ref()
                 ),
                 None,
@@ -118,10 +119,10 @@ impl GuardScene {
         let source = sim.substrate.entities.get(aegis).unwrap();
         assert!(sim.houses.get(&source.owner()).unwrap().is_human());
         assert_eq!(
-            source.mission.current(),
+            sim.substrate.entities.mission(aegis).unwrap().current(),
             MissionId::from_known(MissionType::Guard)
         );
-        assert_eq!(source.attack_target.target(), None);
+        assert_eq!(sim.substrate.entities.attack_target_of(aegis), None);
         let scan = sim.substrate.entities.passive_scan(aegis).unwrap();
         assert!(!scan.acquired());
         assert_eq!(scan.last_scan_frame(), 0);
@@ -202,8 +203,18 @@ fn distributed_guard_normal_and_elite_cycle_live_targets_and_reset_only_burst() 
             assert!(matches!(shot.target, TargetKind::Entity(id) if scene.targets.contains(&id)));
             fired.push(shot.target);
             let source = scene.sim.substrate.entities.get(scene.aegis).unwrap();
-            assert_eq!(source.mission.current().known(), Some(MissionType::Guard));
-            assert_eq!(source.attack_target.target(), None);
+            assert_eq!(
+                scene
+                    .sim
+                    .substrate
+                    .entities
+                    .mission(scene.aegis)
+                    .unwrap()
+                    .current()
+                    .known(),
+                Some(MissionType::Guard)
+            );
+            assert_eq!(scene.sim.substrate.entities.attack_target_of(scene.aegis), None);
             assert!(
                 !scene
                     .sim
@@ -245,7 +256,7 @@ fn distributed_guard_normal_and_elite_cycle_live_targets_and_reset_only_burst() 
                 .find(|bullet| {
                     bullet.source_id() == scene.aegis
                         && bullet.target()
-                            == shot.target.projectile_target(
+                            == crate::sim::combat::target_projectile_target(shot.target,
                                 &scene.sim.terrain_objects,
                                 scene.sim.map.resolved_terrain.as_ref(),
                             )
@@ -262,8 +273,8 @@ fn distributed_guard_normal_and_elite_cycle_live_targets_and_reset_only_burst() 
                 .sim
                 .substrate
                 .entities
-                .get(*id)
-                .is_some_and(|entity| entity.health.current() > 0)
+                .health(*id)
+                .is_some_and(|health| health.current() > 0)
         }));
     }
 }
@@ -295,7 +306,7 @@ fn distributed_explicit_attack_retains_target_and_elite_burst() {
             let shot = scene.next_shot();
             assert_eq!(shot.target, target);
             let source = scene.sim.substrate.entities.get(scene.aegis).unwrap();
-            assert_eq!(source.attack_target.target(), Some(target));
+            assert_eq!(scene.sim.substrate.entities.attack_target_of(scene.aegis), Some(target));
             assert!(source.distributed_fire_history().is_empty());
             assert_eq!(
                 source.seldom.weapon_burst.index(),
@@ -382,7 +393,7 @@ fn distributed_list_only_expiry_uses_common_broadcast_and_first_removal() {
             .timer(),
         timer
     );
-    assert_eq!(source.attack_target.target(), None);
+    assert_eq!(scene.sim.substrate.entities.attack_target_of(scene.aegis), None);
     assert_eq!(scene.sim.scenario_rng.state(), rng);
     assert_eq!(scene.sim.main_rng.state(), main);
     assert_eq!(scene.sim.mapgen_rng.state(), mapgen);
@@ -528,18 +539,16 @@ fn distributed_normal_load_clears_all_classes_before_strong_reference_validation
         loaded
             .substrate
             .entities
-            .get(actors[0])
+            .attack_target(actors[0])
             .unwrap()
-            .attack_target
             .target(),
         Some(TargetKind::Entity(actors[1]))
     );
     loaded
         .substrate
         .entities
-        .get_mut(actors[0])
+        .attack_target_mut_for_test(actors[0])
         .unwrap()
-        .attack_target
         .set_for_test(Some(TargetKind::Entity(u64::MAX)));
     loaded
         .substrate
@@ -574,7 +583,7 @@ fn distributed_scan_preserves_retained_bucket_order_across_reentry_and_movement(
             &scene.sim.fog,
             &scene.sim.house_alliances,
             &scene.sim.active_wave_links,
-            &scene.sim.team_script_vm,
+            &*scene.sim.team_script_vm,
             &scene.sim.houses,
             scene.sim.map.zone_grid.as_ref(),
             scene.sim.map.path_grid.as_deref(),
@@ -704,9 +713,8 @@ fn distributed_failed_fireat_remembers_argument_but_unit_attack_bypasses_tail() 
         assert_eq!(
             sim.substrate
                 .entities
-                .get(tank)
+                .attack_target(tank)
                 .unwrap()
-                .attack_target
                 .target(),
             None
         );
@@ -737,7 +745,7 @@ fn distributed_failed_fireat_remembers_argument_but_unit_attack_bypasses_tail() 
             before,
             "failed launch skips successful firing state"
         );
-        assert_eq!(source.attack_target.target(), None);
+        assert_eq!(sim.substrate.entities.attack_target_of(tank), None);
         assert_eq!(
             sim.substrate
                 .entities
@@ -799,7 +807,7 @@ fn distributed_building_attack_takes_the_common_history_tail() {
     assert_eq!(sim.projectiles.len(), 1);
     let source = sim.substrate.entities.get(pillbox).unwrap();
     assert_eq!(
-        source.attack_target.target(),
+        sim.substrate.entities.attack_target_of(pillbox),
         None,
         "native Building exception still clears Attack TarCom"
     );
@@ -837,7 +845,7 @@ fn distributed_collection_flat_entry_clears_but_class_early_return_preserves() {
         &scene.sim.fog,
         &scene.sim.house_alliances,
         &scene.sim.active_wave_links,
-        &scene.sim.team_script_vm,
+        &*scene.sim.team_script_vm,
         &scene.sim.houses,
         scene.sim.map.zone_grid.as_ref(),
         scene.sim.map.path_grid.as_deref(),
@@ -927,7 +935,7 @@ fn distributed_collection_flat_entry_clears_but_class_early_return_preserves() {
             rng: &sim.scenario_rng,
             alliances: &sim.house_alliances,
             active_wave_links: &sim.active_wave_links,
-            teams: &sim.team_script_vm,
+            teams: &*sim.team_script_vm,
             houses: &sim.houses,
             bridge_state: sim.map.bridge_state.as_ref(),
             zone_grid: sim.map.zone_grid.as_ref(),
@@ -956,7 +964,7 @@ fn distributed_collection_flat_entry_clears_but_class_early_return_preserves() {
             &sim.fog,
             &sim.house_alliances,
             &sim.active_wave_links,
-            &sim.team_script_vm,
+            &*sim.team_script_vm,
             &sim.houses,
             sim.map.zone_grid.as_ref(),
             sim.map.path_grid.as_deref(),

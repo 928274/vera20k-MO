@@ -538,6 +538,69 @@ fn color_descriptor(size: [u32; 2]) -> wgpu::TextureDescriptor<'static> {
 }
 
 #[test]
+#[ignore = "requires a wgpu adapter"]
+fn building_depth_mask_trims_the_extent_without_moving_the_draw_point() {
+    let gpu = Gpu::new();
+    for extended in [true, false] {
+        for (dx, dy) in [(2_i32, 1_i32), (-2, -1), (0, 0), (0, 8), (9, 0)] {
+            let mut body = Layer::solid(Shader::SpriteWrite, BLUE, -1.0);
+            body.instance.z_gradient = super::native_z::pack_building_z_gradient(true, extended)
+                | super::native_z::shp_frame_flag(extended);
+            body.instance.zshape_origin = [dx as f32, dy as f32];
+            body.z_bytes.fill(128);
+            body.hole(2, 1);
+            let pixels = gpu.render(&[body]);
+            for y in 0..SIDE {
+                for x in 0..SIDE {
+                    // Compressed rows keep the original sprite origin. Raw
+                    // frames start with the intersected source rectangle.
+                    let source = if extended {
+                        (x, y)
+                    } else {
+                        (x + dx.max(0) as u32, y + dy.max(0) as u32)
+                    };
+                    let draws = x + dx.unsigned_abs() < SIDE
+                        && y + dy.unsigned_abs() < SIDE
+                        && source != (2, 1);
+                    assert_eq!(
+                        pixels[(y * SIDE + x) as usize],
+                        if draws { BLUE } else { [0, 0, 0, 255] },
+                        "extended={extended}, mask offset ({dx},{dy}), pixel ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn a_clipped_roof_uses_the_shorter_depth_seed_and_original_mask_address() {
+    let gpu = Gpu::new();
+    let mut body = Layer::solid(Shader::SpriteWrite, BLUE, -1.0);
+    body.instance.z_gradient = super::native_z::pack_building_z_gradient(true, true);
+    body.instance.zshape_origin = [2.0, 1.0];
+    body.z_bytes.fill(128);
+    body.z_bytes[0] = 129;
+    body.z_bytes[SIDE as usize - 1] = 129;
+    // The overlap is seven rows high. At adjustment -1 the seed is
+    // DEFAULT_Z - 7. Only a positive depth byte beats terrain at that depth.
+    let pixels = gpu.render(&[Layer::solid(Shader::Terrain, RED, -7.0), body]);
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            // Column one on row two reads the last byte of the first
+            // mask row. Pixels before the start of the mask stay neutral.
+            let closer = matches!((x, y), (2, 1) | (1, 2));
+            assert_eq!(
+                pixels[(y * SIDE + x) as usize],
+                if closer { BLUE } else { RED },
+                "depth at ({x},{y})"
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires a wgpu adapter; run explicitly"]
 fn shaped_sprites_use_original_gradient_seed() {
     let native = crate::test_fixture::json("tools/spatial_oracle/ore_shape_clip.json");
@@ -613,6 +676,52 @@ fn depth_sprite_preserves_batch_tint_and_opacity() {
         baseline
             .iter()
             .all(|pixel| pixel[0] > 10 && pixel[1] > 10 && pixel[2] > 10)
+    );
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter; run explicitly"]
+fn composite_rect_flag_uses_zshape_origin_without_view_clip() {
+    use super::native_z::{
+        DEFAULT_Z, Z_GRADIENT_COMPOSITE_RECT_FLAG, pack_voxel_z_gradient, pack_z_gradient,
+        sprite_row_z,
+    };
+
+    let gpu = Gpu::new();
+    let probe_y = 6u32;
+    let probe_index = (probe_y * SIDE + 4) as usize;
+    let z_composite = sprite_row_z(ZGradient::Vertical, 2, 20, 0, probe_y as i32 - 2);
+    let z_padded = sprite_row_z(ZGradient::Vertical, 0, SIDE as i32, 0, probe_y as i32);
+    assert!(z_composite + 1 < z_padded);
+    let background = Layer::solid(Shader::Terrain, RED, (z_composite + 1 - DEFAULT_Z) as f32);
+
+    let render_with_gradient = |z_gradient: u32| {
+        let mut sprite = Layer::solid(Shader::SpriteRead, BLUE, 0.0);
+        sprite.instance.z_gradient = z_gradient;
+        sprite.instance.zshape_origin = [2.0, 20.0];
+        sprite.instance.draw_state = DrawState {
+            fx_params: [1.0, 0.0, 1.0, 5.0],
+            ..Default::default()
+        };
+        gpu.render(&[background.clone(), sprite])[probe_index]
+    };
+
+    // Unclipped composite rect seeds from zshape_origin and ignores view height 5.
+    assert_eq!(
+        render_with_gradient(
+            pack_z_gradient(ZGradient::Vertical, false) | Z_GRADIENT_COMPOSITE_RECT_FLAG
+        ),
+        BLUE
+    );
+    // Without the composite rect flag, zsprite_shader falls back to the padded quad.
+    assert_eq!(
+        render_with_gradient(pack_z_gradient(ZGradient::Vertical, false)),
+        RED
+    );
+    // With the view-clip flag, fragments at y = 6 are clipped by view height 5.
+    assert_eq!(
+        render_with_gradient(pack_voxel_z_gradient(ZGradient::Vertical, false)),
+        RED
     );
 }
 

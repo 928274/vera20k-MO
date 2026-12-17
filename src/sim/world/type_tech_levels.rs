@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::rules::object_type::{ObjectCategory, ObjectType};
 use crate::rules::ruleset::RuleSet;
-use crate::sim::snapshot::SnapshotRestoreError;
+use crate::sim::snapshot_restore::SnapshotRestoreError;
 
 use super::Simulation;
 use crate::sim::houses::Houses;
@@ -40,7 +40,7 @@ impl TypeTechLevels {
         }
     }
 
-    pub(crate) fn get(&self, object: &ObjectType) -> i32 {
+    pub fn get(&self, object: &ObjectType) -> i32 {
         self.changed[Self::category_index(object.category)]
             .get(object.id.as_str())
             .copied()

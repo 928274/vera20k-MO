@@ -9,7 +9,23 @@ use crate::sim::intern::InternedId;
 use crate::util::lookup_hash::{LookupMap, LookupSet};
 use std::collections::{BTreeMap, HashMap};
 
-pub use crate::sim::snapshot::SavedCameoId as CameoId;
+use crate::sim::production_types::BuildTypeId;
+
+/// A retained entry keeps the type array selected by its factory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CameoId {
+    Object(BuildTypeId),
+    SuperWeapon(InternedId),
+}
+
+impl From<CameoId> for crate::sim::saved_local_view::SavedCameoId {
+    fn from(id: CameoId) -> Self {
+        match id {
+            CameoId::Object(key) => Self::ClassifiedObject(key),
+            CameoId::SuperWeapon(name) => Self::SuperWeapon(name),
+        }
+    }
+}
 
 use super::SidebarTab;
 
@@ -904,7 +920,7 @@ impl CameoStrips {
         candidates: &[Cameo],
         visible_rows: usize,
         recalculate_builds: bool,
-        additions: &[InternedId],
+        additions: &[BuildTypeId],
         ares: bool,
     ) -> CameoReconcile {
         self.refresh_keys(candidates);
@@ -999,9 +1015,9 @@ impl CameoStrips {
     /// database or claim to exercise admission/comparison.
     #[cfg(any(test, feature = "test-support"))]
     pub fn layout_fixture(
-        options: &[crate::sim::production::BuildOption],
-        ready: &[crate::sim::production::ReadyBuildingView],
-        supers: &[crate::sim::superweapon::SuperWeaponView],
+        options: &[crate::sim::production_types::BuildOption],
+        ready: &[crate::sim::production_types::ReadyBuildingView],
+        supers: &[crate::sim::superweapon_view::SuperWeaponView],
     ) -> Self {
         let mut result = Self::default();
         result.strips[SidebarTab::Defense.tab_index()].extend(supers.iter().map(|item| Cameo {
@@ -1026,6 +1042,7 @@ impl CameoStrips {
                 )
             }))
         {
+            let id = category.build_type(id);
             let strip = &mut result.strips[SidebarTab::for_category(category).tab_index()];
             if !strip.iter().any(|entry| entry.id == CameoId::Object(id)) {
                 strip.push(Cameo {

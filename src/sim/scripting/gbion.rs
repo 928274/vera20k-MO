@@ -229,6 +229,7 @@ fn emit_beam(
         color,
         fade_start: NativeF32Bits::ONE,
         fade_end: NativeF32Bits::POSITIVE_ZERO,
+        follow: None,
     });
 }
 

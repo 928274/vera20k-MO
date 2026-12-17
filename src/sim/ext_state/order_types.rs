@@ -175,11 +175,37 @@ pub fn command_request(
             cell: Some((rx, ry)),
             id: -1,
         }),
-        Command::QueueProduction { type_id } => house(9, None, techno(type_id)),
-        Command::SuspendProduction { .. } => house(10, None, -1),
-        Command::CancelProductionByType { type_id, .. } => house(11, None, techno(type_id)),
+        Command::CameoAtFactory {
+            type_id,
+            category,
+            event,
+            ..
+        } => {
+            use crate::sim::command::ProductionEvent;
+            let number = match event {
+                ProductionEvent::Produce => 9,
+                ProductionEvent::Suspend => return house(10, None, -1),
+                ProductionEvent::Abandon | ProductionEvent::AbandonAll => 11,
+            };
+            let handle =
+                interner.type_handle_in_category(type_id, category.object_category(), rules)?;
+            house(number, None, i32::try_from(handle.0).ok()?)
+        }
+        Command::QueueProduction { type_id }
+        | Command::QueueProductionAtFactory { type_id, .. } => house(9, None, techno(type_id)),
+        Command::SuspendProduction { .. } | Command::SuspendProductionAtFactory { .. } => {
+            house(10, None, -1)
+        }
+        Command::CancelProductionByType { type_id, .. }
+        | Command::CancelProductionAtFactory { type_id, .. } => house(11, None, techno(type_id)),
         Command::PlaceReadyBuilding { type_id, rx, ry } => {
-            house(12, Some((rx, ry)), techno(type_id))
+            let handle = interner.type_handle_in_category(
+                type_id,
+                crate::rules::object_type::ObjectCategory::Building,
+                rules,
+            );
+            let id = handle.and_then(|h| i32::try_from(h.0).ok()).unwrap_or(-1);
+            house(12, Some((rx, ry)), id)
         }
         Command::SellBuilding { entity_id } => request(13, entity_id, 0, None),
         Command::ToggleRepair { entity_id } => request(14, entity_id, 0, None),
@@ -270,18 +296,22 @@ pub fn command_request(
 /// or the consecutive commands of one house with the same number and target,
 /// as a player's click sends them. Not saved: it starts again each frame.
 #[derive(Default)]
-pub struct CommandSerial {
+pub(crate) struct CommandSerial {
     frame: u32,
     groups: u32,
     last: Option<(InternedId, i32, u64, Option<(u16, u16)>)>,
 }
 
 impl CommandSerial {
-    pub fn begin_group(&mut self) {
+    pub(super) fn begin_group(&mut self) {
         self.last = None;
     }
 
-    pub fn serial(&mut self, frame: u32, key: (InternedId, i32, u64, Option<(u16, u16)>)) -> i64 {
+    pub(crate) fn serial(
+        &mut self,
+        frame: u32,
+        key: (InternedId, i32, u64, Option<(u16, u16)>),
+    ) -> i64 {
         if self.frame != frame {
             *self = Self {
                 frame,

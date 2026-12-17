@@ -337,7 +337,7 @@ fn seat_value(seat: SkirmishSetupSeat) -> String {
     )
 }
 
-#[cfg(all(test, tests_app_frontend))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
     use crate::skirmish_launch::LaunchCountry;
@@ -413,6 +413,15 @@ mod tests {
                             None,
                             LaunchStartPosition::Auto,
                             -2,
+                        ),
+                    },
+                    SkirmishSetupComputer {
+                        row_type: SkirmishAiRowType::Vera,
+                        seat: seat(
+                            SkirmishCountryChoice::Random,
+                            None,
+                            LaunchStartPosition::Auto,
+                            0,
                         ),
                     },
                     SkirmishSetupComputer {

@@ -22,10 +22,11 @@ fn takes_allied_building_arm(
     interner: &StringInterner,
     alliances: &HouseAlliances,
     entity: &crate::sim::game_entity::GameEntity,
+    status: crate::sim::entity_store::HotStatus,
     viewer: crate::sim::intern::InternedId,
     config: &vision::VisionConfig,
 ) -> bool {
-    crate::sim::world::Simulation::in_ally_bracket_walk(entity)
+    crate::sim::world::Simulation::in_ally_bracket_walk(status)
         && entity.category() == EntityCategory::Structure
         && entity.owner() != viewer
         && vision::reveal_admits(alliances, entity.owner(), viewer, config, interner)
@@ -220,7 +221,7 @@ pub(crate) fn close_alliance_walks(
     fog: &mut FogState,
     alliances: &HouseAlliances,
     projectiles: &ProjectileStore,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &mut Houses,
     reveal_viewers: &RevealViewers,
     path_grid_slot: &Option<std::sync::Arc<crate::sim::pathfinding::PathGrid>>,
@@ -486,11 +487,11 @@ pub(super) fn walk_map_sight(
         // is read once for all viewers.
         callback_viewers.clear();
         followups.clear();
-        let Some(entity) = substrate.entities.get(id) else {
+        let Some((entity, status)) = substrate.entities.get_with_status(id) else {
             continue;
         };
         let structure = entity.category() == EntityCategory::Structure;
-        if !crate::sim::world::Simulation::in_ally_bracket_walk(entity)
+        if !crate::sim::world::Simulation::in_ally_bracket_walk(status)
             || (skip_buildings && structure)
         {
             continue;
@@ -536,7 +537,9 @@ pub(super) fn walk_map_sight(
                     continue;
                 }
                 let allied = !human
-                    && takes_allied_building_arm(interner, alliances, entity, viewer, &config);
+                    && takes_allied_building_arm(
+                        interner, alliances, entity, status, viewer, &config,
+                    );
                 let followup = if human || allied {
                     callback_viewers.push(viewer);
                     if allied {
@@ -891,44 +894,78 @@ impl Simulation {
     /// `+0x3D5`, and an owner that is not `MultiplayPassive=`.
     pub(super) fn passes_alternate_reveal_gates(
         entity: &crate::sim::game_entity::GameEntity,
+        in_playfield: bool,
         config: &vision::VisionConfig,
     ) -> bool {
-        entity.in_playfield() && !config.passive_owner(entity.owner())
+        in_playfield && !config.passive_owner(entity.owner())
     }
 }
 
-/// The footprint `UpdateReveal(0, 0, 1, PlayerPtr, 0)` reveals for
-/// `current` past those gates: the source's sight as it stands. A fresh
-/// zero effective radius still writes250/254/260, then walks no cells.
+/// The footprint `UpdateReveal(0, 0, 1, PlayerPtr, radius)` reveals for
+/// `current` past those gates: the source's sight as it stands, or the radius
+/// Phobos passes (`RevealToAll.Radius=`). A fresh zero effective radius still
+/// writes250/254/260, then walks no cells.
 fn current_house_sight_footprint(
     interner: &StringInterner,
     fog: &FogState,
     terrain: Option<&ResolvedTerrainGrid>,
     entity: &crate::sim::game_entity::GameEntity,
+    status: crate::sim::entity_store::HotStatus,
     current: crate::sim::intern::InternedId,
     config: &vision::VisionConfig,
     height_grid: Option<&SightHeights>,
     rules: &RuleSet,
 ) -> Option<vision::SightAdmission> {
-    if !crate::sim::world::Simulation::passes_alternate_reveal_gates(entity, config) {
+    if !crate::sim::world::Simulation::passes_alternate_reveal_gates(
+        entity,
+        status.in_playfield(),
+        config,
+    ) {
         return None;
     }
     let ability = config.sight_ability(entity, interner, rules);
     vision::entity_sight_admission(
         fog,
         entity,
+        status.on_bridge(),
         current,
         config,
         height_grid.and_then(|heights| heights.cell_levels(terrain)),
         terrain,
         ability,
-        None,
+        reveal_to_all_radius_override(interner, entity, rules),
     )
+}
+
+/// Phobos `RevealToAll.Radius=`: `BuildingTypeExt::RevealToAll_Radius.Get(pType->Sight)`
+/// is the radius `UpdateSight` receives at `0x446816` (`BuildingClass::Place`)
+/// and `0x4ADE55` (`sub_4ADCD0`), replacing the elevation- and veteran-scaled
+/// sight. Native treats a zero radius as "compute it" (`0x0070B0A6`), so a
+/// zero answer keeps the computed sight; a negative one reveals no cells.
+/// None outside Phobos or without `RevealToAll=`.
+fn reveal_to_all_radius_override(
+    interner: &StringInterner,
+    entity: &crate::sim::game_entity::GameEntity,
+    rules: &RuleSet,
+) -> Option<i32> {
+    if !rules.phobos() {
+        return None;
+    }
+    let object = interner.object_type(entity.type_ref(), rules)?;
+    if !object.reveal_to_all {
+        return None;
+    }
+    let radius = object
+        .reveal_to_all_radius()
+        .unwrap_or_else(|| entity.sight_range());
+    (radius != 0).then_some(radius)
 }
 
 /// `TechnoClass::UpdateReveal(0, 0, 1, PlayerPtr, 0)` (`0x0070AF50`) for
 /// a source, as a computer house's
-/// `RevealToAll=` building opens (`0x00446816..0x00446829`). One logical
+/// `RevealToAll=` building opens (`0x00446816..0x00446829`). Phobos fills the
+/// radius argument from `RevealToAll.Radius=` instead of 0
+/// ([`reveal_to_all_radius_override`]). One logical
 /// client callback writes only that `PlayerPtr` map through
 /// `MapClass::RevealArea @ 0x005678E0` (`0x0070B17E..0x0070B1C2`), counted
 /// as that client's alternate source. Each call counts again;
@@ -1015,7 +1052,7 @@ fn reveal_sight_for_house(
     context: UninitContext<'_>,
 ) {
     let rules = context.rules();
-    let Some(entity) = entities.get(stable_id) else {
+    let Some((entity, status)) = entities.get_with_status(stable_id) else {
         return;
     };
     let source_owner = entity.owner();
@@ -1026,6 +1063,7 @@ fn reveal_sight_for_house(
         &*fog,
         terrain,
         entity,
+        status,
         current,
         &config,
         Some(&height_grid),
@@ -1202,21 +1240,29 @@ fn rereveal_sight_for_house(
     rules: &RuleSet,
 ) {
     let config = sight_reveal_config(playfield_bounds, playfield_size_height, &*houses, rules);
-    if !entities.get(stable_id).is_some_and(|entity| {
-        crate::sim::world::Simulation::passes_alternate_reveal_gates(entity, &config)
-    }) {
+    if !entities
+        .get_with_status(stable_id)
+        .is_some_and(|(entity, status)| {
+            crate::sim::world::Simulation::passes_alternate_reveal_gates(
+                entity,
+                status.in_playfield(),
+                &config,
+            )
+        })
+    {
         return;
     }
     let footprint = match fog.clear_sight_latch(stable_id, current) {
         Some(footprint) => Some(footprint),
         None => {
             let height_grid = sight_height_grid(&*fog, path_grid_slot, terrain, &config);
-            let entity = entities.get(stable_id).unwrap();
+            let (entity, status) = entities.get_with_status(stable_id).unwrap();
             current_house_sight_footprint(
                 interner,
                 &*fog,
                 terrain,
                 entity,
+                status,
                 current,
                 &config,
                 Some(&height_grid),

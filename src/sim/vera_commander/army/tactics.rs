@@ -97,7 +97,7 @@ pub(super) fn manage_flank_wing(
     tuning: &BrainTuning,
     dangers: Option<&Dangers>,
     state: &mut ArmyState,
-    orders: &mut Orders,
+    orders: &mut Orders<'_>,
     main: &[&Own],
     enemy_buildings: &[(u64, (u16, u16), InternedId)],
     log: &mut Vec<String>,
@@ -114,7 +114,7 @@ pub(super) fn manage_flank_wing(
             .filter(|unit| wing.units.contains(&unit.id))
             .collect();
         let release_to_rally = |state: &mut ArmyState,
-                                orders: &mut Orders,
+                                orders: &mut Orders<'_>,
                                 members: &[&Own],
                                 cell: (u16, u16),
                                 record_fail: bool|
@@ -342,7 +342,7 @@ pub(super) fn manage_flank_wing(
         if distance_sq(cell, state.target_cell) < FLANK_MIN_SEPARATION * FLANK_MIN_SEPARATION {
             continue;
         }
-        let Some(ty) = sim.interner.object_type(type_id, rules) else {
+        let Some(ty) = sim.interner().object_type(type_id, rules) else {
             continue;
         };
         let priority = if super::super::model::is_refinery(rules, ty) {
@@ -451,7 +451,7 @@ pub(super) fn manage_flank_wing(
         memory
             .objects
             .get(&target_id)
-            .map_or("?", |o| sim.interner.resolve(o.type_id)),
+            .map_or("?", |o| sim.interner().resolve(o.type_id)),
         target_cell,
         via,
         state.target_cell
@@ -540,13 +540,13 @@ pub(super) fn manage_siege_choppers(
     profiles: &Profiles,
     tuning: &BrainTuning,
     state: &mut ArmyState,
-    orders: &mut Orders,
+    orders: &mut Orders<'_>,
     log: &mut Vec<String>,
 ) {
     if !tuning.multi_tactics
         || module_claims(
-            &sim.houses,
-            &sim.ext_modules,
+            sim.houses(),
+            sim.ext_modules(),
             view.owner,
             vera20k_wasm_ext_abi::DOMAIN_ABILITIES,
         )
@@ -572,20 +572,20 @@ pub(super) fn manage_siege_choppers(
             continue;
         }
         let range = profile.deployed_range;
-        let has_target_in_range = view.seen.iter().any(|enemy| {
-            matches!(
-                enemy.kind,
-                Kind::Defense | Kind::Building | Kind::Vehicle | Kind::Harvester
-            ) && !profiles.get(enemy.type_id).is_some_and(|p| p.flies)
-                && distance_sq(enemy.cell, unit.cell) <= range * range
-        });
-        let has_target_nearby = view.seen.iter().any(|enemy| {
-            matches!(
-                enemy.kind,
-                Kind::Defense | Kind::Building | Kind::Vehicle | Kind::Harvester
-            ) && !profiles.get(enemy.type_id).is_some_and(|p| p.flies)
-                && distance_sq(enemy.cell, unit.cell) <= (range + 2) * (range + 2)
-        });
+        let targets = || {
+            view.seen.iter().filter(|enemy| {
+                (!tuning.next_gen || orders.needs_fire(enemy))
+                    && matches!(
+                        enemy.kind,
+                        Kind::Defense | Kind::Building | Kind::Vehicle | Kind::Harvester
+                    )
+                    && !profiles.get(enemy.type_id).is_some_and(|p| p.flies)
+            })
+        };
+        let has_target_in_range =
+            targets().any(|enemy| distance_sq(enemy.cell, unit.cell) <= range * range);
+        let has_target_nearby =
+            targets().any(|enemy| distance_sq(enemy.cell, unit.cell) <= (range + 2) * (range + 2));
         let enemy_underneath = view.seen.iter().any(|enemy| {
             enemy.kind.fights() && distance_sq(enemy.cell, unit.cell) <= 3 * 3
         });
@@ -605,9 +605,7 @@ pub(super) fn manage_siege_choppers(
                 }
                 // Focus nearest defense or building in artillery range before
                 // holding the chopper so advance() does not move it away.
-                if let Some(target) = view
-                    .seen
-                    .iter()
+                if let Some(target) = targets()
                     .filter(|e| {
                         matches!(e.kind, Kind::Defense | Kind::Building)
                             && distance_sq(e.cell, unit.cell) <= range * range
@@ -615,6 +613,9 @@ pub(super) fn manage_siege_choppers(
                     .min_by_key(|e| (e.kind != Kind::Defense, distance_sq(e.cell, unit.cell), e.id))
                 {
                     orders.attack(state, &[unit], target);
+                    if tuning.next_gen {
+                        record_siege_damage(sim, profiles, orders, unit, profile, target);
+                    }
                 }
                 orders.hold(unit.id);
             } else {
@@ -643,8 +644,7 @@ pub(super) fn manage_siege_choppers(
             && !enemy_underneath
             && reach_at(sim, MovementZone::Normal, unit.cell).is_some()
             && sim
-                .substrate
-                .occupancy
+                .occupancy()
                 .get(unit.cell.0, unit.cell.1)
                 .is_none_or(|occ| {
                     occ.iter_layer(MovementLayer::Ground)
@@ -654,12 +654,27 @@ pub(super) fn manage_siege_choppers(
             if orders.toggle_simple_deploy(state, unit) {
                 log.push(format!(
                     "siege deploy: {} {} sets up artillery at {:?}",
-                    sim.interner.resolve(unit.type_id),
+                    sim.interner().resolve(unit.type_id),
                     unit.id,
                     unit.cell
                 ));
             }
         }
+    }
+}
+
+fn record_siege_damage(
+    sim: &Simulation,
+    profiles: &Profiles,
+    orders: &mut Orders<'_>,
+    unit: &Own,
+    profile: &Profile,
+    enemy: &Seen,
+) {
+    if let Some(target) = profiles.get(enemy.type_id) {
+        let d = distance_sq(unit.cell, enemy.cell);
+        let damage = objective::damage_in_reach(sim, unit, profile, enemy, target, d);
+        orders.assign_damage(enemy, damage);
     }
 }
 
@@ -669,11 +684,12 @@ pub(super) fn manage_siege_choppers(
 ///
 /// Returns IDs of siege units given an explicit standoff target this think.
 pub(super) fn focus_siege_standoff(
+    sim: &Simulation,
     view: &View,
     profiles: &Profiles,
     tuning: &BrainTuning,
     state: &mut ArmyState,
-    orders: &mut Orders,
+    orders: &mut Orders<'_>,
     group: &[&Own],
 ) -> Vec<u64> {
     if !tuning.multi_tactics {
@@ -685,6 +701,7 @@ pub(super) fn focus_siege_standoff(
             continue;
         };
         if profile.siege_range < 8 || unit.deploy_transitioning || (profile.flies && !unit.deployed)
+            || (tuning.next_gen && orders.held(unit.id))
         {
             continue;
         }
@@ -694,7 +711,8 @@ pub(super) fn focus_siege_standoff(
             .seen
             .iter()
             .filter(|e| {
-                distance_sq(e.cell, unit.cell) <= reach * reach
+                (!tuning.next_gen || orders.needs_fire(e))
+                    && distance_sq(e.cell, unit.cell) <= reach * reach
                     && profiles.get(e.type_id).is_some_and(|their| {
                         (e.kind == Kind::Defense || their.power > 0) && profile.rate_vs(their) > 0
                     })
@@ -702,6 +720,9 @@ pub(super) fn focus_siege_standoff(
             .min_by_key(|e| (e.kind != Kind::Defense, distance_sq(e.cell, unit.cell), e.id));
         if let Some(target) = target {
             orders.attack(state, &[unit], target);
+            if tuning.next_gen {
+                record_siege_damage(sim, profiles, orders, unit, profile, target);
+            }
             orders.hold(unit.id);
             handled.push(unit.id);
         }
@@ -726,7 +747,7 @@ pub(super) fn manage_drain_fliers(
     tuning: &BrainTuning,
     dangers: Option<&Dangers>,
     state: &mut ArmyState,
-    orders: &mut Orders,
+    orders: &mut Orders<'_>,
     fliers: &[&Own],
     enemy_buildings: &[(u64, (u16, u16), InternedId)],
     raided: bool,
@@ -841,8 +862,8 @@ pub(super) fn manage_drain_fliers(
         log.push(format!(
             "drain op: {} {} heading to drain {} at {:?}",
             squad.len(),
-            sim.interner.resolve(squad[0].type_id),
-            sim.interner.resolve(target_type),
+            sim.interner().resolve(squad[0].type_id),
+            sim.interner().resolve(target_type),
             target_cell
         ));
     }
@@ -865,15 +886,15 @@ pub(super) fn manage_spies(
     profiles: &Profiles,
     tuning: &BrainTuning,
     state: &mut ArmyState,
-    orders: &mut Orders,
+    orders: &mut Orders<'_>,
     enemy_buildings: &[(u64, (u16, u16), InternedId)],
     log: &mut Vec<String>,
 ) {
     if !tuning.multi_tactics
         || tuning.turtle
         || module_claims(
-            &sim.houses,
-            &sim.ext_modules,
+            sim.houses(),
+            sim.ext_modules(),
             view.owner,
             vera20k_wasm_ext_abi::DOMAIN_ABILITIES,
         )
@@ -927,7 +948,7 @@ pub(super) fn manage_spies(
                 log.push(format!(
                     "spy {}: disguising as {} ({})",
                     spy.id,
-                    sim.interner.resolve(enemy_inf.type_id),
+                    sim.interner().resolve(enemy_inf.type_id),
                     enemy_inf.id
                 ));
             } else if distance_sq(spy.cell, state.rally) > 6 * 6 {
@@ -951,7 +972,7 @@ pub(super) fn manage_spies(
             {
                 continue;
             }
-            let Some(ty) = sim.interner.object_type(type_id, rules) else {
+            let Some(ty) = sim.interner().object_type(type_id, rules) else {
                 continue;
             };
             let priority = if profile.power > 0
@@ -1012,7 +1033,7 @@ pub(super) fn manage_spies(
             log.push(format!(
                 "spy {}: infiltrating {} at {:?}",
                 spy.id,
-                sim.interner.resolve(target_type),
+                sim.interner().resolve(target_type),
                 target_cell
             ));
         }
@@ -1028,7 +1049,7 @@ pub(super) fn manage_c4(
     profiles: &Profiles,
     tuning: &BrainTuning,
     state: &mut ArmyState,
-    orders: &mut Orders,
+    orders: &mut Orders<'_>,
     units: &[&Own],
     log: &mut Vec<String>,
 ) {
@@ -1036,8 +1057,8 @@ pub(super) fn manage_c4(
         || tuning.turtle
         || state.mode != Mode::Advance
         || module_claims(
-            &sim.houses,
-            &sim.ext_modules,
+            sim.houses(),
+            sim.ext_modules(),
             view.owner,
             vera20k_wasm_ext_abi::DOMAIN_ABILITIES,
         )
@@ -1086,9 +1107,9 @@ pub(super) fn manage_c4(
         {
             log.push(format!(
                 "c4 op: {} {} plants charge on {} at {:?}",
-                sim.interner.resolve(unit.type_id),
+                sim.interner().resolve(unit.type_id),
                 unit.id,
-                sim.interner.resolve(target.type_id),
+                sim.interner().resolve(target.type_id),
                 target.cell
             ));
         }

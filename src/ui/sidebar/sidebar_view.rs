@@ -3,11 +3,11 @@
 //! Extracted from sidebar/mod.rs for file-size limits.
 
 use crate::sim::intern::InternedId;
-use crate::sim::production::{
-    BuildOption, CameoDrawState, PRODUCTION_STEPS, ProductionCategory, QueueItemView,
+use crate::sim::production_types::{
+    BuildOption, BuildTypeId, CameoDrawState, PRODUCTION_STEPS, ProductionCategory, QueueItemView,
     ReadyBuildingView,
 };
-use crate::sim::superweapon::SuperWeaponView;
+use crate::sim::superweapon_view::SuperWeaponView;
 use crate::util::lookup_hash::LookupMap;
 
 use super::cameo_order::{CameoId, CameoRequestState, CameoStrips};
@@ -18,7 +18,7 @@ use super::gadget_flash::SidebarGadgetState;
 /// queue badges still use the separate House/type count.
 #[derive(Debug, Clone, Copy)]
 pub struct CameoFactoryStatus {
-    pub type_id: InternedId,
+    pub type_id: BuildTypeId,
     pub progress: u16,
     pub is_ready: bool,
     pub is_building: bool,
@@ -45,8 +45,7 @@ pub struct ObjectCameoDrawInputs {
     pub armed: bool,
     /// The House's primary Factory for this type's kind holds this type,
     /// finished or not: `StripClass::Draw` fetches it with BuildCat 0
-    /// (`0x006A9C52..0x006A9C67`,
-    /// [`primary_factory_category`](crate::sim::production::primary_factory_category))
+    /// (`0x006A9C52..0x006A9C67`, `primary_factory_category` in `vera20k-sim`)
     /// and compares its product (`Factory+0x58`) with the entry's type
     /// (`0x006A9CB0..0x006A9CC3`) before drawing a count of one. The cameo's
     /// own Factory link plays no part.
@@ -396,13 +395,12 @@ pub fn build_sidebar_view_with_spec(
 
 /// Count how many retained Strip-3 cameos fall into `[Vehicle, Aircraft, Naval]`
 /// when experimental 6-tab mode splits Strip 3 by `ProductionCategory`.
-pub fn six_tab_unit_counts(
-    cameo_order: &CameoStrips,
-    build_options: &[BuildOption],
-) -> [usize; 3] {
-    let mut categories: LookupMap<InternedId, ProductionCategory> = LookupMap::default();
+pub fn six_tab_unit_counts(cameo_order: &CameoStrips, build_options: &[BuildOption]) -> [usize; 3] {
+    let mut categories: LookupMap<BuildTypeId, ProductionCategory> = LookupMap::default();
     for opt in build_options {
-        categories.entry(opt.type_id).or_insert(opt.queue_category);
+        categories
+            .entry(opt.build_type())
+            .or_insert(opt.queue_category);
     }
     let mut counts = [0usize; 3];
     for cameo in cameo_order.items(SidebarTab::Vehicle) {
@@ -688,7 +686,7 @@ struct BuildEntry {
     is_armed: bool,
     is_superweapon: bool,
     super_weapon_section: Option<String>,
-    super_weapon_display: Option<crate::sim::superweapon::SuperWeaponDisplay>,
+    super_weapon_display: Option<crate::sim::superweapon_view::SuperWeaponDisplay>,
 }
 
 fn collect_build_entries(
@@ -763,7 +761,7 @@ fn collect_build_entries(
                 })
                 .count();
             BuildEntry {
-                identity: CameoId::Object(opt.type_id),
+                identity: CameoId::Object(opt.build_type()),
                 type_id: resolve(opt.type_id),
                 cost: Some(opt.cost),
                 queue_category: opt.queue_category,
@@ -791,10 +789,10 @@ fn collect_build_entries(
         let r_type_str = resolve(r.type_id);
         let already_listed = entries
             .iter()
-            .any(|e| e.type_id.eq_ignore_ascii_case(&r_type_str));
+            .any(|e| e.identity == CameoId::Object(r.queue_category.build_type(r.type_id)));
         if !already_listed {
             entries.push(BuildEntry {
-                identity: CameoId::Object(r.type_id),
+                identity: CameoId::Object(r.queue_category.build_type(r.type_id)),
                 type_id: r_type_str,
                 cost: None,
                 queue_category: r.queue_category,
@@ -825,16 +823,17 @@ fn collect_build_entries(
 #[cfg(all(test, tests_ui))]
 mod tests {
 
-    use crate::rules::object_type::ObjectCategory;
     use crate::sim::intern::StringInterner;
-    use crate::sim::production::{BuildOption, BuildQueueState, ProductionCategory, QueueItemView};
+    use crate::sim::production_types::{
+        BuildOption, BuildQueueState, ProductionCategory, QueueItemView,
+    };
 
     #[test]
     fn superweapon_money_affordability_darkens_cameo_without_erasing_readiness() {
         let mut interner = StringInterner::new();
         let id = interner.intern("Paid");
         for (online, affordable) in [(true, true), (true, false), (false, true), (false, false)] {
-            let views = [crate::sim::superweapon::SuperWeaponView {
+            let views = [crate::sim::superweapon_view::SuperWeaponView {
                 type_id: id,
                 use_ai_targeting: false,
                 display_name: "Paid".to_owned(),
@@ -848,6 +847,7 @@ mod tests {
                 constraints_blocked: false,
                 ares_refusal: None,
                 ready_shots: 0,
+                building_shots: Vec::new(),
                 ares_show_cameo: true,
             }];
             let entries = super::collect_build_entries(
@@ -875,7 +875,7 @@ mod tests {
         BuildOption {
             type_id: interner.intern(id),
             cost: 900,
-            object_category: ObjectCategory::Vehicle,
+            object_category: category.object_category(),
             queue_category: category,
             enabled: true,
             at_build_limit: false,
@@ -891,6 +891,7 @@ mod tests {
         progress: u16,
     ) -> QueueItemView {
         QueueItemView {
+            source: crate::sim::production_types::QueueItemSource::House,
             type_id: interner.intern(id),
             display_name: id.to_string(),
             queue_category: category,
@@ -921,7 +922,7 @@ mod tests {
             let mut interner = StringInterner::new();
             let factory = &control["prepared"]["factory"];
             let stage = factory["stage"].as_u64().unwrap() as u16;
-            let complete = stage == crate::sim::production::PRODUCTION_STEPS;
+            let complete = stage == crate::sim::production_types::PRODUCTION_STEPS;
             let running =
                 factory["rate"].as_i64().unwrap() != 0 && !factory["suspended"].as_bool().unwrap();
             let mut queue = vec![categorized_queue_item(
@@ -948,7 +949,6 @@ mod tests {
             for decision in decisions {
                 let name = decision["name"].as_str().unwrap();
                 let mut option = unit_option(&mut interner, name, ProductionCategory::Infantry);
-                option.object_category = ObjectCategory::Infantry;
                 option.cost = native["type_inputs"][name]["cost"].as_i64().unwrap() as i32;
                 options.push(option);
             }
@@ -994,7 +994,7 @@ mod tests {
                         },
                         strip_blocks: false,
                         status: linked.then_some(CameoFactoryStatus {
-                            type_id: option.type_id,
+                            type_id: option.build_type(),
                             progress: stage,
                             is_ready: complete,
                             is_building: running,

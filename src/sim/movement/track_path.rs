@@ -85,8 +85,7 @@ use crate::sim::pathfinding::zone_map::ZoneGrid;
 use crate::sim::production::production_spawn::is_weapons_factory;
 use crate::sim::rng::SimRng;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
-use crate::sim::team_script_vm::team_scan_limit;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::vision::FogState;
@@ -219,36 +218,11 @@ pub(super) fn clear_track_head(entity: &mut GameEntity) {
 }
 
 /// `((Current >> 12) + 1) >> 1 & 7` over the body FacingClass (0x4B2A88..94).
-fn facing_octant(entity: &GameEntity, frame: u32) -> u8 {
-    crate::util::direction_tables::dir_from_facing16(entity.body_facing_current(frame))
+fn facing_octant(body_facing: super::FacingClass, frame: u32) -> u8 {
+    crate::util::direction_tables::dir_from_facing16(body_facing.current(frame))
 }
 
-/// Techno+0x1F8, constructor zero (`0x006F2CE1`). The Unit setter's
-/// Teleporter arm raises it when a Drive cannot end yet (`0x007425C6`), so
-/// the next setter call runs for an unchanged NavCom (`0x00741A88`); every
-/// setter call that passes that check clears it (`0x00741A9C`). Unlimbo's
-/// own raise and clear (`0x006F6E1B`/`0x006F6E34`) bracket one call and
-/// leave nothing behind, but Teleport Move_To reads it inside that bracket
-/// (its infantry Scatter_Objects arm `0x0071816F..0x0071819F`, not ported;
-/// reachability unproven). Only this module's setters write it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
-pub(crate) struct SetterForceReassign {
-    raised: bool,
-}
-
-impl SetterForceReassign {
-    /// The next setter call runs for an unchanged NavCom.
-    pub(crate) const fn is_raised(self) -> bool {
-        self.raised
-    }
-
-    /// Install a fixture's latch.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_for_test(&mut self, raised: bool) {
-        self.raised = raised;
-    }
-}
+pub use vera20k_sim_world::sim::movement::state::SetterForceReassign;
 
 /// The destination the Unit setter's Dock arm leaves
 /// ([`Simulation::unit_dock_arm`]).
@@ -370,7 +344,7 @@ impl Simulation {
             &self.substrate.entities,
             &self.interner,
             &self.session,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             self.map.zone_grid.as_ref(),
             self.map.resolved_terrain.as_ref(),
             id,
@@ -391,7 +365,7 @@ impl Simulation {
                 &self.house_alliances,
                 &mut self.lifecycle_test_events,
                 &mut self.sound_events,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &self.houses,
                 self.map.zone_grid.as_ref(),
                 &self.map.path_grid,
@@ -411,12 +385,12 @@ impl Simulation {
         let Some(destination) = destination else {
             return Ok(FootPathOutcome::Returned);
         };
-        let actor = self
+        let (actor, hot) = self
             .substrate
             .entities
-            .get(id)
+            .get_with_hot(id)
             .ok_or("retired Drive/Ship path owner")?;
-        let mission = actor.mission.effective().known();
+        let mission = hot.mission().effective().known();
         let location = ground_pose::position_world_coord(&actor.position);
         //4B291D..4B29A9: not Enter, within CloseEnough of the destination
         //(Distance3D, 4B2974), and a Move or AreaGuard mission.
@@ -446,7 +420,7 @@ impl Simulation {
                 &self.terrain_objects,
                 &self.session,
                 &self.house_alliances,
-                &mut self.team_script_vm,
+                &mut *self.team_script_vm,
                 &self.houses,
                 &self.map,
                 id,
@@ -458,7 +432,10 @@ impl Simulation {
         }
         //4B2A47..4B2B17 / 6A2097..: the cell ahead of the body facing.
         let frame = self.session.binary_frame();
-        let octant = facing_octant(actor, frame);
+        let octant = facing_octant(
+            self.substrate.entities.body_facing(id).unwrap_or_default(),
+            frame,
+        );
         let current = super::foot_path::coord_cell(location);
         let (dx, dy) = DIRECTION_DELTAS[usize::from(octant)];
         let ahead = (i32::from(current.0) + dx, i32::from(current.1) + dy);
@@ -484,7 +461,7 @@ impl Simulation {
                 &self.terrain_objects,
                 &self.session,
                 &self.house_alliances,
-                &mut self.team_script_vm,
+                &mut *self.team_script_vm,
                 &self.houses,
                 &self.map,
                 id,
@@ -522,7 +499,7 @@ impl Simulation {
             &self.terrain_objects,
             &self.session,
             &self.house_alliances,
-            &mut self.team_script_vm,
+            &mut *self.team_script_vm,
             &self.houses,
             &self.map,
             id,
@@ -549,7 +526,7 @@ pub(super) fn foot_can_fire_at_target(
     rules: &RuleSet,
     registry: Option<&OverlayTypeRegistry>,
 ) -> Option<bool> {
-    let target = entities.get(id)?.attack_target.target()?;
+    let target = entities.attack_target_of(id)?;
     Some(techno_can_fire_at_target(
         occupancy,
         entities,
@@ -582,7 +559,7 @@ pub(super) fn drop_unfireable_target(
     terrain_objects: &TerrainObjectStore,
     session: &ScenarioSession,
     alliances: &HouseAlliances,
-    teams: &mut TeamScriptVm,
+    teams: &mut dyn TeamRoster,
     houses: &Houses,
     map: &WorldMap,
     id: u64,
@@ -612,7 +589,7 @@ pub(super) fn drop_unfireable_target(
             .mark_stopped_cannot_fire();
     }
     if let Some((team_id, _)) = teams.team_for_member(id) {
-        team_scan_limit(
+        teams.team_scan_limit(
             playfield_bounds,
             occupancy,
             &mut *entities,
@@ -623,7 +600,6 @@ pub(super) fn drop_unfireable_target(
             terrain_objects,
             session,
             alliances,
-            &mut *teams,
             houses,
             map.resolved_terrain.as_ref(),
             map.overlay_grid.as_ref(),
@@ -662,7 +638,7 @@ fn finish_track_path_tail(
     terrain_objects: &TerrainObjectStore,
     session: &ScenarioSession,
     alliances: &HouseAlliances,
-    teams: &mut TeamScriptVm,
+    teams: &mut dyn TeamRoster,
     houses: &Houses,
     map: &WorldMap,
     id: u64,
@@ -731,14 +707,14 @@ impl Simulation {
             .resolved_terrain
             .as_ref()
             .ok_or("Drive/Ship cell answer requires map cells")?;
-        let actor = self
+        let (actor, status) = self
             .substrate
             .entities
-            .get(id)
+            .get_with_status(id)
             .ok_or("retired Drive/Ship path owner")?;
         let location = ground_pose::position_world_coord(&actor.position);
         let cells = NativeCellQuery::canonical(terrain);
-        let height = ground_pose::query_object_cell_height(&cells, location, actor.on_bridge());
+        let height = ground_pose::query_object_cell_height(&cells, location, status.on_bridge());
         let native_cell = terrain.native_cell_identity((cell.0 as i16, cell.1 as i16));
         let code = foot_can_enter(
             self.playfield_bounds(),
@@ -753,7 +729,7 @@ impl Simulation {
             &self.debug_tools,
             &self.fog,
             &self.house_alliances,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.resolved_terrain.as_ref(),
             self.map.overlay_grid.as_ref(),
@@ -915,7 +891,7 @@ impl Simulation {
                 &self.house_alliances,
                 &mut self.lifecycle_test_events,
                 &mut self.sound_events,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &self.houses,
                 self.map.zone_grid.as_ref(),
                 &self.map.path_grid,
@@ -963,7 +939,7 @@ pub(super) fn track_navcom_stop(
     alliances: &HouseAlliances,
     lifecycle_test_events: &mut LifecycleTestEvents,
     sounds: &mut FrameChannel<SimSoundEvent>,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid_slot: &Option<std::sync::Arc<PathGrid>>,
@@ -1022,7 +998,7 @@ pub(super) fn track_zone_drop(call_follow_ups: &mut CallFollowUps, id: u64) {
 
 /// Foot+90 as Drive re-reads it after a synchronous setter.
 pub(super) fn track_owner_alive(entities: &EntityStore, id: u64) -> bool {
-    entities.get(id).is_some_and(|e| e.lifecycle.object_alive())
+    entities.is_object_alive(id)
 }
 
 /// The one completion of a class-setter call Rust deferred (the
@@ -1153,7 +1129,7 @@ impl Simulation {
             &self.house_alliances,
             &mut self.lifecycle_test_events,
             &mut self.sound_events,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             &self.map.path_grid,
@@ -1206,7 +1182,7 @@ pub(crate) fn assign_null_destination(
     alliances: &HouseAlliances,
     lifecycle_test_events: &mut LifecycleTestEvents,
     sounds: &mut FrameChannel<SimSoundEvent>,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid_slot: &Option<std::sync::Arc<PathGrid>>,
@@ -1384,7 +1360,7 @@ impl Simulation {
         clear_queue: bool,
         frame_effects: &mut FrameEffects<'_>,
     ) -> bool {
-        let Some(actor) = self.substrate.entities.get(id) else {
+        let Some((actor, status)) = self.substrate.entities.get_with_status(id) else {
             return false;
         };
         let teleporter = teleporter_unit(&self.interner, actor, rules);
@@ -1397,7 +1373,7 @@ impl Simulation {
             || walk_unit(actor)
             || teleport_unit(actor)
             || tunnel_unit(actor))
-            || !super::can_accept_destination(actor)
+            || !super::can_accept_destination(status)
         {
             return false;
         }
@@ -1405,16 +1381,30 @@ impl Simulation {
             .navigation
             .nav_com()
             .is_some_and(|held| held.same_pointer(requested, self.map.resolved_terrain.as_ref()))
-            && !actor.seldom.setter_force_reassign.raised
+            && !actor.seldom.setter_force_reassign.is_raised()
         {
             return true;
+        }
+        // Phobos `UnitClass_AssignDestination_DisallowMoving @ 0x00741AA7`:
+        // a stationary Vehicle refuses the request before it reaches the
+        // locomotor, so an existing NavCom is stopped rather than kept.
+        if entity_object_type(&self.interner, actor, rules)
+            .is_some_and(|object| rules.fixed_vehicle_for(object))
+        {
+            self.substrate
+                .entities
+                .get_mut(id)
+                .expect("same Unit setter")
+                .navigation
+                .stop_moving();
+            return false;
         }
         let actor = self
             .substrate
             .entities
             .get_mut(id)
             .expect("same Unit setter");
-        actor.seldom.setter_force_reassign.raised = false;
+        actor.seldom.setter_force_reassign.clear();
         //741A96..741ACD, after the same-NavCom guard: deployment refuses
         // through Foot4DF0D0, which clears NavCom, not locomotor movement.
         if deployment_refuses_destination(actor) {
@@ -1459,9 +1449,9 @@ impl Simulation {
         // 741B28..741BC5: a Unit asleep (Get_Mission) and tethered to the
         // Carryall coming to lift it (`aircraft::carryall`) calls the
         // Carryall off: its destination is dropped, then UNTETHER and BREAK.
-        if let Some(unit) = self.substrate.entities.get(id)
+        if let Some((unit, hot)) = self.substrate.entities.get_with_hot(id)
             && unit.seldom.tether.partner().is_some()
-            && unit.mission.effective()
+            && hot.mission().effective()
                 == crate::sim::mission::MissionId::from_known(MissionType::Sleep)
             && let Some(carryall) = unit.seldom.radio_contacts.slot(0)
             && is_carryall(&self.substrate.entities, &self.interner, carryall, rules)
@@ -1476,13 +1466,14 @@ impl Simulation {
         }
         // 741C4F..741C78 decides on the state after that break.
         let enter_radio_arm = {
-            let actor = self
+            let (actor, hot) = self
                 .substrate
                 .entities
-                .get_mut(id)
+                .hot_slot_mut(id)
                 .expect("same setter actor");
-            let enter_radio_arm = super::movement_commands::enter_without_contact(actor);
-            super::movement_commands::clear_destination_path_head(actor);
+            let mission = hot.mission();
+            let enter_radio_arm = super::movement_commands::enter_without_contact(actor, mission);
+            super::movement_commands::clear_destination_path_head(actor, mission);
             enter_radio_arm
         };
         crate::sim::miner::clear_unload_anim_for_destination(
@@ -1570,7 +1561,7 @@ impl Simulation {
         {
             if let Some(unit) = self.substrate.entities.get_mut(id) {
                 let note = unit.note_names();
-                unit.pending_entry.install(target, note);
+                unit.install_pending_entry(target, note);
                 unit.set_archive_target(None);
             }
             destination = None;
@@ -1614,10 +1605,10 @@ impl Simulation {
                         let damaged = self
                             .substrate
                             .entities
-                            .get(id)
-                            .and_then(|unit| {
+                            .get_with_core(id)
+                            .and_then(|(unit, core)| {
                                 entity_object_type(&self.interner, unit, rules).map(|object| {
-                                    !unit.health.is_full(object.strength)
+                                    !core.health().is_full(object.strength)
                                         || unit.foot_speed.limpeted()
                                 })
                             })
@@ -1626,7 +1617,7 @@ impl Simulation {
                             // `0x00741D9F`.
                             if let Some(unit) = self.substrate.entities.get_mut(id) {
                                 let note = unit.note_names();
-                                unit.pending_entry.install(building, note);
+                                unit.install_pending_entry(building, note);
                             }
                         } else {
                             crate::sim::radio::transmit_to_contact(
@@ -1697,7 +1688,7 @@ impl Simulation {
             &self.substrate.voxel_anims,
             &self.interner,
             &self.terrain_objects,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             self.map.path_grid.as_deref(),
@@ -1725,7 +1716,7 @@ impl Simulation {
         // at the NavQueue's front and takes the Cell under its Location.
         if requested_clear
             && let Some(requested) = destination
-            && let Some(unit) = self.substrate.entities.get_mut(id)
+            && let Some((unit, status)) = self.substrate.entities.get_mut_with_status(id)
             && unit
                 .locomotor
                 .as_ref()
@@ -1734,8 +1725,11 @@ impl Simulation {
         {
             let note = unit.note_names();
             unit.navigation.push_nav_queue_front(requested, note);
-            let location =
-                super::ground_pose::object_location(unit, self.map.resolved_terrain.as_ref());
+            let location = super::ground_pose::object_location(
+                unit,
+                status.on_bridge(),
+                self.map.resolved_terrain.as_ref(),
+            );
             destination = Some(NavTargetRef::Cell {
                 rx: (location.x / 256) as u16,
                 ry: (location.y / 256) as u16,
@@ -1844,7 +1838,7 @@ impl Simulation {
                     &self.house_alliances,
                     &mut self.lifecycle_test_events,
                     &mut self.sound_events,
-                    &self.team_script_vm,
+                    &*self.team_script_vm,
                     &self.houses,
                     self.map.zone_grid.as_ref(),
                     &self.map.path_grid,
@@ -1900,7 +1894,7 @@ impl Simulation {
                 &self.house_alliances,
                 &mut self.lifecycle_test_events,
                 &mut self.sound_events,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &self.houses,
                 self.map.zone_grid.as_ref(),
                 &self.map.path_grid,
@@ -1936,7 +1930,7 @@ impl Simulation {
                 &self.house_alliances,
                 &mut self.lifecycle_test_events,
                 &mut self.sound_events,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &self.houses,
                 self.map.zone_grid.as_ref(),
                 &self.map.path_grid,
@@ -1958,7 +1952,7 @@ impl Simulation {
             &self.substrate.voxel_anims,
             &self.interner,
             &self.terrain_objects,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             self.map.resolved_terrain.as_ref(),
@@ -2052,7 +2046,7 @@ impl Simulation {
                             &self.house_alliances,
                             &mut self.lifecycle_test_events,
                             &mut self.sound_events,
-                            &self.team_script_vm,
+                            &*self.team_script_vm,
                             &self.houses,
                             self.map.zone_grid.as_ref(),
                             &self.map.path_grid,
@@ -2112,8 +2106,12 @@ impl Simulation {
         let jumpjet_accepted = if skip_move_to {
             None
         } else if jumpjet {
-            let actor = self.substrate.entities.get_mut(id).expect("same Jumpjet");
-            if super::air_movement::fly_coordinate_admitted(actor)
+            let (actor, status) = self
+                .substrate
+                .entities
+                .get_mut_with_status(id)
+                .expect("same Jumpjet");
+            if super::air_movement::fly_coordinate_admitted(actor, *status)
                 && self.map.resolved_terrain.is_some()
             {
                 super::navcom::publish_nav_com(actor, requested);
@@ -2216,7 +2214,7 @@ impl Simulation {
                         &self.house_alliances,
                         &mut self.lifecycle_test_events,
                         &mut self.sound_events,
-                        &self.team_script_vm,
+                        &*self.team_script_vm,
                         &self.houses,
                         self.map.zone_grid.as_ref(),
                         &self.map.path_grid,
@@ -2248,7 +2246,7 @@ impl Simulation {
             .entities
             .get_mut(id)
             .expect("same setter actor");
-        timing.accept(actor);
+        super::movement_commands::accept_destination_timing(timing, actor);
         // The successful depot/bunker tail742D0B calls Foot before its
         // unconditional first path-word clear742D11 and early return.
         if dock_fast_return {
@@ -2302,16 +2300,19 @@ fn unit_dock_arm(
             interner.resolve(actor.type_ref()),
             interner.resolve(building.type_ref()),
         )
-        || actor.mission.effective().known() == Some(MissionType::Unload)
+        || substrate
+            .entities
+            .mission(id)
+            .is_some_and(|m| m.effective().known() == Some(MissionType::Unload))
     {
         return UnitDockArm::Keep;
     }
     let movement_zone = object.movement_zone;
     let dock_cell = (building.position.rx(), building.position.ry());
     let mission_is_enter_or_harvest = |entities: &EntityStore| {
-        entities.get(id).is_some_and(|actor| {
+        entities.mission(id).is_some_and(|mission| {
             matches!(
-                actor.mission.effective().known(),
+                mission.effective().known(),
                 Some(MissionType::Enter | MissionType::Harvest)
             )
         })
@@ -2513,7 +2514,7 @@ pub(crate) fn unit_teleporter_arm(
     alliances: &HouseAlliances,
     lifecycle_test_events: &mut LifecycleTestEvents,
     sounds: &mut FrameChannel<SimSoundEvent>,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid_slot: &Option<std::sync::Arc<PathGrid>>,
@@ -2611,7 +2612,7 @@ pub(crate) fn unit_teleporter_arm(
         let Some(actor) = substrate.entities.get_mut(id) else {
             return false;
         };
-        actor.seldom.setter_force_reassign.raised = true;
+        actor.seldom.setter_force_reassign.raise();
         let _ = substrate.mission_assign_exact(id, crate::sim::mission::MissionId::NONE, frame);
         let _ = mission_queue_exact(
             &substrate.occupancy,
@@ -2681,7 +2682,7 @@ impl Simulation {
             &self.house_alliances,
             &mut self.lifecycle_test_events,
             &mut self.sound_events,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             &self.map.path_grid,
@@ -2738,7 +2739,7 @@ pub(crate) fn set_unit_null_destination(
     alliances: &HouseAlliances,
     lifecycle_test_events: &mut LifecycleTestEvents,
     sounds: &mut FrameChannel<SimSoundEvent>,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid_slot: &Option<std::sync::Arc<PathGrid>>,
@@ -2765,12 +2766,12 @@ pub(crate) fn set_unit_null_destination(
     let Some(actor) = substrate.entities.get(id) else {
         return false;
     };
-    if actor.navigation.nav_com().is_none() && !actor.seldom.setter_force_reassign.raised {
+    if actor.navigation.nav_com().is_none() && !actor.seldom.setter_force_reassign.is_raised() {
         return false;
     }
     let teleporter = teleporter_unit(&*interner, actor, rules);
     if let Some(actor) = substrate.entities.get_mut(id) {
-        actor.seldom.setter_force_reassign.raised = false;
+        actor.seldom.setter_force_reassign.clear();
         //741A96..741ACD; same native owner as the non-null setter.
         if deployment_refuses_destination(actor) {
             actor.navigation.stop_moving();
@@ -2806,10 +2807,11 @@ pub(crate) fn set_unit_null_destination(
             rules,
         );
     }
-    let Some(actor) = substrate.entities.get_mut(id) else {
+    let Some((actor, hot)) = substrate.entities.hot_slot_mut(id) else {
         return false;
     };
-    super::movement_commands::clear_destination_path_head(actor);
+    let mission = hot.mission();
+    super::movement_commands::clear_destination_path_head(actor, mission);
     if let FactoryExitArm::Returns(_) = unit_factory_exit_arm(
         &mut *substrate,
         &*interner,
@@ -2911,7 +2913,7 @@ fn unit_factory_exit_arm(
     destination: Option<NavTargetRef>,
     rules: &RuleSet,
 ) -> FactoryExitArm {
-    let Some(actor) = substrate.entities.get(id) else {
+    let Some((actor, hot)) = substrate.entities.get_with_hot(id) else {
         return FactoryExitArm::Passes;
     };
     let Some(factory) = actor
@@ -2923,7 +2925,7 @@ fn unit_factory_exit_arm(
     else {
         return FactoryExitArm::Passes;
     };
-    if actor.mission.current().raw() == 7 {
+    if hot.mission().current().raw() == 7 {
         return FactoryExitArm::Passes;
     }
     // game.exe's arm (`0x00706601..0x007066E4`) has no Magnetron test.
@@ -2995,8 +2997,10 @@ pub(crate) fn balloon_hover_keeps_nav_com(
     let Some(actor) = substrate.entities.get(id) else {
         return false;
     };
-    let (Some(nav_com), Some(target)) = (actor.navigation.nav_com(), actor.attack_target.target())
-    else {
+    let (Some(nav_com), Some(target)) = (
+        actor.navigation.nav_com(),
+        substrate.entities.attack_target_of(id),
+    ) else {
         return false;
     };
     if !entity_object_type(interner, actor, rules).is_some_and(|object| object.balloon_hover) {
@@ -3025,14 +3029,20 @@ pub(crate) fn balloon_hover_keeps_nav_com(
             terrain,
         )
         .is_some_and(|direction| {
-            let turn = direction.wrapping_sub(actor.body_facing_current(frame)) as i16;
+            let turn = direction
+                .wrapping_sub(substrate.entities.body_facing_current(id, frame).unwrap_or(0))
+                as i16;
             i32::from(turn).abs() <= 0x4000
         });
     if !keeps {
         return false;
     }
     let attack = crate::sim::mission::MissionId::from_known(MissionType::Attack);
-    if actor.mission.effective() != attack {
+    if substrate
+        .entities
+        .mission(id)
+        .is_none_or(|mission| mission.effective() != attack)
+    {
         let _ = substrate.mission_assign_exact(id, attack, frame);
     }
     true

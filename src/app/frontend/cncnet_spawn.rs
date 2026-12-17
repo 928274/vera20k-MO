@@ -33,17 +33,19 @@ use crate::skirmish_launch::{
 use crate::skirmish_modes::{ModeStartEffect, SkirmishGameMode, mode_by_id};
 
 #[derive(Debug)]
-pub(crate) struct SpawnRequest {
-    pub(crate) game: SpawnGame,
-    pub(crate) game_speed: i32,
-    pub(crate) seed: Option<u32>,
+pub struct SpawnRequest {
+    pub game: SpawnGame,
+    pub game_speed: i32,
+    /// Optional per-launch choice, admitted only for offline games.
+    pub offline_cheats: Option<bool>,
+    pub seed: Option<u32>,
     /// *(VERA)* Optional `[Settings] Expected*` values a launcher read from
     /// `vera20k --probe`; the launch is rejected at start when they differ.
-    pub(crate) expected: SpawnExpectations,
+    pub expected: SpawnExpectations,
     /// *(VERA)* Optional `[Settings] Ares=Auto|On|Off`: the Ares setting this
     /// launch plays instead of VERA.INI's (`util::ares_launch::AresSetting`).
     /// An unknown value reads as Auto.
-    pub(crate) ares_setting: Option<crate::util::ares_launch::AresSetting>,
+    pub ares_setting: Option<crate::util::ares_launch::AresSetting>,
     /// The launch file, read again once the mode roster is loaded
     /// ([`SpawnRequest::admit_loaded_modes`]).
     text: String,
@@ -86,12 +88,12 @@ fn validate_mode_teams(mode: &SkirmishLaunchMode, teams: &[LaunchTeam]) -> Resul
 /// `[Settings] ExpectedVersion`, `ExpectedRulesDigest`, `ExpectedMapDigest`
 /// (docs/en/spawn.md). Absent values are not checked.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct SpawnExpectations {
-    pub(crate) version: Option<String>,
+pub struct SpawnExpectations {
+    pub version: Option<String>,
     /// Lowercase SHA-256 hex of the multiplayer rules agreement.
-    pub(crate) rules_digest: Option<String>,
+    pub rules_digest: Option<String>,
     /// Lowercase SHA-256 hex of the client map's physical bytes.
-    pub(crate) map_digest: Option<String>,
+    pub map_digest: Option<String>,
 }
 
 impl SpawnExpectations {
@@ -118,7 +120,7 @@ impl SpawnExpectations {
     }
 
     /// The first expectation this build, its rules or the map contradicts.
-    pub(crate) fn mismatch(
+    pub fn mismatch(
         &self,
         version: &str,
         rules_digest: impl FnOnce() -> Result<String>,
@@ -143,7 +145,7 @@ impl SpawnExpectations {
 
     /// `ExpectedRulesDigest` against the digest of the rules this launch
     /// plays: a [`RulesMismatch`] when they differ.
-    pub(crate) fn rules_mismatch(
+    pub fn rules_mismatch(
         &self,
         rules_digest: impl FnOnce() -> Result<String>,
     ) -> Result<()> {
@@ -167,10 +169,10 @@ impl SpawnExpectations {
 /// probed: the launch report names the failure and this game's parts
 /// (docs/en/spawn.md, "Rules parts").
 #[derive(Debug)]
-pub(crate) struct RulesMismatch {
+pub struct RulesMismatch {
     message: String,
     /// This game's rules parts for the launched mode, once read.
-    pub(crate) parts: Option<crate::app::rules_parts::RulesParts>,
+    pub parts: Option<crate::app::rules_parts::RulesParts>,
 }
 
 impl std::fmt::Display for RulesMismatch {
@@ -182,7 +184,7 @@ impl std::fmt::Display for RulesMismatch {
 impl std::error::Error for RulesMismatch {}
 
 #[derive(Debug)]
-pub(crate) enum SpawnGame {
+pub enum SpawnGame {
     Skirmish(Box<SkirmishLaunchSession>),
     Campaign(CampaignSpawn),
     Network(Box<NetworkSpawn>),
@@ -192,68 +194,86 @@ pub(crate) enum SpawnGame {
 /// order and every row index is shared, so each participant derives the same
 /// session apart from `local_player_index`.
 #[derive(Debug)]
-pub(crate) struct NetworkSpawn {
-    pub(crate) session: SkirmishLaunchSession,
-    pub(crate) transport: SpawnTransport,
+pub struct NetworkSpawn {
+    pub session: SkirmishLaunchSession,
+    pub transport: SpawnTransport,
 }
 
 impl NetworkSpawn {
     /// The launch plays an online room's rules (`[Relay] Room`).
-    pub(crate) fn plays_room(&self) -> bool {
+    pub fn plays_room(&self) -> bool {
         matches!(&self.transport, SpawnTransport::Relay(relay) if relay.room.is_some())
     }
 }
 
 #[derive(Debug)]
-pub(crate) enum SpawnTransport {
+pub enum SpawnTransport {
     Relay(RelaySpawn),
     /// Desktop direct UDP between the listed endpoints (VERA LAN protocol).
     Direct(DirectSpawn),
+    /// *(VERA)* A launch file read only for what its match would play
+    /// ([`SpawnRequest::read_preview`], `--probe --start`): its transport
+    /// is not read, and it is never played.
+    Preview,
+}
+
+/// How a launch file's transport (`[Relay]`, else the `[OtherN]` peers) is
+/// read: for a launch, or not at all for a preview.
+type TransportReader = fn(&IniFile, &IniSection, &SkirmishLaunchSession) -> Result<SpawnTransport>;
+
+/// [`TransportReader`] of a preview: a launcher's start probe reads a
+/// launch file its lobby rendered without a relay grant.
+fn preview_transport(
+    _: &IniFile,
+    _: &IniSection,
+    _: &SkirmishLaunchSession,
+) -> Result<SpawnTransport> {
+    Ok(SpawnTransport::Preview)
 }
 
 /// The `game_started` identity and grant a launcher service handed over.
-pub(crate) struct RelaySpawn {
-    pub(crate) address: SocketAddrV4,
-    pub(crate) match_id: String,
-    pub(crate) player_id: String,
-    pub(crate) grant: crate::app::shell_wol::DecodedRelayGrant,
+pub struct RelaySpawn {
+    pub address: SocketAddrV4,
+    pub match_id: String,
+    pub player_id: String,
+    pub grant: crate::app::shell_wol::DecodedRelayGrant,
     /// HTTPS origin (loopback HTTP allowed) of the match API.
-    pub(crate) service_url: String,
+    pub service_url: String,
     /// `[Relay] GatewayUrl`: the browser build's WebSocket gateway to `address`
     /// (WSS origin, loopback WS allowed); without it, the compiled one. Desktop
     /// sends UDP to `address` and does not use it.
-    pub(crate) gateway_url: Option<String>,
+    pub gateway_url: Option<String>,
     /// Bearer for `service_url`. A watcher's only polls for its renewals.
-    pub(crate) token: String,
+    pub token: String,
     /// `[Relay] Ticket` is a watch ticket (docs/en/spawn.md "Watching"): this
     /// game watches the match from its first frame, controls nothing and
     /// sends the match service nothing but its renewal polls.
-    pub(crate) watch: bool,
+    pub watch: bool,
     /// The launch speed the ordering certificate's fixed clock names.
-    pub(crate) game_speed: i32,
+    pub game_speed: i32,
     /// `[Relay] AdmissionTimeout`: each admission barrier's client deadline.
-    pub(crate) admission_timeout: crate::util::time::Duration,
+    pub admission_timeout: crate::util::time::Duration,
     /// `[Relay] ResumePings`/`ResumeCursor`: this process replaces one that
     /// left a match already under way.
-    pub(crate) resume: Option<RelayResume>,
+    pub resume: Option<RelayResume>,
     /// `[Relay] Cursor`: where the launcher's reading of its session's
     /// events ended; this game reads the events after it. 0 without it.
-    pub(crate) cursor: u64,
+    pub cursor: u64,
     /// `[Relay] BackToRoom`: whether `finish` asks the lobby to return this
     /// player to their game room for a rematch (`back_to_room: true`).
-    pub(crate) back_to_room: bool,
+    pub back_to_room: bool,
     /// `[Relay] Room` (docs/en/spawn.md "Online rooms"): the room this
     /// match plays, whose mode settings, options and seats
     /// [`SpawnRequest::read`] put in the session.
-    pub(crate) room: Option<crate::app::spawn_room::SpawnRoom>,
+    pub room: Option<crate::app::spawn_room::SpawnRoom>,
 }
 
 /// What a returning player's new process cannot measure or read again: the
 /// agreed timing every client started with, and where its event history ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RelayResume {
-    pub(crate) pings: Vec<i32>,
-    pub(crate) cursor: u64,
+pub struct RelayResume {
+    pub pings: Vec<i32>,
+    pub cursor: u64,
 }
 
 // The grant and bearer are credentials; never let a launch log print them.
@@ -283,29 +303,29 @@ impl std::fmt::Debug for RelaySpawn {
 }
 
 #[derive(Debug)]
-pub(crate) struct DirectSpawn {
-    pub(crate) local_port: u16,
+pub struct DirectSpawn {
+    pub local_port: u16,
     /// Indexed by SourceIndex; `None` at the local source.
-    pub(crate) peers: Vec<Option<SocketAddrV4>>,
+    pub peers: Vec<Option<SocketAddrV4>>,
 }
 
 #[derive(Debug)]
-pub(crate) struct CampaignSpawn {
-    pub(crate) scenario: String,
-    pub(crate) scenario_directory: Option<PathBuf>,
+pub struct CampaignSpawn {
+    pub scenario: String,
+    pub scenario_directory: Option<PathBuf>,
     /// Client catalog metadata; this is not an index into retail BATTLEMD.INI.
-    pub(crate) campaign_id: i32,
-    pub(crate) side: u8,
+    pub campaign_id: i32,
+    pub side: u8,
     /// Campaign human convention: 0 Easy, 1 Normal, 2 Hard.
-    pub(crate) difficulty: i32,
-    pub(crate) build_off_ally: bool,
+    pub difficulty: i32,
+    pub build_off_ally: bool,
 }
 
 impl CampaignSpawn {
     /// Normalize an external campaign selection through the ordinary campaign
     /// startup owner. CampaignID and Side remain client metadata, never indexes
     /// into Country/HouseType or the Campaign array.
-    pub(crate) fn prepare_startup(
+    pub fn prepare_startup(
         self,
         catalog: &crate::rules::campaigns::CampaignRegistry,
         game_speed: i32,
@@ -369,7 +389,20 @@ impl CampaignSpawn {
 }
 
 impl SpawnRequest {
-    pub(crate) fn read(path: &Path) -> Result<Self> {
+    pub fn read(path: &Path) -> Result<Self> {
+        Self::read_with(path, false)
+    }
+
+    /// *(VERA)* [`Self::read`] for a start probe (docs/en/spawn.md "Start
+    /// probe"): the same launch, map and modes, without its transport, so a
+    /// launcher can learn what the match would play before its lobby grants
+    /// a relay. A multiplayer launch reads as a network one whatever its
+    /// transport; it cannot play a `[Relay] Room`.
+    pub fn read_preview(path: &Path) -> Result<Self> {
+        Self::read_with(path, true)
+    }
+
+    fn read_with(path: &Path, preview: bool) -> Result<Self> {
         // The client writes UTF-8 and the Spawner explicitly decodes player
         // names as UTF-8. Retail IniFile::from_bytes instead widens bytes.
         let text = crate::util::file_system::read_to_string(path)
@@ -383,14 +416,19 @@ impl SpawnRequest {
             std::path::absolute(path)?
         };
         let directory = absolute.parent().context("launch file has no directory")?;
-        let ra2_room = peek_ra2_room(&text, directory);
-        let mut request = Self::parse_for_edition(&text, ra2_room)
+        // A preview rejects room launches without opening their room file.
+        let (ra2_room, read_transport): (bool, TransportReader) = if preview {
+            (false, preview_transport)
+        } else {
+            (peek_ra2_room(&text, directory), transport)
+        };
+        let mut request = Self::parse_for_edition(&text, ra2_room, read_transport)
             .with_context(|| format!("invalid CnCNet launch file {}", path.display()))?;
         if let Some(file) = request.room_file.take() {
-            let room = crate::app::spawn_room::SpawnRoom::read(&directory.join(file))?;
             let SpawnGame::Network(network) = &mut request.game else {
                 unreachable!("[Relay] makes a network launch");
             };
+            let room = crate::app::spawn_room::SpawnRoom::read(&directory.join(file))?;
             room.apply(&mut network.session)?;
             let SpawnTransport::Relay(relay) = &mut network.transport else {
                 unreachable!("[Relay] Room is read with the relay");
@@ -404,7 +442,7 @@ impl SpawnRequest {
                     SpawnTransport::Relay(relay) => {
                         relay.room.as_ref().and_then(|room| room.map_name())
                     }
-                    SpawnTransport::Direct(_) => None,
+                    SpawnTransport::Direct(_) | SpawnTransport::Preview => None,
                 };
                 resolve_client_map(directory, &mut network.session, room_map)?;
             }
@@ -420,7 +458,7 @@ impl SpawnRequest {
 
     /// Whether `[Relay] Room` pins classic Red Alert 2 (`Some(true)`) or
     /// Yuri's Revenge (`Some(false)`); `None` outside room launches.
-    pub(crate) fn room_ra2_mode(&self) -> Option<bool> {
+    pub fn room_ra2_mode(&self) -> Option<bool> {
         let SpawnGame::Network(network) = &self.game else {
             return None;
         };
@@ -435,7 +473,7 @@ impl SpawnRequest {
 
     /// `[Relay] Room` is read beside the launch file ([`Self::read`]): a
     /// launch read from its text alone cannot play the room.
-    pub(crate) fn check_room_read(&self) -> Result<()> {
+    pub fn check_room_read(&self) -> Result<()> {
         ensure!(
             self.room_file.is_none(),
             "[Relay] Room needs the launch file's folder"
@@ -446,11 +484,15 @@ impl SpawnRequest {
     /// Checks an offline launch against the stock Battle row whatever its
     /// GameMode: the rows are known once the game loaded them, when
     /// [`Self::admit_loaded_modes`] reads the launch again.
-    pub(crate) fn parse(text: &str) -> Result<Self> {
-        Self::parse_for_edition(text, false)
+    pub fn parse(text: &str) -> Result<Self> {
+        Self::parse_for_edition(text, false, transport)
     }
 
-    fn parse_for_edition(text: &str, ra2_room: bool) -> Result<Self> {
+    fn parse_for_edition(
+        text: &str,
+        ra2_room: bool,
+        read_transport: TransportReader,
+    ) -> Result<Self> {
         Self::parse_with_modes(
             text,
             &|_| SkirmishLaunchMode::stock(crate::skirmish_launch::BATTLE_MODE_ID),
@@ -459,6 +501,7 @@ impl SpawnRequest {
             } else {
                 &SkirmishLaunchMode::stock
             },
+            read_transport,
         )
     }
 
@@ -466,7 +509,7 @@ impl SpawnRequest {
     /// after `0x005D7CE0` loaded MPModesMD.ini, so a mod's own rows start too.
     /// An offline launch is read again against that roster, or the stock rows
     /// when none loaded; the map stays the one [`Self::read`] resolved.
-    pub(crate) fn admit_loaded_modes(self, modes: &[SkirmishGameMode]) -> Result<Self> {
+    pub fn admit_loaded_modes(self, modes: &[SkirmishGameMode]) -> Result<Self> {
         let SpawnGame::Skirmish(admitted) = &self.game else {
             return Ok(self);
         };
@@ -480,6 +523,7 @@ impl SpawnRequest {
                 }
             },
             &SkirmishLaunchMode::stock,
+            transport,
         )?;
         if let SpawnGame::Skirmish(session) = &mut request.game {
             session.selected_map_file = admitted.selected_map_file.clone();
@@ -491,7 +535,7 @@ impl SpawnRequest {
     /// launch file is read before its game opens, so [`Self::parse`] admits
     /// the Ares widths; `ares` is whether the game is read the Ares way
     /// (`ProcessAssets::reads_ares_way`).
-    pub(crate) fn check_country_limits(&self, ares: bool) -> Result<()> {
+    pub fn check_country_limits(&self, ares: bool) -> Result<()> {
         let session = match &self.game {
             SpawnGame::Skirmish(session) => &**session,
             SpawnGame::Network(network) => &network.session,
@@ -528,6 +572,7 @@ impl SpawnRequest {
         text: &str,
         offline_row: ModeRow<'_>,
         network_row: ModeRow<'_>,
+        read_transport: TransportReader,
     ) -> Result<Self> {
         let ini = IniFile::from_str(text.trim_start_matches('\u{feff}'));
         let settings = ini
@@ -625,7 +670,7 @@ impl SpawnRequest {
                 player_count,
                 network_row,
             )?;
-            let transport = transport(&ini, settings, &session)?;
+            let transport = read_transport(&ini, settings, &session)?;
             if let SpawnTransport::Relay(relay) = &transport {
                 // The relay runs the certificate's fixed clock; a different
                 // local speed would desynchronize every participant.
@@ -678,11 +723,24 @@ impl SpawnRequest {
                     })
                     .transpose()?
             }
+            // A room's rules come with its relay grant, which a preview
+            // leaves unread (`SpawnRequest::read_preview`).
+            SpawnGame::Network(network) if matches!(network.transport, SpawnTransport::Preview) => {
+                ensure!(
+                    !ini.section("Relay")
+                        .is_some_and(|relay| relay.is_present("Room")),
+                    "a start probe cannot play [Relay] Room"
+                );
+                None
+            }
             _ => None,
         };
         Ok(Self {
             game,
             game_speed,
+            offline_cheats: (!multiplayer && settings.is_present("OfflineCheats"))
+                .then(|| boolean(settings, "OfflineCheats", false))
+                .transpose()?,
             seed,
             expected,
             ares_setting,
@@ -891,8 +949,8 @@ fn skirmish(
         let key = format!("Multi{}", raw_slot + 1);
         let difficulty = integer(handicaps, &key, -1)?;
         ensure!(
-            (-1..=2).contains(&difficulty),
-            "[HouseHandicaps] {key} must be -1 or 0..2"
+            difficulty == -1 || AiDifficulty::from_seat_code(difficulty).is_some(),
+            "[HouseHandicaps] {key} must be -1 or 0..3"
         );
         if difficulty < 0 {
             ensure!(
@@ -921,12 +979,8 @@ fn skirmish(
                 &mut held_starts,
             )?,
             team: LaunchTeam::None,
-            difficulty: match difficulty {
-                0 => AiDifficulty::Hard,
-                1 => AiDifficulty::Normal,
-                2 => AiDifficulty::Easy,
-                _ => unreachable!("active AI difficulty was validated"),
-            },
+            difficulty: AiDifficulty::from_seat_code(difficulty)
+                .expect("active AI difficulty was validated"),
         });
     }
     ensure!(
@@ -1152,7 +1206,7 @@ fn bot_seats(ini: &IniFile, session: &SkirmishLaunchSession) -> Result<Vec<BotSe
 
 /// The largest `Side=` Country index a game reads (`--probe` lists them);
 /// `ares` is whether it is read the Ares way (`RuleSet::ares_form`).
-pub(crate) const fn max_spawn_country_index(ares: bool) -> i32 {
+pub const fn max_spawn_country_index(ares: bool) -> i32 {
     // The client resolves Random and writes the actual Country array index,
     // not a Side or display-list index. Stock menu4E3A91 caps it at9; Ares's
     // replacement4E3A6A ->1001E2C0 retains Country+B8 without that cap.
@@ -1169,7 +1223,7 @@ const fn max_campaign_side(ares: bool) -> i32 {
 
 /// The largest `Color=` value this build reads (see [`color`]): YR's eight
 /// priorities and VERA's extra lobby colours after the observer's.
-pub(crate) const fn max_spawn_color_index() -> i32 {
+pub const fn max_spawn_color_index() -> i32 {
     if crate::rules::PHOBOS_ENABLED {
         255
     } else {
@@ -1559,7 +1613,7 @@ fn relay_resume(relay: &IniSection, player_count: usize) -> Result<RelayResume> 
 
 /// `ServiceUrl` is an origin: HTTPS, or HTTP to a loopback host for
 /// development. Returned without a trailing slash.
-pub(crate) fn service_origin(url: &str) -> Result<String> {
+pub fn service_origin(url: &str) -> Result<String> {
     relay_origin("ServiceUrl", url, "https", "http")
 }
 
@@ -1663,10 +1717,10 @@ fn integer(section: &IniSection, key: &str, default: i32) -> Result<i32> {
     Ok(section.read_int(key, default))
 }
 
-#[cfg(all(test, tests_app_frontend))]
+#[cfg(all(test, tests_app_services))]
 #[path = "cncnet_spawn_tests.rs"]
 mod tests;
 
-#[cfg(all(test, tests_app_frontend))]
+#[cfg(all(test, tests_app_services))]
 #[path = "cncnet_campaign_spawn_tests.rs"]
 mod campaign_tests;

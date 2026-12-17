@@ -36,6 +36,7 @@ impl RuleSet {
         let mut buildings_checked: u32 = 0;
         for obj in self.object_list.iter_mut() {
             obj.project_silo_damage(art);
+            obj.project_refinery_use_normal_active_anim(art);
             // Resolve the art.ini section: use Image= override if present,
             // otherwise fall back to the object ID itself.
             let art_key: &str = &obj.image;
@@ -112,8 +113,10 @@ impl RuleSet {
     /// Registered AnimType identities selected by Phobos' gather overlay.
     /// Keep the type identity: its existing image owner resolves retained load
     /// requests, Image aliases and theater filenames.
-    #[cfg(feature = "phobos")]
     pub fn harvest_overlay_anim_types(&self) -> Vec<&str> {
+        if !self.phobos() {
+            return Vec::new();
+        }
         let mut anims = Vec::new();
         for object in &self.object_list {
             if object.category != ObjectCategory::Vehicle {

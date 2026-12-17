@@ -30,6 +30,35 @@ mod ground_fallout;
 #[path = "bridge_publication.rs"]
 pub mod live_publication;
 
+/// Rebuild the derived bridge record vector after a crate overlay mark batch.
+pub fn refresh_bridge_runtime_after_crate_mark(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    resolved_terrain: Option<&ResolvedTerrainGrid>,
+    bridge_state_slot: &mut Option<BridgeRuntimeState>,
+) -> bool {
+    let Some((destroyable, bridge_strength)) = bridge_state_slot
+        .as_ref()
+        .map(|state| (state.is_destroyable(), state.bridge_strength()))
+    else {
+        return false;
+    };
+    let Some(terrain) = resolved_terrain else {
+        return false;
+    };
+    let (Some(bounds), Some(size_height)) = (playfield_bounds, playfield_size_height) else {
+        return false;
+    };
+    let bridges = BridgeRuntimeState::from_resolved_terrain_with_map_size(
+        terrain,
+        destroyable,
+        bridge_strength,
+        (bounds.base, size_height),
+    );
+    crate::sim::world::install_bridge_runtime(bridge_state_slot, bridges);
+    true
+}
+
 pub use live_publication::repair_from_engineer;
 
 #[cfg(test)]
@@ -62,7 +91,7 @@ use crate::sim::pathfinding::PathGrid;
 use crate::sim::pathfinding::zone_map::ZoneGrid;
 use crate::sim::power_system::PowerStates;
 use crate::sim::projectile::ProjectileStore;
-use crate::sim::scenario_bootstrap::NativeStartBounds;
+use crate::sim::cell_rect::NativeStartBounds;
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::smudge_grid::SmudgeGrid;
 use crate::sim::terrain_object::TerrainObjectStore;
@@ -505,7 +534,7 @@ fn run_hut_fallback(
         .as_ref()
         .expect("bridge damage terrain");
     let tiles = hut_tile_keys(terrain, family);
-    let bounds = crate::sim::scenario_bootstrap::native_start_bounds_from_session(sim.session(), terrain);
+    let bounds = crate::sim::cell_rect::native_start_bounds_from_session(sim.session(), terrain);
     let Some(ramp) = find_hut_fallback_ramp(terrain, bounds, tiles, anchor, forward) else {
         return HutFallbackExecution {
             zones_dirty: true,
@@ -1417,7 +1446,7 @@ mod tests {
 
     /// Insert a vehicle on the bridge deck at (5,5) with deck_level=3.
     fn spawn_deck_unit(entities: &mut EntityStore) -> u64 {
-        let mut entity = GameEntity::new_at_frame_zero_for_test(
+        let (mut entity, mut hot) = GameEntity::new_at_frame_with_hot_for_test(
             1,
             5,
             5,
@@ -1430,17 +1459,23 @@ mod tests {
             0,
             5,
             true,
+            0,
         );
-        entity.set_on_bridge(true);
-        entity.lifecycle.set_in_limbo_for_test(false);
-        entity.lifecycle.set_cell_marked_for_test(true);
+        hot.status_mut_for_test().set_on_bridge_for_test(true);
+        hot.status_mut_for_test()
+            .lifecycle_mut_for_test()
+            .set_in_limbo_for_test(false);
+        hot.status_mut_for_test()
+            .lifecycle_mut_for_test()
+            .set_cell_marked_for_test(true);
         entity.locomotor = Some(drive_loco_on_bridge());
-        entities.insert(entity);
+        entities.insert_with_hot_for_test(entity, hot);
         1
     }
 
     /// DropIn (`0x005F4160`) writes no Location: an object falling onto the
     /// deck keeps its Z when the deck goes, and falls on to the ground.
+    #[cfg(tests_sim_world_a_b)]
     #[test]
     fn drop_in_keeps_a_falling_objects_z_and_it_falls_to_the_ground() {
         let mut sim = Simulation::new();
@@ -1479,8 +1514,8 @@ mod tests {
             super::super::UninitContext::default(),
         );
 
-        let e = sim.substrate.entities.get(id).unwrap();
-        assert!(!e.on_bridge());
+        let (e, e_status) = sim.substrate.entities.get_with_status(id).unwrap();
+        assert!(!e_status.on_bridge());
         assert!(e.is_falling_down());
         assert_eq!(e.position.exact_z_leptons(), Some(1000));
         let mut frames = 0;
@@ -1535,6 +1570,7 @@ mod tests {
     /// The hut sweep's seed steps along the physical span axis of the
     /// matched overlay range, not the walker family, and canonicalizes along
     /// that axis by its in-band back lanes.
+    #[cfg(tests_sim_world_a_b)]
     #[test]
     fn cabhut_seed_canonicalization_follows_in_band_back_lanes() {
         type Case<'a> = (
@@ -1594,6 +1630,7 @@ mod tests {
     /// The hut-collapse walk creates its pre-destroy presentation effects from
     /// Scenario only. A non-terminal one-step fixture makes the receiver real
     /// without adding BlowUpBridge fallout draws after the walker effects.
+    #[cfg(tests_sim_world_a_b)]
     #[test]
     fn hut_collapse_walker_presentation_uses_scenario_only() {
         let mut sim = Simulation::new();
@@ -1694,6 +1731,7 @@ mod tests {
     /// lockstep on every multi-match cell. `damage_dispatch::dispatch_event` is used directly
     /// so only the per-block gate draws are measured (the debris/explosion
     /// draws happen later in the cascade).
+    #[cfg(tests_sim_world_a_b)]
     #[test]
     fn dispatcher_in_band_cell_consumes_two_block_strength_draws() {
         let mut sim = Simulation::new();
@@ -1758,6 +1796,7 @@ mod tests {
     /// The fallback's starter and anchor (0x0057418A..0x00574355) through the
     /// live cells, for each starter kind, with the hut at (9, 10) and the
     /// starter three cells east.
+    #[cfg(tests_sim_world_a_b)]
     #[test]
     fn the_hut_fallback_anchor_follows_the_starter_flags() {
         let hut = (9, 10);
@@ -1841,6 +1880,7 @@ mod tests {
     /// `is_ramp` accepts; the end walk (0x0057449E..0x0057454B) stops at the
     /// first tile `is_end` accepts in the back direction. Both give up where
     /// they leave the cell-array rectangle.
+    #[cfg(tests_sim_world_a_b)]
     #[test]
     fn the_hut_fallback_walks_stop_at_ramp_and_end_tiles() {
         let tiles = HighBridgeRimTiles::from_ini(
@@ -1892,6 +1932,7 @@ mod tests {
 
     /// Debris helper short-circuits when the required BridgeExplosion list is
     /// empty. MetallicDebris alone does not enable BlowUpBridge presentation.
+    #[cfg(tests_sim_world_a_b)]
     #[test]
     fn bridge_debris_requires_bridge_explosion_list() {
         let mut sim = Simulation::new();

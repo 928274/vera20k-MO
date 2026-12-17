@@ -2,11 +2,10 @@
 //! close once a second, so the rows hold still long enough to read;
 //! `PerformanceOverlay` lays the rows out and draws them.
 
-use crate::app::diagnostics::core_load::CoreLoadSampler;
-use crate::app::diagnostics::state::RenderTimingMeter;
+use crate::app::diagnostics::core_load::{self, CoreLoadSampler};
+use crate::app::diagnostics::state::{RenderPhases, RenderTimingMeter};
 use crate::app::diagnostics::thread_load::{ThreadLoadSampler, ThreadLoads};
 use crate::app::match_runtime::frame_pacer::LoopCounts;
-use crate::app::presentation::render::RenderPhases;
 use crate::i18n::{tr, tr_fill};
 use crate::sim::frame_profile::PHASE_COUNT;
 use crate::util::time::{Duration, Instant};
@@ -81,12 +80,12 @@ const RENDER_AREAS: [&str; RenderPhases::COUNT] = [
 
 /// A running match's figures, read when a window closes.
 #[derive(Clone, Copy)]
-pub(super) struct MatchSample {
-    pub(super) units: usize,
+pub struct MatchSample {
+    pub units: usize,
     /// `FrameProfile::totals_ns`: frames and nanoseconds per phase.
-    pub(super) profile: (u64, [u128; PHASE_COUNT]),
+    pub profile: (u64, [u128; PHASE_COUNT]),
     /// The frame pacer's running counts.
-    pub(super) loop_counts: LoopCounts,
+    pub loop_counts: LoopCounts,
 }
 
 /// A match's rates over the last window, per second: the simulation frames
@@ -173,7 +172,7 @@ impl PanelStats {
             units: sample.map(|sample| sample.units),
             areas: wall.map_or_else(Vec::new, |wall| most_cpu(wall, sim_spans.as_ref(), &render)),
             core_loads: self.cores.sample(),
-            allowed_cores: crate::app::process_affinity::allowed_cores(),
+            allowed_cores: core_load::allowed_cores(),
             threads: self.threads.sample(now, simulation_cpu),
             loop_rates: wall
                 .zip(loop_counts)
@@ -386,7 +385,7 @@ fn thousands(value: usize) -> String {
     grouped
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
 

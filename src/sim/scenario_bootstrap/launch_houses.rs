@@ -3,10 +3,10 @@
 //! shroud option and the AI opening credit grant.
 
 use super::{
-    NativeStartAssignment, PreFillScenarioPrefixPlanError,
-    StockOfflinePrefixProjection, ares_place_starting_construction_yard,
-    ares_settle_starting_construction_yards, launch_mcv_type_for_country, place_starting_mcv,
-    place_unholy_base_units, seed_starting_extra_units_with_overlay_registry,
+    NativeStartAssignment, PreFillScenarioPrefixPlanError, StockOfflinePrefixProjection,
+    ares_place_starting_construction_yard, ares_settle_starting_construction_yards,
+    launch_mcv_type_for_country, place_starting_mcv, place_unholy_base_units,
+    seed_starting_extra_units_with_overlay_registry,
 };
 use crate::map::houses::{HouseRoster, normalize_house_name};
 use crate::map::map_file::MapFile;
@@ -73,11 +73,8 @@ pub struct NormalizedSkirmishSlot {
     /// (native behaviour, no clips) or to `none`, and
     /// [`crate::rules::personality::personality_for_house`] does the rest.
     pub commander: Option<String>,
-    /// VERA AI: a computer slot the launch seats as Original AI
-    /// ([`crate::skirmish_launch::SkirmishLaunchSession::original_ai_slots`]);
-    /// every other computer slot plays the match's choice
-    /// (`[General] VeraAI=`). Always false for a human.
-    pub original_ai: bool,
+    /// Requested profile before applying global, campaign and map restrictions.
+    pub ai_profile: crate::rules::vera_ai::AiProfile,
     /// A replay or comparison may seat the earlier VERA team AI.
     pub previous_vera: bool,
 }
@@ -350,14 +347,6 @@ pub fn initialize_skirmish_launch_houses(
         .collect();
     sim.session
         .install_multiplayer_house_identity(session.mode.class, observers);
-    // An observer owns no starting forces. Without MultiplayPassive the
-    // native defeat gate would declare that empty House defeated on its first
-    // frame and end the match; that gate already skips passive Houses. This
-    // is the same marker the headless AI-vs-AI benchmark gives its local
-    // house. Matches without an observer are unchanged.
-    for observer in sim.session.observer_houses().to_vec() {
-        sim.make_house_multiplay_passive(observer);
-    }
     // 688109..10F sets player-control only for the local source node;
     // remote human Houses remain human without acquiring local control.
     for slot in &slots {
@@ -581,7 +570,10 @@ fn apply_resolved_skirmish_launch_session(
         );
     }
 
-    let bounds = crate::sim::scenario_bootstrap::native_start_bounds_from_session(sim.session(), resolved_terrain);
+    let bounds = crate::sim::scenario_bootstrap::native_start_bounds_from_session(
+        sim.session(),
+        resolved_terrain,
+    );
     let (_starts, start_assignment) = match start_resolution {
         LaunchStartResolution::Prefix(plan) => {
             // The same immutable table already drove the first loading markers.
@@ -971,7 +963,7 @@ pub fn normalized_launch_slots(session: &SkirmishLaunchSession) -> Vec<Normalize
             handle: Some(human.name.clone()),
             difficulty: HouseDifficulty::Normal,
             commander: None,
-            original_ai: false,
+            ai_profile: crate::rules::vera_ai::AiProfile::Original,
             previous_vera: false,
         });
     }
@@ -997,7 +989,7 @@ pub fn normalized_launch_slots(session: &SkirmishLaunchSession) -> Vec<Normalize
             difficulty: HouseDifficulty::from_native(opponent.difficulty.as_i32())
                 .expect("native AI difficulty"),
             commander: None,
-            original_ai: session.original_ai_slots.contains(&opponent.raw_slot_index),
+            ai_profile: session.computer_profile(opponent),
             previous_vera: session
                 .previous_vera_slots
                 .contains(&opponent.raw_slot_index),
@@ -1167,17 +1159,12 @@ pub fn populate_launch_houses(
         // the constructor value zero and stamps generated computer slots with
         // Rules.MaxIQLevels in non-campaign sessions.
         if !slot.is_human {
-            // VERA improvement (docs/en/vera-ai.md): a computer slot plays VERA
-            // AI unless the match turns it off (`[General] VeraAI=no`), the
-            // launch seats it as Original AI or the slots build a campaign
-            // world. Humans keep Original AI.
-            let profile = if slot.original_ai
-                || !rules.general.vera_ai
-                || sim.session.uses_campaign_world()
-            {
+            // The chosen seat determines the controller unless the match
+            // requires Original AI for everyone. Humans keep Original AI.
+            let profile = if !rules.general.vera_ai || sim.session.uses_campaign_world() {
                 crate::rules::vera_ai::AiProfile::Original
             } else {
-                crate::rules::vera_ai::AiProfile::Vera
+                slot.ai_profile
             };
             house.play_ai_profile(
                 profile,

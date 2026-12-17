@@ -63,7 +63,7 @@
 //! mission stay, and its locomotor carries on from where the push left it.
 //! A new `Push` replaces the object's push; a refused step, a `Teleport`,
 //! a `Convert` or the object leaving ends it. A push is kept per object in
-//! [`ModuleMotions`] (saved and hashed while one runs) and waits while the
+//! `ModuleMotions` (saved and hashed while one runs) and waits while the
 //! object is not a mover here (in a transport, warping, a step in flight).
 //!
 //! `SetFacing` (100045, code 1045): `value` the body facing 0..255; the
@@ -125,7 +125,7 @@ use crate::sim::movement::infantry_entry::{EntryQueryMode, InfantryEntryArgs};
 use crate::sim::movement::track_process::TrackFamily;
 use crate::sim::power_system::PowerStates;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::vision::FogState;
@@ -146,7 +146,7 @@ const PUSH_LEPTONS_PER_FRAME: u64 = 64;
 
 /// The pushes in progress (module docs), by object creation serial.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct ModuleMotions {
+pub(crate) struct ModuleMotions {
     pushes: BTreeMap<u64, Push>,
 }
 
@@ -165,7 +165,8 @@ impl ModuleMotions {
         self.pushes.is_empty()
     }
 
-    pub fn end_push(&mut self, id: u64) {
+    /// Ends `id`'s module push, if it has one.
+    pub(crate) fn end_push(&mut self, id: u64) {
         if !self.pushes.is_empty() {
             self.pushes.remove(&id);
         }
@@ -200,12 +201,12 @@ impl ModuleMotions {
 
 /// Whether `entity` is one of the movers module movement covers (module
 /// docs).
-fn module_mover(entity: &GameEntity) -> bool {
+fn module_mover(entity: &GameEntity, status: crate::sim::entity_store::HotStatus) -> bool {
     matches!(
         entity.category(),
         EntityCategory::Unit | EntityCategory::Infantry
-    ) && entity.lifecycle.object_alive()
-        && !entity.lifecycle.in_limbo()
+    ) && status.is_object_alive()
+        && !status.in_limbo()
         && entity.passenger_role().transporter().is_none()
         && entity.unit_follower().is_none()
         && !entity.is_unit_follower()
@@ -274,10 +275,10 @@ impl Simulation {
         if !pushing && !self.trigger_runtime.module_decides(EVENT_MOVE_FRAME) {
             return Ok(None);
         }
-        let Some(entity) = self.substrate.entities.get(id) else {
+        let Some((entity, status)) = self.substrate.entities.get_with_status(id) else {
             return Ok(None);
         };
-        if !module_mover(entity) || step_in_flight(entity) {
+        if !module_mover(entity, status) || step_in_flight(entity) {
             return Ok(None);
         }
         let moving = crate::sim::movement::motion_query::is_moving(entity) == Some(true);
@@ -339,7 +340,7 @@ impl Simulation {
                     &self.house_alliances,
                     &mut self.lifecycle_test_events,
                     &mut self.sound_events,
-                    &self.team_script_vm,
+                    &*self.team_script_vm,
                     &self.houses,
                     self.map.zone_grid.as_ref(),
                     &self.map.path_grid,
@@ -380,7 +381,7 @@ impl Simulation {
             &self.fog,
             &self.house_alliances,
             &mut self.lifecycle_test_events,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &mut self.houses,
             &mut self.map,
             &mut self.power_states,
@@ -414,9 +415,16 @@ impl Simulation {
 /// false without a locomotor.
 fn module_turn(entities: &mut EntityStore, binary_frame: u32, id: u64, facing: u8) -> bool {
     let frame = binary_frame;
-    entities.get_mut(id).is_some_and(|entity| {
-        crate::sim::movement::locomotor_do_turn(entity, u16::from(facing) << 8, frame)
-    })
+    entities
+        .get_mut_with_body_facing(id)
+        .is_some_and(|(entity, body_facing)| {
+            crate::sim::movement::locomotor_do_turn(
+                entity,
+                body_facing,
+                u16::from(facing) << 8,
+                frame,
+            )
+        })
 }
 
 /// One module step of mover `id` by `delta` (module docs), up to the
@@ -434,7 +442,7 @@ fn module_ground_step(
     fog: &FogState,
     alliances: &HouseAlliances,
     lifecycle_test_events: &mut LifecycleTestEvents,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &mut Houses,
     map: &mut WorldMap,
     power_states: &mut PowerStates,
@@ -453,7 +461,7 @@ fn module_ground_step(
     let Ok(from) = foot_current_coordinate(&substrate.entities, id) else {
         return stay;
     };
-    let Some(entity) = substrate.entities.get(id) else {
+    let Some((entity, status)) = substrate.entities.get_with_status(id) else {
         return stay;
     };
     if dx == 0 && dy == 0 {
@@ -464,9 +472,10 @@ fn module_ground_step(
     }
     let height = crate::sim::movement::air_movement::current_fly_height(
         entity,
+        status.on_bridge(),
         map.resolved_terrain.as_ref(),
     );
-    let (on_bridge, marked) = (entity.on_bridge(), entity.lifecycle.cell_marked());
+    let (on_bridge, marked) = (status.on_bridge(), status.cell_marked());
     let to = DriveCoord {
         x: from.x.saturating_add(dx),
         y: from.y.saturating_add(dy),
@@ -569,8 +578,35 @@ fn module_ground_step(
     }
 }
 
-/// `Push` on object `id` toward `cell` (module docs).
-pub fn start_module_push(
+impl Simulation {
+    /// `Push` on object `id` toward `cell` (module docs): `force` leptons
+    /// toward it (away when negative) over `frames` frames.
+    pub fn start_module_push(
+        &mut self,
+        id: u64,
+        cell: (i16, i16),
+        force: i64,
+        frames: i64,
+    ) -> Status {
+        start_module_push(
+            &mut self.substrate.entities,
+            &mut self.ext_modules,
+            id,
+            cell,
+            force,
+            frames,
+        )
+    }
+
+    /// `SetFacing` on object `id` (module docs).
+    pub fn module_set_facing(&mut self, id: u64, facing: u8) -> Status {
+        let frame = self.session.binary_frame();
+        module_set_facing(&mut self.substrate.entities, frame, id, facing)
+    }
+}
+
+/// [`Simulation::start_module_push`] over the stores it touches.
+fn start_module_push(
     entities: &mut EntityStore,
     ext_modules: &mut ExtModules,
     id: u64,
@@ -578,10 +614,10 @@ pub fn start_module_push(
     force: i64,
     frames: i64,
 ) -> Status {
-    let Some(entity) = entities.get(id) else {
+    let Some((entity, status)) = entities.get_with_status(id) else {
         return Status::Gone;
     };
-    if !module_mover(entity) || entity.active_chrono_warp().is_some() {
+    if !module_mover(entity, status) || entity.active_chrono_warp().is_some() {
         return Status::Refused;
     }
     if force == 0 {
@@ -614,16 +650,11 @@ pub fn start_module_push(
     Status::Ok
 }
 
-/// `SetFacing` on object `id` (module docs).
-pub fn module_set_facing(
-    entities: &mut EntityStore,
-    binary_frame: u32,
-    id: u64,
-    facing: u8,
-) -> Status {
-    let live = match entities.get(id) {
+/// [`Simulation::module_set_facing`] over the entities.
+fn module_set_facing(entities: &mut EntityStore, binary_frame: u32, id: u64, facing: u8) -> Status {
+    let live = match entities.status(id) {
         None => return Status::Gone,
-        Some(entity) => entity.lifecycle.object_alive() && !entity.lifecycle.in_limbo(),
+        Some(status) => status.is_object_alive() && !status.in_limbo(),
     };
     if live && module_turn(entities, binary_frame, id, facing) {
         Status::Ok

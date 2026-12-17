@@ -26,7 +26,7 @@ const EXIT_WAIT: Duration = Duration::from_secs(1);
 
 /// What the menus know about map pictures during this run of the game.
 #[derive(Default)]
-pub(crate) struct MapPictures {
+pub struct MapPictures {
     /// Each shown map's SHA-256, by its name in lower case.
     identities: HashMap<String, Identity>,
     /// Maps whose picture could not be drawn, by SHA-256: not tried again
@@ -71,7 +71,7 @@ impl MapPictures {
     /// none. A local map without one gets a run that draws it when the screen
     /// showing it draws pictures (`draw`); a library map without a file shows
     /// a picture only when one is kept.
-    pub(crate) fn picture_for_map(
+    pub fn picture_for_map(
         &mut self,
         config: &crate::app::config::Config,
         mods: &crate::app::mods::Mods,
@@ -85,8 +85,7 @@ impl MapPictures {
             None => {
                 let paths = &config.game_config()?.paths;
                 let mod_folder = mods
-                    .active
-                    .as_ref()
+                    .active()
                     .map(|active| paths.mods_dir().join(&active.folder));
                 let folder = super::generation_folder(
                     &paths.map_pictures_dir(),
@@ -114,7 +113,7 @@ impl MapPictures {
         }
         if let Some(map) = map.filter(|_| draw) {
             let mut request = MapPictureRequest::for_menus(map, sha256, output);
-            request.prepared_mod = mods.active.as_ref().and_then(|active| {
+            request.prepared_mod = mods.active().and_then(|active| {
                 active
                     .dir
                     .is_prepared()
@@ -169,7 +168,7 @@ impl MapPictures {
     /// which replaces the black, or the map's own preview, on the screen
     /// showing it.
     #[cfg(not(target_os = "android"))]
-    pub(crate) fn poll(
+    pub fn poll(
         &mut self,
         platform: &crate::app::PlatformState,
         settings: &crate::app::persistence::options_profile::RetailOptionsProfile,
@@ -236,7 +235,7 @@ impl MapPictures {
     /// responsive. A helper that ends without the file fails its map at the
     /// next call, and one that hangs is timed out like a desktop run.
     #[cfg(target_os = "android")]
-    pub(crate) fn poll_helper(
+    pub fn poll_helper(
         &mut self,
         platform: &crate::app::PlatformState,
         settings: &crate::app::persistence::options_profile::RetailOptionsProfile,
@@ -388,6 +387,9 @@ fn start(
 ) -> Result<std::process::Child> {
     let executable = std::env::current_exe().context("find VERA20k's executable")?;
     let mut command = std::process::Command::new(executable);
+    if let Some(profile) = crate::util::config::requested_settings_dir() {
+        command.env("VERA20K_SETTINGS_DIR",profile);
+    }
     command
         .args(request.run_args(mod_args, crate::util::ra2_launch::enabled()))
         // The developer sandbox would start a different map at start-up.
@@ -419,8 +421,8 @@ fn end(mut child: std::process::Child) {
 /// Android or the child run on the desktop, or waits for its turn: the
 /// picture of its bytes as [`MapPictures::picture_for_map`] last read them,
 /// which a copy under another name shares. Meanwhile the menus' preview box
-/// shows the map's own preview, or black for a map without one.
-pub(crate) fn drawing_map(pictures: &MapPictures, file_name: &str) -> bool {
+/// shows the map's own preview, or nothing for a map without one.
+pub fn drawing_map(pictures: &MapPictures, file_name: &str) -> bool {
     let Some(identity) = pictures.identities.get(&file_name.to_ascii_lowercase()) else {
         return false;
     };
@@ -434,7 +436,7 @@ pub(crate) fn drawing_map(pictures: &MapPictures, file_name: &str) -> bool {
 
 /// Stop the run as the game quits; dropping it would leave it running. An
 /// Android helper finishes its picture and ends its own process.
-pub(crate) fn stop_for_exit(pictures: &mut MapPictures) {
+pub fn stop_for_exit(pictures: &mut MapPictures) {
     pictures.wanted = None;
     #[cfg(target_os = "android")]
     {
@@ -453,11 +455,10 @@ pub(crate) fn stop_for_exit(pictures: &mut MapPictures) {
     }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
 
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn corrupt_output_fails_the_render_and_blocks_another_worker() {
         let root = tempfile::tempdir().unwrap();
@@ -473,6 +474,7 @@ mod tests {
             MapPictureRequest::for_menus("map.yrm".into(), sha256, output),
         );
         assert!(pictures.wanted.is_none());
+        #[cfg(not(target_os = "android"))]
         assert!(pictures.running.is_none());
     }
 
@@ -494,7 +496,6 @@ mod tests {
         assert!(pictures.running.is_none());
     }
 
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn a_complete_png_is_accepted_even_without_a_success_status() {
         let root = tempfile::tempdir().unwrap();

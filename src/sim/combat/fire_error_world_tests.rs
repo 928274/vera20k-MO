@@ -41,9 +41,12 @@ fn spawn(
 ) {
     let mut entity = GameEntity::test_default(id, type_name, owner, at.0, at.1);
     entity.set_category_for_test(category);
-    entity.health.set_for_test(300);
-    entity.lifecycle.set_in_limbo_for_test(false);
     store.insert(entity);
+    let (_, mut hot) = store.hot_slot_mut_for_test(id).unwrap();
+    hot.health_mut().set_for_test(300);
+    hot.status_mut()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(false);
 }
 
 /// A flat 16x16 map whose row `y = 10` from `x = 10` to `x = 12` is a bridge
@@ -250,7 +253,7 @@ fn a_cargo_rider_is_not_bound_to_its_carrier_as_transporter() {
         "Americans",
         (10, 10),
     );
-    let mut rider = GameEntity::test_default_of_category(
+    let rider = GameEntity::test_default_of_category(
         2,
         "RIDER",
         "Americans",
@@ -258,9 +261,13 @@ fn a_cargo_rider_is_not_bound_to_its_carrier_as_transporter() {
         10,
         EntityCategory::Infantry,
     );
-    rider.health.set_for_test(100);
-    rider.lifecycle.set_in_limbo_for_test(false);
     sim.substrate.entities.insert(rider);
+    sim.substrate
+        .entities
+        .status_mut_for_test(2)
+        .unwrap()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(false);
     sim.interner = test_interner();
     let error = |sim: &crate::sim::world::Simulation| {
         crate::sim::combat::fire_error_world::FireSubject {
@@ -317,8 +324,7 @@ fn a_cargo_rider_is_not_bound_to_its_carrier_as_transporter() {
 /// firer refuses a force-attack on open water, which native T41
 /// (`0x006FC7EB..0x006FC868`) admitted; a NavalTargeting=0 firer still fires
 /// at the same water cell.
-#[test]
-fn npatch_naval_targeting_six_refuses_the_water_surface() {
+fn npatch_naval_targeting_six_refuses_the_water_surface_with(npatch: bool, fix: bool) {
     let mut rules = RuleSet::from_ini(&IniFile::from_str(
         "[VehicleTypes]\n0=TANK\n\
          [InfantryTypes]\n0=SQUID\n\
@@ -329,7 +335,8 @@ fn npatch_naval_targeting_six_refuses_the_water_surface() {
          [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
     ))
     .unwrap();
-    rules.set_npatch_for_test(true);
+    rules.set_npatch_for_test(npatch);
+    rules.general.fix_original_bugs = fix;
     let cells = (0..16u16)
         .flat_map(|ry| (0..16u16).map(move |rx| (rx, ry)))
         .map(|(rx, ry)| {
@@ -389,11 +396,21 @@ fn npatch_naval_targeting_six_refuses_the_water_surface() {
     assert_ne!(error(2, "TANK"), FireError::Illegal, "NavalTargeting=0");
 }
 
+#[test]
+fn npatch_naval_targeting_six_refuses_the_water_surface() {
+    npatch_naval_targeting_six_refuses_the_water_surface_with(true, false);
+}
+
+/// Fix Original Gameplay Bugs plays the same fix without NPatch.
+#[test]
+fn fix_original_bugs_naval_targeting_six_refuses_the_water_surface() {
+    npatch_naval_targeting_six_refuses_the_water_surface_with(false, true);
+}
+
 /// NPATCH #2963: a crash-latched aircraft is no firer and no target. Native
 /// T19 tests only `+0x8D` (falling), and the native target gates test
 /// `in_limbo`, not the crash latch the wreck keeps until impact.
-#[test]
-fn npatch_a_crashing_firer_or_target_is_illegal() {
+fn npatch_a_crashing_firer_or_target_is_illegal_with(npatch: bool, fix: bool) {
     let mut rules = RuleSet::from_ini(&IniFile::from_str(
         "[VehicleTypes]\n0=TANK\n\
          [InfantryTypes]\n[BuildingTypes]\n[AircraftTypes]\n\
@@ -450,7 +467,8 @@ fn npatch_a_crashing_firer_or_target_is_illegal() {
         FireError::Illegal,
         "stock: both fly normally"
     );
-    rules.set_npatch_fixes_for_test(true);
+    rules.set_npatch_fixes_for_test(npatch);
+    rules.general.fix_original_bugs = fix;
     sim.substrate
         .entities
         .get_mut_for_test(1)
@@ -473,14 +491,25 @@ fn npatch_a_crashing_firer_or_target_is_illegal() {
     assert_eq!(error(&rules, &sim), FireError::Illegal, "a crashing target");
     // Stock ignores the crash latch on both sides.
     rules.set_npatch_fixes_for_test(false);
+    rules.general.fix_original_bugs = false;
     assert_ne!(error(&rules, &sim), FireError::Illegal, "stock target gate");
+}
+
+#[test]
+fn npatch_a_crashing_firer_or_target_is_illegal() {
+    npatch_a_crashing_firer_or_target_is_illegal_with(true, false);
+}
+
+/// Fix Original Gameplay Bugs plays the same fix without NPatch.
+#[test]
+fn fix_original_bugs_a_crashing_firer_or_target_is_illegal() {
+    npatch_a_crashing_firer_or_target_is_illegal_with(false, true);
 }
 
 /// NPATCH #2985 (NPExt changelog item 77): a submerged LandTargeting=1 unit
 /// refuses a terrain tree on land. Native T41's land refusal is Cell-only; a
 /// tree is an Object target and its torpedo is AG=yes, so it was admitted.
-#[test]
-fn npatch_a_submerged_unit_refuses_a_shore_tree() {
+fn npatch_a_submerged_unit_refuses_a_shore_tree_with(npatch: bool, fix: bool) {
     let mut rules = RuleSet::from_ini(&IniFile::from_str(
         "[VehicleTypes]\n0=SUB\n\
          [InfantryTypes]\n\
@@ -550,10 +579,71 @@ fn npatch_a_submerged_unit_refuses_a_shore_tree() {
         FireError::Illegal,
         "stock admits the tree force-attack"
     );
-    rules.set_npatch_fixes_for_test(true);
+    rules.set_npatch_fixes_for_test(npatch);
+    rules.general.fix_original_bugs = fix;
     assert_eq!(
         error(&rules, &sim),
         FireError::Illegal,
         "the shore tree is refused under NPatch"
+    );
+}
+
+#[test]
+fn npatch_a_submerged_unit_refuses_a_shore_tree() {
+    npatch_a_submerged_unit_refuses_a_shore_tree_with(true, false);
+}
+
+/// Fix Original Gameplay Bugs plays the same fix without NPatch.
+#[test]
+fn fix_original_bugs_a_submerged_unit_refuses_a_shore_tree() {
+    npatch_a_submerged_unit_refuses_a_shore_tree_with(false, true);
+}
+
+#[test]
+fn firer_part_ignores_mission_ai_counter_but_tracks_effective_mission() {
+    let rules = rules();
+    let mut sim = bridge_scene("TANK");
+    let firer_part = |sim: &crate::sim::world::Simulation| {
+        crate::sim::combat::fire_error_world::FireSubject {
+            occupancy: &sim.substrate.occupancy,
+            entities: &sim.substrate.entities,
+            bombs: &sim.bombs,
+            voxel_anims: &sim.substrate.voxel_anims,
+            interner: &sim.interner,
+            terrain_objects: &sim.terrain_objects,
+            session: &sim.session,
+            alliances: &sim.house_alliances,
+            active_wave_links: &sim.active_wave_links,
+            houses: &sim.houses,
+            terrain: sim.map.resolved_terrain.as_ref(),
+            overlays: sim.map.overlay_grid.as_ref(),
+            power_states: &sim.power_states,
+            rules: &rules,
+            fog: None,
+            firer: sim.substrate.entities.get(1).unwrap(),
+            obj: rules.object("TANK").unwrap(),
+            target: Some(crate::sim::combat::TargetKind::Entity(2)),
+            weapon_index: 0,
+        }
+        .firer_part()
+    };
+
+    let before = firer_part(&sim);
+    sim.substrate.entities.count_mission_ai_visit(1);
+    assert_eq!(
+        firer_part(&sim),
+        before,
+        "stepping the mission AI visit counter must not invalidate cached firer facts"
+    );
+
+    let (_, mut hot) = sim.substrate.entities.hot_slot_mut_for_test(1).unwrap();
+    hot.mission_mut().set_current_for_test(
+        crate::sim::mission::MissionId::from_known(crate::sim::mission::MissionType::Unload),
+        0,
+    );
+    assert_ne!(
+        firer_part(&sim),
+        before,
+        "changing the effective mission must invalidate cached firer facts"
     );
 }

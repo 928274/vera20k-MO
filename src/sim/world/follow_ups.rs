@@ -24,7 +24,6 @@ use crate::sim::entity_store::EntityStore;
 use crate::sim::movement::DestinationTiming;
 use crate::sim::movement::locomotor::LocomotorState;
 use crate::sim::slave_manager::reset_live_slaves;
-use crate::sim::team_script_vm::team_remove_member;
 use crate::sim::world::fly_process::fly_flight_step_tail;
 use crate::sim::world::lifecycle::begin_particle_system_retirement;
 use crate::sim::world::lifecycle::finish_particle_system_retirement;
@@ -77,8 +76,8 @@ impl DiscoveryFollowUp {
         match self {
             Self::TagEvent { id, .. } => entities.contains(id),
             Self::GrandOpening { id, .. } => entities
-                .get(id)
-                .is_some_and(|entity| entity.is_object_alive() && !entity.in_limbo()),
+                .status(id)
+                .is_some_and(|status| status.is_object_alive() && !status.in_limbo()),
         }
     }
 }
@@ -486,7 +485,7 @@ pub(crate) enum CallFollowUp {
     /// trainee turns elite first (`promote`).
     HospitalExit { building: u64, promote: bool },
     /// `TeamClass::Remove_Member` (`0x006EA870`, idle entry allowed,
-    /// [`crate::sim::team_script_vm::team_remove_member`]) of `id` from `team` that its
+    /// [`Simulation::team_remove_member`]) of `id` from `team` that its
     /// callee made as its last act: Drop_Payload's landed passenger
     /// (`0x00415DF6..0x00415EAA`).
     TeamRemove { team: u64, id: u64 },
@@ -1113,11 +1112,9 @@ impl LeftAlive {
     }
 }
 
-/// IsAlive as the per-object AI reads it ([`crate::sim::game_entity::GameEntity::is_ai_alive`]).
+/// IsAlive as the per-object AI reads it ([`EntityStore::is_ai_alive`]).
 fn lives(entities: &EntityStore, id: u64) -> bool {
-    entities
-        .get(id)
-        .is_some_and(crate::sim::game_entity::GameEntity::is_ai_alive)
+    entities.is_ai_alive(id)
 }
 
 impl CallFollowUp {
@@ -1230,6 +1227,29 @@ impl CallFollowUp {
 }
 
 impl CallFollowUps {
+    /// Leave a [`CallFollowUp::TeamAdd`] note: `id` joins `team` when the
+    /// notes apply.
+    pub fn team_add(&mut self, team: u64, id: u64) {
+        self.push(CallFollowUp::TeamAdd { team, id });
+    }
+
+    /// Leave a [`CallFollowUp::TeamJoin`] note: `id` joins `team` for the
+    /// TaskForce entry `slot` when the notes apply.
+    pub fn team_join(&mut self, team: u64, id: u64, constrained: bool, slot: usize) {
+        self.push(CallFollowUp::TeamJoin {
+            team,
+            id,
+            constrained,
+            slot,
+        });
+    }
+
+    /// Leave a [`CallFollowUp::DestroyTeam`] note: `team` is deleted when the
+    /// notes apply.
+    pub fn destroy_team(&mut self, team: u64) {
+        self.push(CallFollowUp::DestroyTeam { team });
+    }
+
     /// Leave `follow_up` for the world.
     pub(crate) fn push(&mut self, follow_up: CallFollowUp) {
         self.notes.push(follow_up);
@@ -1311,7 +1331,7 @@ impl CallFollowUps {
 
     /// How many wait: compared around a call, whether it left any.
     #[inline]
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.notes.len()
     }
 
@@ -1459,7 +1479,9 @@ impl Simulation {
                     if let Some(entity) = self.substrate.entities.get_mut(id) {
                         let note = entity.note_names();
                         entity.navigation.store_nav_com(None, note);
-                        timing.accept(entity);
+                        crate::sim::movement::movement_commands::accept_destination_timing(
+                            timing, entity,
+                        );
                     }
                 }
                 CallFollowUp::PowerOffTail { id } => {
@@ -1617,8 +1639,8 @@ impl Simulation {
                     );
                 }
                 CallFollowUp::MissionState { id, state } => {
-                    if let Some(entity) = self.substrate.entities.get_mut(id) {
-                        entity.mission.set_handler_state(state);
+                    if let Some(mission) = self.substrate.entities.mission_mut(id) {
+                        mission.set_handler_state(state);
                     }
                 }
                 CallFollowUp::NullDestination { id } => self.assign_null_destination(id, rules),
@@ -1720,12 +1742,13 @@ impl Simulation {
                     );
                 }
                 CallFollowUp::TeamRemove { team, id } => {
-                    team_remove_member(
-                        self.object_placement_scope_depth(),
+                    let placement_scope_depth = self.object_placement_scope_depth();
+                    crate::sim::teams::team_remove_member(
+                        placement_scope_depth,
                         &mut self.substrate.entities,
                         &mut self.substrate.call_follow_ups,
                         &self.session,
-                        &mut self.team_script_vm,
+                        &mut *self.team_script_vm,
                         &self.houses,
                         &mut self.trigger_runtime,
                         team,
@@ -1756,8 +1779,8 @@ impl Simulation {
                     );
                 }
                 CallFollowUp::MissionTimer { id, start, delay } => {
-                    if let Some(entity) = self.substrate.entities.get_mut(id) {
-                        entity.mission.write_dispatch_epilogue(start, delay);
+                    if let Some(mission) = self.substrate.entities.mission_mut(id) {
+                        mission.write_dispatch_epilogue(start, delay);
                     }
                 }
                 CallFollowUp::Commence { id } => {
@@ -2369,12 +2392,7 @@ impl Simulation {
                     target,
                     registry,
                 } => {
-                    let target = target.or_else(|| {
-                        self.substrate
-                            .entities
-                            .get(id)
-                            .and_then(|entity| entity.attack_target.target())
-                    });
+                    let target = target.or_else(|| self.substrate.entities.attack_target_of(id));
                     if let Some(target) = target {
                         let registry = registry.then(|| rules.overlay_registry());
                         let _ = self.commit_fire_visit(

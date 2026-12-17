@@ -24,6 +24,7 @@ fn entity() -> GameEntity {
         1,
         true,
     )
+    .0
 }
 
 /// The record of `entity`, an enemy's, captured for a local player whose
@@ -333,6 +334,7 @@ fn sensed_by_the_player_with_rules(
         assert!(
             crate::app::input::entity_pick::pick_admits_object(
                 entity,
+                sensed.entities().status(target).unwrap(),
                 Some(sensed.fog()),
                 Some(viewer)
             ),
@@ -357,6 +359,7 @@ fn sensed_by_the_player_with_rules(
         assert!(
             !crate::app::input::entity_pick::pick_admits_object(
                 blind_entity,
+                blind.entities().status(blind_target).unwrap(),
                 Some(blind.fog()),
                 Some(blind_viewer)
             ),
@@ -441,6 +444,7 @@ fn sensed_by_the_player_with_rules(
         assert!(
             crate::app::input::entity_pick::pick_admits_object(
                 entity,
+                sim.entities().status(target).unwrap(),
                 Some(copy.fog()),
                 Some(viewer)
             ),

@@ -71,7 +71,7 @@ fn actor(
         } else {
             "E1"
         });
-    let mut entity = GameEntity::new_at_frame_for_test(
+    let (mut entity, entity_hot) = GameEntity::new_at_frame_for_test(
         sim.substrate.allocate_stable_id(),
         cell.0,
         cell.1,
@@ -98,7 +98,9 @@ fn actor(
         .seldom
         .discovery
         .set_owned_by_current_house_for_test(Some(owner) == sim.session.current_house());
-    sim.substrate.entities.insert(entity)
+    sim.substrate
+        .entities
+        .insert_with_hot_for_test(entity, entity_hot)
 }
 
 fn put(sim: &mut Simulation, id: u64, cell: (u16, u16), upper: bool) {
@@ -429,7 +431,7 @@ fn native_trigger_reveal_cell_put_then_discovery_matches_original_owner_historie
             (192, 64),
             EntityCategory::Infantry,
         );
-        sim.discover_techno(id, owner, UninitContext::default());
+        sim.discover_techno_for_test(id, owner, UninitContext::default());
         let compare = |sim: &Simulation, expected: &Value| {
             assert_eq!(discovery(sim, id), expected["object"], "{}", input["name"]);
             for (index, owner) in [player, other].into_iter().enumerate() {
@@ -734,11 +736,10 @@ fn native_trigger_reveal_whole_area_histories_match_original_cache_and_residents
 
 fn discovery_building(sim: &mut Simulation, owner: InternedId, input: &Value) -> u64 {
     let id = actor(sim, owner, (9, 10), (128, 128), EntityCategory::Structure);
-    let entity = sim.substrate.entities.get_mut(id).unwrap();
+    let (entity, mission) = sim.substrate.entities.get_mut_with_mission(id).unwrap();
     entity
         .building_art
         .set_actually_placed_for_test(input["actually_placed"] == 1);
-    let mission = &entity.mission;
     let fixture = crate::sim::mission::state::MissionTestFixture {
         current: crate::sim::mission::MissionId::from_raw(
             input["mission"].as_i64().unwrap_or(0) as i32
@@ -753,7 +754,7 @@ fn discovery_building(sim: &mut Simulation, owner: InternedId, input: &Value) ->
         ai_counter: mission.ai_counter(),
         dispatch_timer: mission.dispatch_timer(),
     };
-    entity.mission.apply_test_fixture(fixture);
+    mission.apply_test_fixture(fixture);
     if let Some(contacts) = input["contacts"].as_array() {
         entity.seldom.radio_contacts.set_capacity(contacts.len());
         for (slot, contact) in contacts.iter().enumerate() {
@@ -832,7 +833,7 @@ fn native_trigger_reveal_building_owner_entry_and_virtual_override_match_origina
                     });
                     None
                 } else {
-                    Some(sim.discover_techno(id, player, context.reborrow()))
+                    Some(sim.discover_techno_for_test(id, player, context.reborrow()))
                 }
             })
         });
@@ -1136,16 +1137,20 @@ fn no_edge_make_enemy_matches_native_human_source_controls() {
         );
         assert!(sim.fog.sight_is_latched(id, player));
         let input = &row["inputs"];
-        let entity = sim.substrate.entities.get_mut(id).unwrap();
+        let (entity, status) = sim
+            .substrate
+            .entities
+            .get_mut_with_status_for_test(id)
+            .unwrap();
         entity.position.set_rx_for_test(41);
         entity
             .seldom
             .discovery
             .set_discovered_by_current_house_for_test(input["discovered"].as_bool().unwrap());
-        entity
-            .lifecycle
+        status
+            .lifecycle_mut_for_test()
             .set_in_limbo_for_test(input["limbo"].as_bool().unwrap());
-        entity.set_in_playfield(input["in_playfield"].as_bool().unwrap());
+        status.set_in_playfield_for_test(input["in_playfield"].as_bool().unwrap());
         sim.houses
             .get_mut(&player)
             .unwrap()
@@ -1162,7 +1167,7 @@ fn no_edge_make_enemy_matches_native_human_source_controls() {
                 &mut sim.house_alliances,
                 &mut sim.sound_events,
                 &sim.projectiles,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &mut sim.houses,
                 &mut sim.reveal_viewers,
                 &sim.map.path_grid,
@@ -1274,16 +1279,20 @@ fn initial_house_sight_matches_original_update_tail() {
         if !input["latched"].as_bool().unwrap() {
             sim.fog.clear_sight_latch(id, player);
         }
-        let entity = sim.substrate.entities.get_mut(id).unwrap();
+        let (entity, status) = sim
+            .substrate
+            .entities
+            .get_mut_with_status_for_test(id)
+            .unwrap();
         entity.position.set_rx_for_test(41);
         entity
             .seldom
             .discovery
             .set_discovered_by_current_house_for_test(input["discovered"].as_bool().unwrap());
-        entity
-            .lifecycle
+        status
+            .lifecycle_mut_for_test()
             .set_in_limbo_for_test(input["limbo"].as_bool().unwrap());
-        entity.set_in_playfield(input["in_playfield"].as_bool().unwrap());
+        status.set_in_playfield_for_test(input["in_playfield"].as_bool().unwrap());
         sim.houses
             .get_mut(&player)
             .unwrap()
@@ -1587,13 +1596,98 @@ fn a_rejected_owner_still_enters_the_client_map_once() {
     );
 }
 
+#[test]
+fn ares_regrowth_protects_ground_sight_but_aircraft_run_both_passes() {
+    use crate::sim::arena_fixture::{OPEN_PLAYFIELD, clear_ground_ini, rival_arena_with_size};
+
+    let mut rules =
+        crate::rules::ruleset::RuleSet::from_ini(&clear_ground_ini("[General]\n")).unwrap();
+    rules.set_ares_for_test(true);
+    for (category, height, distance) in [
+        (EntityCategory::Unit, 0, 25),
+        (EntityCategory::Aircraft, 0, 1),
+        (EntityCategory::Aircraft, 208, 25),
+    ] {
+        let mut sim = rival_arena_with_size(&rules, 7, 128);
+        sim.set_playfield_bounds_for_test(Some(crate::sim::cell_rect::PlayfieldBounds {
+            base: 64,
+            ..OPEN_PLAYFIELD
+        }));
+        sim.set_playfield_size_height_for_test(Some(64));
+        sim.fog = crate::sim::vision::FogState::new(128, 128);
+        let owner = sim.interner.get("Americans").unwrap();
+        sim.session.set_current_house_for_test(Some(owner));
+        sim.session.game_options_mut_for_test().fog_of_war = true;
+        // Set flight altitude independently of the level ground below it.
+        let id = actor(&mut sim, owner, (63, 63), (128, 128), category);
+        let (entity, status) = sim
+            .substrate
+            .entities
+            .get_mut_with_status_for_test(id)
+            .unwrap();
+        status.lifecycle_mut_for_test().set_in_limbo_for_test(false);
+        status.set_in_playfield_for_test(true);
+        entity.seldom.sight.set_vision_range_for_test(30);
+        entity.position.set_exact_z_leptons_for_test(Some(height));
+        let cell = (63 + distance, 63);
+        sim.fog.reveal_map_cell(
+            owner,
+            cell,
+            false,
+            None,
+            vision::MapRevealProjection::Transient,
+        );
+        assert!(sim.fog.begin_fog_regrowth_cell(owner, cell, None));
+        assert!(sim.fog.admits_fog_reveal(owner, cell, None));
+        let ((), trace) = trace_reveal_calls(|| {
+            reveal_uncached_object_sight(
+                sim.playfield_bounds(),
+                sim.playfield_size_height(),
+                sim.object_placement_scope_depth(),
+                &sim.substrate.occupancy,
+                &mut sim.substrate.entities,
+                &mut sim.substrate.discovery_follow_ups,
+                &sim.interner,
+                &sim.session,
+                &mut sim.fog,
+                &sim.house_alliances,
+                &mut sim.houses,
+                &mut sim.reveal_viewers,
+                &sim.map.path_grid,
+                &sim.map.resolved_terrain,
+                &mut sim.dirty_cells,
+                &mut sim.power_states,
+                &sim.trigger_runtime,
+                id,
+                false,
+                true,
+                Some(owner),
+                UninitContext::new(&rules),
+            );
+        });
+        let aircraft = category == EntityCategory::Aircraft;
+        assert_eq!(trace.walks.len(), if aircraft { 2 } else { 1 });
+        for walk in trace.walks {
+            assert!(
+                walk.contains(&cell),
+                "{category:?} at height {height}, {} cells",
+                walk.len()
+            );
+            assert_eq!(walk.len(), if distance == 1 { 9 } else { 2521 });
+        }
+        assert_eq!(sim.fog.fog_cell_initialized(owner, cell, None), aircraft);
+        if !aircraft {
+            assert!(trace.notifications.is_empty());
+        }
+    }
+}
+
 /// MO: Ares 0.6 swaps `MapClass::RevealArea @ 0x005678E0`'s fixed retail
 /// spiral table (last ring 10) for a `CellSpreadEnumerator` whose `Max` is
 /// `0x100` (`Ares-Docs/new/sight.html`), so `Sight > 10` lights an octagon.
-/// `reveal_uncached_object_sight`/`update_object_sight_in_view_source` must
-/// pass `VisionConfig::reveal_radius_max()` to the walk, not the retail 10:
-/// `-X theirs` of upstream v0.4.8's `object_sight.rs` had pinned every caller
-/// to `MAX_SIGHT_RANGE` and made the extended cap invisible in play.
+/// Upstream v0.5.0 routes the walk through `VisionConfig::walk_radius` and
+/// `sight_radius`; keep this end-to-end guard because v0.4.8's rewrite had
+/// pinned the callers to the retail cap and made extended sight invisible.
 fn extended_sight_walk(ares: bool) -> Vec<(u16, u16)> {
     use crate::rules::ini_parser::IniFile;
     let _ares = crate::rules::ares_switch::read_ares_way(ares);

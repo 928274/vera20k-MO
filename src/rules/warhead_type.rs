@@ -298,6 +298,11 @@ pub struct WarheadType {
     /// `TechnoClass::What_Weapon_Should_I_Use @ 0x006F361F` and tested by the
     /// detonation chain at `BulletClass::DetonateAtCoord @ 0x0046937a`.
     pub electric_assault: bool,
+    /// Phobos `ElectricAssaultLevel=`, the charge layers this warhead adds
+    /// when it refreshes an `Overpowerable` building's charger entry. Native
+    /// Phobos reads it on every ElectricAssault warhead; the stock path uses
+    /// one layer per retained charger. Default 1.
+    pub electric_assault_level: i32,
     /// Engineer defuse kit. `WarheadTypeClass+0x16E` (ReadINI `0x0075D91B`,
     /// key string `0x00847D24`), tested by the detonation chain at
     /// `BulletClass::DetonateAtCoord @ 0x004699ca`.
@@ -388,7 +393,8 @@ pub struct WarheadType {
     /// `StartUncloaking(0)` (`TechnoClass::ReceiveDamage @ 0x0070281D`) only
     /// when this is true. `None` falls back to
     /// [`crate::rules::ruleset::RuleSet::decloak_damaged_targets_for`]'s
-    /// `[General] DecloakDamagedTargets` value.
+    /// `[General] DecloakDamagedTargets` value. The key is read in every build
+    /// and only applied while the Phobos switch is on.
     decloak_damaged_targets: Option<bool>,
     /// Phobos warhead shield overrides (`Shield.Penetrate`,
     /// `Shield.AffectTypes`, `Shield.Penetrate.Types`, absorb/pass and
@@ -413,6 +419,15 @@ pub struct WarheadType {
     /// `Valueable<bool>` default true): `CanAffectTarget`'s air/ground split.
     pub affects_ground: bool,
     pub affects_air: bool,
+    /// Phobos `AffectsBelowPercent=`/`AffectsAbovePercent=`.
+    pub affects_below_percent: f64,
+    pub affects_above_percent: f64,
+    /// Phobos `AffectsVeterancy=`.
+    pub affects_veterancy: crate::rules::phobos_airburst::AffectedVeterancy,
+    /// Phobos `AffectsInvokerOnly=` and its modifiers.
+    pub affects_invoker_only: bool,
+    pub affects_invoker_only_reverse: bool,
+    pub affects_invoker_only_ignore_invoker_state: Option<bool>,
     /// Phobos `EffectsRequireVerses` (`Body.cpp:501`, default true): the
     /// per-target pass skips a target whose armor this warhead's Verses zero.
     pub effects_require_verses: bool,
@@ -421,7 +436,7 @@ pub struct WarheadType {
     pub apply_per_target_effects_on_detonate: Option<bool>,
     /// Phobos animation-list enhancement settings (`AnimList.*`,
     /// `SplashList.*`, `CreateAnimsOnZeroDamage`, `Conventional.IgnoreUnits`).
-    #[cfg(feature = "phobos")]
+    /// Read in every build; applied only while the Phobos switch is on.
     pub phobos_anim: crate::rules::phobos_warhead_anim::PhobosWarheadAnimRules,
 }
 
@@ -472,6 +487,16 @@ impl WarheadWeb {
 }
 
 impl WarheadType {
+    /// Phobos `HealthCheck`, derived after each read.
+    pub fn health_check(&self) -> bool {
+        self.affects_above_percent > 0.0 || self.affects_below_percent < 1.0
+    }
+
+    /// Phobos `VeterancyCheck`, derived after each read.
+    pub fn veterancy_check(&self) -> bool {
+        self.affects_veterancy != crate::rules::phobos_airburst::AffectedVeterancy::ALL
+    }
+
     /// The web keys of a `Webby=` warhead.
     pub fn webby(&self) -> Option<&WarheadWeb> {
         self.web.as_ref().filter(|web| web.webby)
@@ -733,6 +758,9 @@ impl WarheadType {
             sonic: section.read_bool("Sonic", false),
             makes_disguise: section.read_bool("MakesDisguise", false),
             electric_assault: section.read_bool("ElectricAssault", false),
+            electric_assault_level: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_int("ElectricAssaultLevel", 1)
+            }),
             bomb_disarm: section.read_bool("BombDisarm", false),
             nuke_maker: section.read_bool("NukeMaker", false),
             em_effect: false,
@@ -763,13 +791,30 @@ impl WarheadType {
             affects_air: crate::rules::phobos_switch::phobos_read(|| {
                 section.read_bool("AffectsAir", true)
             }),
+            affects_below_percent: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_double("AffectsBelowPercent", 1.0)
+            }),
+            affects_above_percent: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_double("AffectsAbovePercent", 0.0)
+            }),
+            affects_veterancy: crate::rules::phobos_switch::phobos_read(|| {
+                crate::rules::phobos_airburst::read_affected_veterancy("AffectsVeterancy", section)
+            }),
+            affects_invoker_only: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_bool("AffectsInvokerOnly", false)
+            }),
+            affects_invoker_only_reverse: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_bool("AffectsInvokerOnly.Reverse", false)
+            }),
+            affects_invoker_only_ignore_invoker_state: crate::rules::phobos_switch::phobos_read(
+                || section.read_phobos_nullable_bool("AffectsInvokerOnly.IgnoreInvokerState", None),
+            ),
             effects_require_verses: crate::rules::phobos_switch::phobos_read(|| {
                 section.read_bool("EffectsRequireVerses", true)
             }),
             apply_per_target_effects_on_detonate: crate::rules::phobos_switch::phobos_read(|| {
                 section.read_phobos_nullable_bool("ApplyPerTargetEffectsOnDetonate", None)
             }),
-            #[cfg(feature = "phobos")]
             phobos_anim: crate::rules::phobos_warhead_anim::PhobosWarheadAnimRules::from_section(
                 section,
             ),
@@ -1067,6 +1112,39 @@ mod tests {
         assert_eq!(wh.delay_kill_at_max_f64, 1.0);
         assert_eq!(wh.prone_damage_f64, 1.0);
         assert!(!wh.wall);
+    }
+
+    #[test]
+    fn phobos_trigger_conditions_read_and_derive_checks() {
+        let ini = IniFile::from_str(
+            "[Threshold]\nAffectsAbovePercent=0.25\nAffectsBelowPercent=0.75\n\
+             AffectsVeterancy=Veteran,Elite\nAffectsInvokerOnly=yes\n\
+             AffectsInvokerOnly.Reverse=yes\nAffectsInvokerOnly.IgnoreInvokerState=no\n\
+             [Stock]\nFixtureOnly=1\n",
+        );
+        let threshold =
+            WarheadType::from_ini_section("Threshold", ini.section("Threshold").unwrap());
+        assert_eq!(threshold.affects_above_percent, 0.25);
+        assert_eq!(threshold.affects_below_percent, 0.75);
+        assert!(threshold.health_check());
+        assert!(threshold.veterancy_check());
+        assert!(threshold.affects_invoker_only);
+        assert!(threshold.affects_invoker_only_reverse);
+        assert_eq!(
+            threshold.affects_invoker_only_ignore_invoker_state,
+            Some(false)
+        );
+        assert!(
+            threshold
+                .affects_veterancy
+                .contains(crate::rules::phobos_airburst::AffectedVeterancy::VETERAN)
+        );
+
+        let stock = WarheadType::from_ini_section("Stock", ini.section("Stock").unwrap());
+        assert!(!stock.health_check());
+        assert!(!stock.veterancy_check());
+        assert!(!stock.affects_invoker_only);
+        assert_eq!(stock.affects_invoker_only_ignore_invoker_state, None);
     }
 
     /// `InfDeath=` (`+0x120`): the constructor's 0 (`0x0075CF14`) when no

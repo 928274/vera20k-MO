@@ -47,7 +47,7 @@ const SIDE_LIMIT: usize = 1 << u8::BITS;
 
 /// VERA indexes Countries in two bytes (`CountryIdx`); gamemd's array has no
 /// bound. A VERA20k bound.
-const COUNTRY_LIMIT: usize = 1 << u16::BITS;
+pub(super) const COUNTRY_LIMIT: usize = 1 << u16::BITS;
 
 /// The longest `[Sides]` membership list VERA builds: one entry per Country
 /// VERA can hold. gamemd keeps duplicates and has no bound, so a Side that
@@ -129,22 +129,21 @@ pub struct RulesPassProcessor {
     pub(super) rules_ion_blast_anim: String,
     pub(super) rules_ion_beam_anim: String,
     pub(super) rules_ion_cannon_warhead: String,
-    #[cfg(feature = "phobos")]
     pub(super) rules_timer_blink_color_scheme: i32,
     /// Phobos `[AudioVisual] MissingCameo=`, retained with the other Rules
     /// scalars for the pass.
-    #[cfg(feature = "phobos")]
     pub(super) rules_missing_cameo: String,
     /// Phobos `[General] ArtImageSwap=` (default false): whether a
     /// TechnoType's own ART `Image=` names its visual files.
     pub(super) rules_art_image_swap: bool,
-    /// Whether the effective Phobos switch lets the image swap act. The rules
-    /// stack sets it before any pass from the launch setting and the final
-    /// `[General] Phobos=` master switch; the key alone never overrides either.
-    /// Set the effective Phobos switch for the image swap before the first
-    /// pass. The stack computes it from the launch setting and the final
-    /// `[General] Phobos=` master switch; a later layer cannot undo an image
-    /// swap already applied to a type, so the answer has to be known up front.
+    /// Whether the effective Phobos switch allows a Phobos key read during
+    /// these passes to act. The rules stack sets it before any pass from the
+    /// launch setting and the final `[General] Phobos=` master switch; the
+    /// image swap also requires its own `ArtImageSwap=` key. A present
+    /// per-type key such as a projectile's `Gravity=` turns Phobos on, so
+    /// this gate is the answer a per-key speed read needs before the final
+    /// projection. Set before the first pass because a later layer cannot
+    /// undo an image swap already applied to a type.
     pub(super) phobos_art_image_swap: bool,
     pub(super) rules_mind_control_attack_line_frames: i32,
     pub(super) rules_drain_money_frame_delay: i32,
@@ -253,9 +252,7 @@ impl RulesPassProcessor {
             rules_ion_blast_anim: registry_state.rules_ion_blast_anim,
             rules_ion_beam_anim: registry_state.rules_ion_beam_anim,
             rules_ion_cannon_warhead: registry_state.rules_ion_cannon_warhead,
-            #[cfg(feature = "phobos")]
             rules_timer_blink_color_scheme: registry_state.rules_timer_blink_color_scheme,
-            #[cfg(feature = "phobos")]
             rules_missing_cameo: registry_state.rules_missing_cameo,
             rules_art_image_swap: false,
             phobos_art_image_swap,
@@ -395,7 +392,6 @@ impl RulesPassProcessor {
         // Phobos `RulesExt::LoadBeforeTypeData` runs
         // `InsigniaTypeClass::LoadFromINIList` before this pass's type bodies,
         // so a same-pass `InsigniaType=` resolves against it.
-        #[cfg(feature = "phobos")]
         self.allocate_insignia_types(pass);
         self.process_type_data(pass, fixed_art, fixed_eva, primary_rules, fixed_sounds);
         // RulesExt LoadAfterTypeData: installed679CAF ->1002C9B0 ->1002AAF0
@@ -1197,9 +1193,10 @@ impl RulesPassProcessor {
         }
         // Phobos RulesData_LoadBeforeTypeData (0x679A15), before this pass's
         // type bodies.
-        #[cfg(feature = "phobos")]
         if let Some(section) = pass.section("AudioVisual") {
-            let _phobos = crate::rules::ares_switch::not_ares_reads();
+            // `MissingCameo` is a Phobos key: reading it is what turns the
+            // extension on for a mod that sets only this key.
+            let _phobos = crate::rules::ares_switch::phobos_reads();
             // `PhobosFixedString<32>`: an empty read keeps the earlier pass's
             // name, and `none` or `<none>` clears it.
             if let Some(name) = section.read_name("MissingCameo", 0x20) {
@@ -1212,12 +1209,15 @@ impl RulesPassProcessor {
             }
             // `ValueableIdx<ColorScheme>` resolves the name against the
             // [Colors] this pass has read (0x668BFE precedes 0x668EF0), so a
-            // later pass naming no entry keeps the index.
-            self.rules_timer_blink_color_scheme = section.read_ares_color_scheme_index(
-                "TimerBlinkColorScheme",
-                self.rules_timer_blink_color_scheme,
-                |name| self.loading_color_index(name),
-            );
+            // later pass naming no entry keeps the index. The timer key is a
+            // Phobos input too, so its presence selects the runtime switch.
+            self.rules_timer_blink_color_scheme = crate::rules::phobos_switch::phobos_read(|| {
+                section.read_ares_color_scheme_index(
+                    "TimerBlinkColorScheme",
+                    self.rules_timer_blink_color_scheme,
+                    |name| self.loading_color_index(name),
+                )
+            });
         }
         self.process_house_family(pass, primary_rules);
         self.process_super_weapon_family(pass, _fixed_eva, fixed_sounds);
@@ -1227,7 +1227,16 @@ impl RulesPassProcessor {
         self.process_techno_family(RulesTypeFamily::Vehicle, pass, fixed_art, fixed_sounds);
         self.process_techno_family(RulesTypeFamily::Infantry, pass, fixed_art, fixed_sounds);
         self.process_weapon_family(pass);
+        let weapon_after_sweep = self.family_len(RulesTypeFamily::Weapon);
+        let projectile_after_sweep = self.family_len(RulesTypeFamily::Projectile);
         self.process_bullet_family(pass, fixed_art, fixed_sounds);
+        self.process_late_weapon_bullet_references(
+            pass,
+            fixed_art,
+            fixed_sounds,
+            weapon_after_sweep,
+            projectile_after_sweep,
+        );
         self.process_warhead_family(pass);
         // 679B8C follows all three readers, even for absent Type sections.
         // AudioVisual6691E0 runs later in Process, so this uses prior Gravity.
@@ -1372,9 +1381,7 @@ impl RulesPassProcessor {
                     rules_ion_blast_anim: self.rules_ion_blast_anim,
                     rules_ion_beam_anim: self.rules_ion_beam_anim,
                     rules_ion_cannon_warhead: self.rules_ion_cannon_warhead,
-                    #[cfg(feature = "phobos")]
                     rules_timer_blink_color_scheme: self.rules_timer_blink_color_scheme,
-                    #[cfg(feature = "phobos")]
                     rules_missing_cameo: self.rules_missing_cameo,
                     rules_mind_control_attack_line_frames: self
                         .rules_mind_control_attack_line_frames,

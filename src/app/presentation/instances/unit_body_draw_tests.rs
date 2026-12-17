@@ -155,7 +155,6 @@ Turret=yes
     assert_eq!(draw(&sim, plain), Ok(Some(("PLAIN".to_string(), false))));
     latch_unloading_image(&mut sim, plain, "GUNNED");
     assert_eq!(draw(&sim, plain), Ok(Some(("GUNNED".to_string(), true))));
-    let entity = sim.entities().get(plain).unwrap();
     let frame = sim.session().binary_frame();
     let ground = EntityDrawBand::Ground;
     let record = ObjectRecord::of_test_sim(&sim, &rules, plain);
@@ -169,7 +168,7 @@ Turret=yes
         None,
     )
     .expect("the miner is not in a deploy transition");
-    let hull = entity.body_facing_current(frame);
+    let hull = sim.entities().body_facing_current(plain, frame).unwrap();
     assert!(matches!(body, BodyDraw::Turret { turret, .. } if turret == hull));
 }
 
@@ -382,6 +381,9 @@ fn retail_spy_plane_flight_counter_reaches_both_physical_hva_frames_on_gpu() {
             .is_none_or(|c| c.get() == 0)
             || !crate::sim::movement::motion_query::is_moving_now(
                 plane,
+                sim.entities()
+                    .body_facing(plane.stable_id())
+                    .unwrap_or_default(),
                 crate::sim::movement::SpeedRules::new(
                     &scene.runtime.resources.rules,
                     sim.interner(),
@@ -852,4 +854,52 @@ fn disguise_viewer_sees_through_per_disguise_blinking_visibility() {
     let none = rules_for("DisguiseBlinkingVisibility=none\n");
     assert!(!visible(&none, "Americans"));
     assert!(!visible(&none, "Russians"));
+}
+
+/// A `NoSpawnAlt=yes` type that reuses another type's art through `Image=`
+/// must ask for that art's `%sWO` — the pair the loaders format from
+/// ImageFile — and the atlas must seed the same name. Otherwise the empty rack
+/// asks for a section-named model that no loader resolves and the unit draws
+/// nothing until a spawn docks again.
+#[test]
+fn no_spawn_alt_wo_model_is_named_after_the_image() {
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "\
+[VehicleTypes]
+0=CLONE
+1=DONOR
+2=PLAIN
+[CLONE]
+Image=DONOR
+NoSpawnAlt=yes
+Turret=no
+[DONOR]
+NoSpawnAlt=yes
+Turret=no
+[PLAIN]
+NoSpawnAlt=no
+Turret=no
+",
+    ))
+    .expect("rules for an Image= NoSpawnAlt clone");
+    let clone = rules.object("CLONE").expect("clone type");
+    assert_eq!(
+        super::no_spawn_alt_type_id(Some(clone), Some(&rules), Some(0)).as_deref(),
+        Some("DONORWO"),
+        "the empty rack asks for the donor's WO art"
+    );
+    assert_eq!(
+        super::no_spawn_alt_type_id(Some(clone), Some(&rules), Some(1)),
+        None,
+        "a docked spawn keeps the base body"
+    );
+    let variants = unit_atlas_variants("CLONE", Some(&rules));
+    assert!(variants.contains(&"DONORWO".to_string()), "{variants:?}");
+    assert!(!variants.contains(&"CLONEWO".to_string()), "{variants:?}");
+    let plain = rules.object("PLAIN").expect("plain type");
+    assert_eq!(
+        super::no_spawn_alt_type_id(Some(plain), Some(&rules), Some(0)),
+        None,
+        "a section without the key never swaps"
+    );
 }

@@ -86,8 +86,7 @@ pub struct Viewer {
     pub sees_whole_map: bool,
 }
 
-use crate::sim::cloak_disguise::forced_disguise_type;
-use crate::sim::entity_store::EntityStore;
+use crate::sim::entity_store::{EntityStore, HotStatus};
 use crate::sim::world::object_seen_by;
 /// Name kinds the glue routes elsewhere (appendix 8.1): `Notify` to the
 /// simulation's declared notify table, `Hotkey` to the module's own.
@@ -220,30 +219,32 @@ impl ClientView<'_> {
         Reader {
             playfield_bounds: self.runtime.simulation.playfield_bounds(),
             object_placement_scope_depth: self.runtime.simulation.object_placement_scope_depth(),
-            occupancy: &self.runtime.simulation.substrate.occupancy,
-            raw_occupation: &self.runtime.simulation.substrate.raw_cell_occupation,
-            entities: &self.runtime.simulation.substrate.entities,
-            miners: &self.runtime.simulation.substrate.miners,
-            bombs: &self.runtime.simulation.bombs,
-            voxel_anims: &self.runtime.simulation.substrate.voxel_anims,
-            interner: &self.runtime.simulation.interner,
-            type_tech_levels: &self.runtime.simulation.type_tech_levels,
-            production: &self.runtime.simulation.production,
-            terrain_objects: &self.runtime.simulation.terrain_objects,
-            session: &self.runtime.simulation.session,
-            debug_tools: &self.runtime.simulation.debug_tools,
-            fog: &self.runtime.simulation.fog,
-            alliances: &self.runtime.simulation.house_alliances,
-            projectiles: &self.runtime.simulation.projectiles,
-            active_wave_links: &self.runtime.simulation.active_wave_links,
-            teams: &self.runtime.simulation.team_script_vm,
-            houses: &self.runtime.simulation.houses,
-            map: &self.runtime.simulation.map,
-            power_states: &self.runtime.simulation.power_states,
-            super_weapons: &self.runtime.simulation.super_weapons,
-            lightning_storm: &self.runtime.simulation.lightning_storm,
-            triggers: &self.runtime.simulation.trigger_runtime,
-            ext_modules: &self.runtime.simulation.ext_modules,
+            occupancy: self.runtime.simulation.occupancy(),
+            raw_occupation: self.runtime.simulation.raw_cell_occupation(),
+            entities: self.runtime.simulation.entities(),
+            miners: self.runtime.simulation.miners(),
+            bombs: self.runtime.simulation.bombs(),
+            voxel_anims: self.runtime.simulation.voxel_anims(),
+            interner: self.runtime.simulation.interner(),
+            type_tech_levels: self.runtime.simulation.type_tech_levels(),
+            production: self.runtime.simulation.production(),
+            terrain_objects: self.runtime.simulation.terrain_objects(),
+            session: self.runtime.simulation.session(),
+            debug_tools: self.runtime.simulation.debug_tools(),
+            fog: self.runtime.simulation.fog(),
+            alliances: self.runtime.simulation.house_alliances(),
+            projectiles: self.runtime.simulation.projectiles(),
+            active_wave_links: self.runtime.simulation.active_wave_links(),
+            teams: self.runtime.simulation.team_script_vm(),
+            houses: self.runtime.simulation.houses(),
+            resolved_terrain: self.runtime.simulation.resolved_terrain(),
+            overlay_grid: self.runtime.simulation.overlay_grid(),
+            zone_grid: self.runtime.simulation.zone_grid(),
+            power_states: self.runtime.simulation.power_states(),
+            super_weapons: self.runtime.simulation.super_weapons(),
+            lightning_storm: self.runtime.simulation.lightning_storm(),
+            triggers: self.runtime.simulation.trigger_runtime(),
+            ext_modules: self.runtime.simulation.ext_modules(),
             rules,
             overlay_registry: Some(rules.overlay_registry()),
             gate: None,
@@ -261,7 +262,7 @@ impl ClientView<'_> {
         let Ok(Some(Ref::House(index))) = decode_ref(self.viewer.house) else {
             return none;
         };
-        match self.sim().houses.order().get(index) {
+        match self.sim().houses().order().get(index) {
             Some(&id) => Me {
                 index: Some(index),
                 id: Some(id),
@@ -285,11 +286,11 @@ impl ClientView<'_> {
     fn cell_in_sight(&self, x: u16, y: u16) -> bool {
         let sim = self.sim();
         match self.me().id {
-            Some(viewer) => sim.fog.shows_objects_to(
+            Some(viewer) => sim.fog().shows_objects_to(
                 viewer,
                 x,
                 y,
-                sim.session.game_options().fog_of_war,
+                sim.effective_fog_of_war(Some(viewer)),
                 sim.resolved_terrain(),
             ),
             None => self.viewer.spectator && self.viewer.sees_whole_map,
@@ -300,11 +301,13 @@ impl ClientView<'_> {
     /// draws, explored and not under a hostile gap.
     fn cell_listed(&self, x: u16, y: u16) -> bool {
         match self.me().id {
-            Some(viewer) => {
-                self.sim()
-                    .fog
-                    .shows_objects_to(viewer, x, y, false, self.sim().resolved_terrain())
-            }
+            Some(viewer) => self.sim().fog().shows_objects_to(
+                viewer,
+                x,
+                y,
+                false,
+                self.sim().resolved_terrain(),
+            ),
             None => self.viewer.spectator && self.viewer.sees_whole_map,
         }
     }
@@ -312,8 +315,8 @@ impl ClientView<'_> {
     /// Whether `a` and `b` count each other as allies.
     fn mutually_allied(&self, a: InternedId, b: InternedId) -> bool {
         let sim = self.sim();
-        let alliances = &sim.house_alliances;
-        alliances.is_allied(&sim.interner, a, b) && alliances.is_allied(&sim.interner, b, a)
+        let alliances = sim.house_alliances();
+        alliances.is_allied(sim.interner(), a, b) && alliances.is_allied(sim.interner(), b, a)
     }
 }
 
@@ -334,14 +337,14 @@ enum Sight {
 
 /// How this player sees `entity`, an object of another house (or any
 /// object, for a spectator).
-fn sight(view: &ClientView<'_>, entity: &GameEntity) -> Sight {
+fn sight(view: &ClientView<'_>, entity: &GameEntity, status: HotStatus) -> Sight {
     let sim = view.sim();
     let rules = &view.runtime.resources.rules;
     let Some(viewer) = view.me().id else {
         let shown = view.viewer.spectator
             && view.viewer.sees_whole_map
-            && entity.lifecycle.object_alive()
-            && !entity.lifecycle.in_limbo();
+            && status.is_object_alive()
+            && !status.in_limbo();
         return if shown {
             Sight::AsItself
         } else {
@@ -349,13 +352,15 @@ fn sight(view: &ClientView<'_>, entity: &GameEntity) -> Sight {
         };
     };
     if !object_seen_by(
-        &sim.interner,
-        &sim.session,
-        &sim.fog,
-        &sim.house_alliances,
-        sim.map.resolved_terrain.as_ref(),
+        sim.interner(),
+        sim.session(),
+        sim.houses(),
+        sim.fog(),
+        sim.house_alliances(),
+        sim.resolved_terrain(),
         rules,
         entity,
+        status,
         viewer,
     ) {
         return Sight::Unseen;
@@ -365,29 +370,22 @@ fn sight(view: &ClientView<'_>, entity: &GameEntity) -> Sight {
         EntityCategory::Infantry | EntityCategory::Unit
     ) && entity.is_disguised_to(
         viewer,
-        Some(&sim.fog),
-        Some(&sim.house_alliances),
-        &sim.interner,
+        Some(sim.fog()),
+        Some(sim.house_alliances()),
+        sim.interner(),
     );
     if !disguised {
         return Sight::AsItself;
     }
     let Some(house) = entity
         .disguise_house(true, Some(viewer), false)
-        .and_then(|house| sim.houses.index_of(house))
+        .and_then(|house| sim.houses().index_of(house))
     else {
         return Sight::Unseen;
     };
-    match forced_disguise_type(
-        &sim.substrate.entities,
-        &sim.interner,
-        &sim.session,
-        &sim.houses,
-        entity.stable_id(),
-        rules,
-    ) {
+    match sim.forced_disguise_type(entity.stable_id(), rules) {
         None => Sight::Disguised { worn: None, house },
-        Some(worn) => match sim.interner.type_handle(worn, rules) {
+        Some(worn) => match sim.interner().type_handle(worn, rules) {
             Some(handle) => Sight::Disguised {
                 worn: Some(handle.0),
                 house,
@@ -399,8 +397,8 @@ fn sight(view: &ClientView<'_>, entity: &GameEntity) -> Sight {
 }
 
 /// Whether `entity` exists for this player: its own, or seen now.
-fn object_exists(view: &ClientView<'_>, entity: &GameEntity) -> bool {
-    view.me().id == Some(entity.owner()) || sight(view, entity) != Sight::Unseen
+fn object_exists(view: &ClientView<'_>, entity: &GameEntity, status: HotStatus) -> bool {
+    view.me().id == Some(entity.owner()) || sight(view, entity, status) != Sight::Unseen
 }
 
 /// The house a projectile belongs to: its source object's owner.
@@ -412,9 +410,9 @@ fn projectile_owner(entities: &EntityStore, projectile: &Projectile) -> Option<I
 /// over a cell in sight.
 fn projectile_exists(view: &ClientView<'_>, projectile: &Projectile) -> bool {
     let sim = view.sim();
-    let owner = projectile_owner(&sim.substrate.entities, projectile);
+    let owner = projectile_owner(sim.entities(), projectile);
     if let (Some(me), Some(owner)) = (view.me().id, owner)
-        && (me == owner || sim.house_alliances.is_allied(&sim.interner, me, owner))
+        && (me == owner || sim.house_alliances().is_allied(sim.interner(), me, owner))
     {
         return true;
     }
@@ -436,10 +434,10 @@ pub fn sees_object(view: &ClientView<'_>, handle: i64) -> bool {
         return false;
     };
     let sim = view.sim();
-    match sim.entities().get(id) {
-        Some(entity) => object_exists(view, entity),
+    match sim.entities().get_with_status(id) {
+        Some((entity, status)) => object_exists(view, entity, status),
         None => sim
-            .projectiles
+            .projectiles()
             .get(id)
             .is_some_and(|projectile| projectile_exists(view, projectile)),
     }
@@ -467,12 +465,11 @@ fn read_gated(
     let me = view.me();
     Ok(match target {
         Ref::Object(id) => {
-            if let Some(entity) = sim.entities().get(id) {
-                return object_read(view, entity, reference, prop, name, at);
+            if let Some((entity, status)) = sim.entities().get_with_status(id) {
+                return object_read(view, entity, status, reference, prop, name, at);
             }
-            if let Some(projectile) = sim.projectiles.get(id) {
-                let own = me.id.is_some()
-                    && projectile_owner(&sim.substrate.entities, projectile) == me.id;
+            if let Some(projectile) = sim.projectiles().get(id) {
+                let own = me.id.is_some() && projectile_owner(sim.entities(), projectile) == me.id;
                 if !own && !projectile_exists(view, projectile) {
                     return Ok((0, Status::Gone));
                 }
@@ -485,12 +482,12 @@ fn read_gated(
                 );
             }
             // Modifiers and module triggers are the simulation's only.
-            let sim_only = sim.ext_modules.modifiers().get(id).is_some()
-                || sim.trigger_runtime.module_triggers().get(id).is_some();
+            let sim_only = sim.ext_modules().modifiers().get(id).is_some()
+                || sim.trigger_runtime().module_triggers().get(id).is_some();
             if sim_only { HIDDEN } else { (0, Status::Gone) }
         }
         Ref::House(index) => {
-            if sim.houses.order().get(index).is_none() {
+            if sim.houses().order().get(index).is_none() {
                 (0, Status::Gone)
             } else if PUBLIC_HOUSE.contains(&name) {
                 reader.read_in(reference, prop, at)?
@@ -518,6 +515,7 @@ fn read_gated(
 fn object_read(
     view: &ClientView<'_>,
     entity: &GameEntity,
+    status: HotStatus,
     reference: i64,
     prop: i32,
     name: &str,
@@ -528,7 +526,7 @@ fn object_read(
     let seen = if own {
         Sight::AsItself
     } else {
-        sight(view, entity)
+        sight(view, entity, status)
     };
     if seen == Sight::Unseen {
         return Ok((0, Status::Gone));
@@ -551,11 +549,14 @@ fn object_read(
     }
     let reader = view.reader();
     if name == "NearbyEnemyCount" {
-        let count = reader.nearby_enemy_count(entity, |other| match sight(view, other) {
-            Sight::Unseen => None,
-            Sight::AsItself => Some(other.owner()),
-            Sight::Disguised { house, .. } => view.sim().houses.order().get(house).copied(),
-        });
+        let count =
+            reader.nearby_enemy_count(entity, |other, other_status| {
+                match sight(view, other, other_status) {
+                    Sight::Unseen => None,
+                    Sight::AsItself => Some(other.owner()),
+                    Sight::Disguised { house, .. } => view.sim().houses().order().get(house).copied(),
+                }
+            });
         return Ok((count, Status::Ok));
     }
     let Sight::Disguised { worn, house } = seen else {
@@ -677,7 +678,7 @@ fn seen_filters(
     }
     match decode_ref(query.owner)? {
         None => {}
-        Some(Ref::House(index)) if index < view.sim().houses.order().len() => {}
+        Some(Ref::House(index)) if index < view.sim().houses().order().len() => {}
         Some(Ref::House(_)) => return Ok(Some((FindPage::default(), Status::Gone))),
         Some(_) => {
             return Err(Invalid(format!(
@@ -734,7 +735,7 @@ pub fn var_get(view: &ClientView<'_>, scope: i64, var: i32) -> Result<(i64, Stat
         // The Red Alert 2 variables: global and private.
         Visibility::Private
     } else {
-        sim.ext_modules
+        sim.ext_modules()
             .vars()
             .visibility(var)
             .unwrap_or(Visibility::Private)
@@ -750,15 +751,15 @@ pub fn var_get(view: &ClientView<'_>, scope: i64, var: i32) -> Result<(i64, Stat
     };
     let readable = match decode_ref(scope)? {
         Some(Ref::House(index)) => sim
-            .houses
+            .houses()
             .order()
             .get(index)
             .is_some_and(|&house| shared(house)),
         Some(Ref::Object(id)) => {
-            let Some(entity) = sim.entities().get(id) else {
+            let Some((entity, status)) = sim.entities().get_with_status(id) else {
                 return Ok((0, Status::Gone));
             };
-            if !object_exists(view, entity) {
+            if !object_exists(view, entity, status) {
                 return Ok((0, Status::Gone));
             }
             shared(entity.owner()) || visibility == Visibility::InSight
@@ -782,8 +783,8 @@ pub fn lookup(view: &ClientView<'_>, kind: i32, name: &str) -> Result<(i32, Stat
         NAME_PROPERTY => found(property_id(name)),
         NAME_ACTION_KIND => found(action_kind_id(name)),
         _ => lookup_name(
-            &view.runtime.simulation.trigger_runtime,
-            &view.runtime.simulation.ext_modules,
+            view.runtime.simulation.trigger_runtime(),
+            view.runtime.simulation.ext_modules(),
             &view.runtime.resources.rules,
             module_source(view.source),
             kind,
@@ -812,8 +813,8 @@ pub fn name_of(view: &ClientView<'_>, kind: i32, id: i32) -> Result<(String, Sta
             .map(named)
             .ok_or_else(|| Invalid(format!("unknown action kind {id}"))),
         _ => name_of_id(
-            &view.runtime.simulation.trigger_runtime,
-            &view.runtime.simulation.ext_modules,
+            view.runtime.simulation.trigger_runtime(),
+            view.runtime.simulation.ext_modules(),
             &view.runtime.resources.rules,
             kind,
             id,

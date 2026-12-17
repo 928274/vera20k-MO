@@ -15,17 +15,29 @@ use crate::sim::world::sim_state_access::rng_state;
 use crate::util::fixed_math::SimFixed;
 
 fn fixture(relative_z: i32) -> (Simulation, RuleSet, u64) {
-    let mut rules = RuleSet::from_ini(&IniFile::from_str(
-        "[General]\nWake=WAKE1\n[VehicleTypes]\n0=TEST\n\
+    fixture_with(relative_z, "", "")
+}
+
+fn fixture_with(
+    relative_z: i32,
+    general_extra: &str,
+    type_extra: &str,
+) -> (Simulation, RuleSet, u64) {
+    let text = format!(
+        "[General]\nWake=WAKE1\n{general_extra}\n[VehicleTypes]\n0=TEST\n\
          [TEST]\nStrength=800\nNaval=yes\nWeight=4\nCrewed=no\n\
          Speed=4\nSpeedType=Float\nMovementZone=Water\n\
-         Locomotor={2BEA74E1-7CCA-11d3-BE14-00104B62A16C}\n",
-    ))
-    .unwrap();
+         Locomotor={{2BEA74E1-7CCA-11d3-BE14-00104B62A16C}}\n{type_extra}\n"
+    );
+    let mut rules = RuleSet::from_ini(&IniFile::from_str(&text)).unwrap();
     rules.replace_art_registry_for_test(crate::rules::art_data::ArtRegistry::from_ini(
-        &IniFile::from_str("[WAKE1]\nEnd=10\nRate=100\n"),
+        &IniFile::from_str(
+            "[WAKE1]\nEnd=10\nRate=100\n\
+             [SINKWAKE]\nEnd=10\nRate=100\n",
+        ),
     ));
     rules.bind_anim_frame_count_for_test("WAKE1", 10);
+    rules.bind_anim_frame_count_for_test("SINKWAKE", 10);
     let mut sim = Simulation::new();
     super::super::lifecycle_tests::install_common_raw_terrain(&mut sim, 128, 82, 2, None);
     let owner = sim.interner.intern("Americans");
@@ -36,9 +48,6 @@ fn fixture(relative_z: i32) -> (Simulation, RuleSet, u64) {
     entity.set_type_ref_for_test(sim.interner.intern("TEST"));
     entity.set_owner_for_test(owner);
     entity.set_category_for_test(EntityCategory::Unit);
-    entity.health.set_for_test(0);
-    entity.lifecycle.set_in_limbo_for_test(false);
-    entity.lifecycle.set_cell_marked_for_test(false);
     entity.position.set_sub_x_for_test(SimFixed::from_num(128));
     entity.position.set_sub_y_for_test(SimFixed::from_num(128));
     entity.position.set_z_for_test(2);
@@ -46,6 +55,14 @@ fn fixture(relative_z: i32) -> (Simulation, RuleSet, u64) {
         .position
         .set_exact_z_leptons_for_test(Some(208 + relative_z));
     sim.substrate.entities.insert(entity);
+    let (_, mut hot) = sim.substrate.entities.hot_slot_mut_for_test(id).unwrap();
+    hot.health_mut().set_for_test(0);
+    hot.status_mut()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(false);
+    hot.status_mut()
+        .lifecycle_mut_for_test()
+        .set_cell_marked_for_test(false);
     // The corpus starts from the actual C4 receiver's kill: its RecordKill
     // books the first loss, then Destroy closes the record.
     sim.substrate.begin_receiver_kill_record(id);
@@ -63,6 +80,25 @@ fn fixture(relative_z: i32) -> (Simulation, RuleSet, u64) {
     );
     sim.apply_call_follow_ups_for_test(&rules);
     (sim, rules, id)
+}
+
+#[test]
+fn sinking_wake_uses_the_type_wake_sinking_animation() {
+    let (mut sim, rules, id) = fixture_with(0, "", "Wake.Sinking=SINKWAKE");
+    sim.session.set_binary_frame_for_test(4);
+    assert!(!sim.tick_ship_sinking(
+        id,
+        &rules,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    ));
+    assert!(
+        sim.substrate
+            .anims
+            .iter()
+            .any(|(_, anim)| sim.interner.resolve(anim.type_id()) == "SINKWAKE"),
+        "Wake.Sinking= must replace the general sinking wake"
+    );
 }
 
 #[test]
@@ -90,7 +126,7 @@ fn native_sink_suffix_preserves_cadence_coordinates_and_complete_rng_states() {
             None,
             &mut crate::sim::world::FrameEffects::default(),
         );
-        let entity = sim.substrate.entities.get(id).unwrap();
+        let (entity, core) = sim.substrate.entities.get_with_core(id).unwrap();
         let coord = position_world_coord(&entity.position);
         assert_eq!(
             serde_json::json!([coord.x, coord.y, coord.z]),
@@ -98,7 +134,7 @@ fn native_sink_suffix_preserves_cadence_coordinates_and_complete_rng_states() {
             "{name}"
         );
         assert_eq!(
-            entity.health.current(),
+            core.health().current(),
             expected["health"].as_i64().unwrap() as i32,
             "{name}"
         );
@@ -229,9 +265,9 @@ fn sinking_state_is_hashed_and_survives_snapshot() {
             "frame {frame}"
         );
         if terminal {
-            let hull = loaded.substrate.entities.get(id).unwrap();
-            assert!(!hull.lifecycle.object_alive());
-            assert!(hull.lifecycle.in_limbo());
+            let (hull, hull_status) = loaded.substrate.entities.get_with_status(id).unwrap();
+            assert!(!hull_status.is_object_alive());
+            assert!(hull_status.in_limbo());
             assert!(loaded.substrate.pending_delete.contains_object(&id));
             assert_eq!(loaded.houses[&hull.owner()].stats().units_lost(), 2);
             return;
@@ -506,11 +542,18 @@ fn retained_health_one_ship_is_illegal_as_firer_and_target() {
     let mut firer = GameEntity::test_default(firer_id, "TEST", "Russians", 112, 59);
     firer.set_type_ref_for_test(sim.interner.intern("TEST"));
     firer.set_owner_for_test(sim.interner.intern("Russians"));
-    firer.lifecycle.set_in_limbo_for_test(false);
-    firer.health.set_for_test(800);
     firer.position.set_z_for_test(2);
     firer.position.set_exact_z_leptons_for_test(Some(208));
     sim.substrate.entities.insert(firer);
+    let (_, mut hot) = sim
+        .substrate
+        .entities
+        .hot_slot_mut_for_test(firer_id)
+        .unwrap();
+    hot.health_mut().set_for_test(800);
+    hot.status_mut()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(false);
     resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
     let query = |sim: &Simulation| {
         FireSubject {
@@ -578,7 +621,11 @@ fn retained_ship_skips_process_but_keeps_its_head_and_runs_sinking_ai() {
     let (mut sim, rules, id) = fixture(0);
     sim.session.set_binary_frame_for_test(1);
     let head = DriveCoord::cell(114, 59, 208);
-    let hull = sim.substrate.entities.get_mut(id).unwrap();
+    let (hull, hull_status) = sim
+        .substrate
+        .entities
+        .get_mut_with_status_for_test(id)
+        .unwrap();
     hull.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Ship));
     assert!(
         hull.locomotor
@@ -592,7 +639,7 @@ fn retained_ship_skips_process_but_keeps_its_head_and_runs_sinking_ai() {
                     .with_track_for_test(TrackProgress::for_test(0, 0, false, 0))
             ))
     );
-    slope_transition::snap_after_successful_unlimbo(hull, 5, 0);
+    slope_transition::snap_after_successful_unlimbo(hull, hull_status.on_bridge(), 5, 0);
     let slope_before = *slope_transition::state_for_entity(hull).unwrap();
     // A second Stun (Unit setter, Path[0] = -1, Stop_Driver) clears the
     // destination, retaining the committed head.

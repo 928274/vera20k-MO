@@ -22,6 +22,11 @@ pub struct MoveSoundState {
 }
 
 impl MoveSoundState {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_for_test(active: bool, countdown: i32) -> Self {
+        Self { active, countdown }
+    }
+
     pub fn is_active(self) -> bool {
         self.active
     }
@@ -60,6 +65,7 @@ pub(crate) enum MoveSoundPlan {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_move_sound_with_facts(
     entity: &crate::sim::game_entity::GameEntity,
+    body_facing: crate::sim::movement::FacingClass,
     state: MoveSoundState,
     body_frame_before_process: u32,
     body_frame_after_process: u32,
@@ -74,10 +80,15 @@ pub(crate) fn plan_move_sound_with_facts(
     }
     let changed_or_moving = body_frame_before_process != body_frame_after_process
         || cached_moving_now.unwrap_or_else(|| {
-            crate::sim::movement::motion_query::is_moving_now(entity, speed_rules, binary_frame)
+            crate::sim::movement::motion_query::is_moving_now(
+                entity,
+                body_facing,
+                speed_rules,
+                binary_frame,
+            )
         });
     let falling_or_crashing = entity.is_falling_down() || entity.crash.is_crashing();
-    let magnetron_held = rules.npatch_fixes() && entity.lift.source().is_some();
+    let magnetron_held = rules.lifts_magnetron_victim_unpowered() && entity.lift.source().is_some();
     if changed_or_moving && !falling_or_crashing && !magnetron_held {
         if !state.active {
             let has_sounds = object.is_some_and(|object| !object.move_sound.is_empty());
@@ -140,6 +151,7 @@ impl Simulation {
             != substrate.entities.body_frame_counter_at(slot).get()
             || crate::sim::movement::motion_query::is_moving_now(
                 entity,
+                substrate.entities.body_facing_at(slot),
                 crate::sim::movement::SpeedRules::new(rules, interner, houses),
                 session.binary_frame(),
             );
@@ -151,7 +163,8 @@ impl Simulation {
         // move sounds. Native `FootClass::AI @ 0x004DA530` reads no lift
         // field and plays the victim's own move-sound tail. The skip also
         // skips that tail's Main RNG draw (`0x004DAACB`).
-        let magnetron_held = rules.npatch_fixes() && entity.lift.source().is_some();
+        let magnetron_held =
+            rules.lifts_magnetron_victim_unpowered() && entity.lift.source().is_some();
         if changed_or_moving && !falling_or_crashing && !magnetron_held {
             let sounds = interner
                 .object_type(entity.type_ref(), rules)

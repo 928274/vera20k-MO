@@ -189,11 +189,12 @@ fn radar_gate_fixture(
     crate::sim::intern::StringInterner,
     crate::sim::houses::Houses,
 ) {
-    let mut entity = crate::sim::game_entity::GameEntity::test_default(1, "DOT", owner, 0, 0);
-    entity.set_in_playfield(true);
-    entity.lifecycle.set_in_limbo_for_test(false);
+    let entity = crate::sim::game_entity::GameEntity::test_default(1, "DOT", owner, 0, 0);
     let mut entities = crate::sim::entity_store::EntityStore::new();
     entities.insert(entity);
+    let status = entities.status_mut_for_test(1).unwrap();
+    status.set_in_playfield_for_test(true);
+    status.lifecycle_mut_for_test().set_in_limbo_for_test(false);
     let interner = crate::sim::intern::test_interner();
     let owner_id = interner.get(owner).expect("fixture owner interned");
     let mut houses = crate::sim::houses::Houses::default();
@@ -279,6 +280,274 @@ fn radar_pixel_radar_invisible_precedes_radar_visible_but_alliance_restores() {
         Some((0, 0)),
         None,
     ));
+}
+
+#[test]
+fn radar_invisible_to_house_defaults_to_enemies_for_an_enemy() {
+    let local = test_intern("Local");
+    let (entities, interner, houses) = radar_gate_fixture("Enemy");
+    let entry = RadarTrackerEntry {
+        stable_id: 1,
+        x: 0,
+        y: 0,
+    };
+    let frame = radar_frame(&entities, &interner, None, 0);
+    let fog = FogState::default();
+    let eligible = |fields: &str| {
+        let rules = radar_gate_rules(fields);
+        radar_pixel_candidate_eligible(
+            entry,
+            &frame,
+            &houses,
+            Some(local),
+            &fog,
+            &test_alliances(HouseAllianceMap::default()),
+            true,
+            &ControlProjection::for_native_view(
+                &test_radar_session(ScenarioGameMode::Skirmish),
+                &houses,
+            ),
+            Some(&rules),
+            Some(&interner),
+            Some((0, 0)),
+            None,
+        )
+    };
+
+    // The absent key and an unknown token keep Phobos' enemy default; an
+    // explicit all bucket also hides this enemy.
+    for fields in [
+        "RadarInvisible=yes",
+        "RadarInvisible=yes\nRadarInvisibleToHouse=enemies",
+        "RadarInvisible=yes\nRadarInvisibleToHouse=all",
+        "RadarInvisible=yes\nRadarInvisibleToHouse=bogus",
+        "RadarInvisible=yes\nRadarInvisibleToHouse=<default>",
+    ] {
+        assert!(!eligible(fields), "{fields}");
+    }
+    // Owner/allies/none leave the enemy's dot visible to Local.
+    for fields in [
+        "RadarInvisible=yes\nRadarInvisibleToHouse=owner",
+        "RadarInvisible=yes\nRadarInvisibleToHouse=allies",
+        "RadarInvisible=yes\nRadarInvisibleToHouse=none",
+    ] {
+        assert!(eligible(fields), "{fields}");
+    }
+}
+
+#[test]
+fn radar_invisible_to_house_hides_self_and_team_from_the_owner() {
+    let (entities, interner, houses) = radar_gate_fixture("Local");
+    let local = test_intern("Local");
+    let entry = RadarTrackerEntry {
+        stable_id: 1,
+        x: 0,
+        y: 0,
+    };
+    let frame = radar_frame(&entities, &interner, None, 0);
+    let fog = FogState::default();
+    let eligible = |fields: &str| {
+        let rules = radar_gate_rules(fields);
+        radar_pixel_candidate_eligible(
+            entry,
+            &frame,
+            &houses,
+            Some(local),
+            &fog,
+            &test_alliances(HouseAllianceMap::default()),
+            true,
+            &ControlProjection::for_native_view(
+                &test_radar_session(ScenarioGameMode::Skirmish),
+                &houses,
+            ),
+            Some(&rules),
+            Some(&interner),
+            Some((0, 0)),
+            None,
+        )
+    };
+
+    // The owner asking from its own house is the `Owner` bucket, not the
+    // stock two-way ally test.
+    for fields in [
+        "RadarInvisible=yes\nRadarInvisibleToHouse=owner",
+        "RadarInvisible=yes\nRadarInvisibleToHouse=all",
+        "RadarInvisible=yes\nRadarInvisibleToHouse=team",
+    ] {
+        assert!(!eligible(fields), "{fields}");
+    }
+    for fields in [
+        "RadarInvisible=yes\nRadarInvisibleToHouse=enemies",
+        "RadarInvisible=yes\nRadarInvisibleToHouse=none",
+    ] {
+        assert!(eligible(fields), "{fields}");
+    }
+}
+
+#[test]
+fn radar_invisible_to_house_asks_alliance_from_the_object_owner() {
+    let local = test_intern("Local");
+    let enemy = test_intern("Enemy");
+    let (entities, interner, houses) = radar_gate_fixture("Enemy");
+    let entry = RadarTrackerEntry {
+        stable_id: 1,
+        x: 0,
+        y: 0,
+    };
+    let frame = radar_frame(&entities, &interner, None, 0);
+    let fog = FogState::default();
+    let eligible = |fields: &str, graph: HouseAllianceMap| {
+        let rules = radar_gate_rules(fields);
+        radar_pixel_candidate_eligible(
+            entry,
+            &frame,
+            &houses,
+            Some(local),
+            &fog,
+            &test_alliances(graph),
+            true,
+            &ControlProjection::for_native_view(
+                &test_radar_session(ScenarioGameMode::Skirmish),
+                &houses,
+            ),
+            Some(&rules),
+            Some(&interner),
+            Some((0, 0)),
+            None,
+        )
+    };
+
+    // Owner -> Local: Enemy lists Local as its ally, so `allies` hides.
+    let mut graph = HouseAllianceMap::default();
+    graph.insert("ENEMY".to_string(), BTreeSet::from(["LOCAL".to_string()]));
+    assert!(!eligible(
+        "RadarInvisible=yes\nRadarInvisibleToHouse=allies",
+        graph.clone()
+    ));
+    // Local -> Enemy: Local lists Enemy, but the object owner does not list
+    // Local, so the object is still hostile to Local and `allies` shows it.
+    graph.clear();
+    graph.insert("LOCAL".to_string(), BTreeSet::from(["ENEMY".to_string()]));
+    assert!(eligible(
+        "RadarInvisible=yes\nRadarInvisibleToHouse=allies",
+        graph.clone()
+    ));
+    // That same one-way graph is the enemy bucket's answer.
+    assert!(!eligible(
+        "RadarInvisible=yes\nRadarInvisibleToHouse=enemies",
+        graph.clone()
+    ));
+    // `team` adds the owner bucket; Local is not the object owner.
+    assert!(eligible(
+        "RadarInvisible=yes\nRadarInvisibleToHouse=team",
+        graph.clone()
+    ));
+    assert!(eligible(
+        "RadarInvisible=yes\nRadarInvisibleToHouse=team,owner",
+        graph.clone()
+    ));
+    // The empty graph leaves the enemy hostile to Local: `all` hides.
+    assert!(!eligible(
+        "RadarInvisible=yes\nRadarInvisibleToHouse=all",
+        HouseAllianceMap::default()
+    ));
+    // Confirm the fixture names the two houses it means to.
+    assert!(interner.resolve(local).eq_ignore_ascii_case("LOCAL"));
+    assert!(interner.resolve(enemy).eq_ignore_ascii_case("ENEMY"));
+}
+
+#[test]
+fn radar_invisible_to_house_checks_a_neutral_viewer_before_alliance() {
+    let local = test_intern("Local");
+    let (entities, interner, mut houses) = radar_gate_fixture("Enemy");
+    let mut viewer = crate::sim::house_state::HouseState::new(local, 0, None, false, 0, 10);
+    viewer.set_multiplay_passive_for_test(true);
+    houses.register(viewer);
+    let entry = RadarTrackerEntry {
+        stable_id: 1,
+        x: 0,
+        y: 0,
+    };
+    let frame = radar_frame(&entities, &interner, None, 0);
+    let fog = FogState::default();
+    let eligible = |fields: &str, graph: HouseAllianceMap| {
+        let rules = radar_gate_rules(fields);
+        radar_pixel_candidate_eligible(
+            entry,
+            &frame,
+            &houses,
+            Some(local),
+            &fog,
+            &test_alliances(graph),
+            true,
+            &ControlProjection::for_native_view(
+                &test_radar_session(ScenarioGameMode::Skirmish),
+                &houses,
+            ),
+            Some(&rules),
+            Some(&interner),
+            Some((0, 0)),
+            None,
+        )
+    };
+
+    let mut allied = HouseAllianceMap::default();
+    allied.insert("ENEMY".to_string(), BTreeSet::from(["LOCAL".to_string()]));
+    // `HouseClass::IsNeutral` is `MultiplayPassive`, asked before `IsAlliedWith`.
+    for fields in [
+        "RadarInvisible=yes\nRadarInvisibleToHouse=neutral",
+        "RadarInvisible=yes\nRadarInvisibleToHouse=all",
+    ] {
+        assert!(!eligible(fields, allied.clone()), "{fields}");
+        assert!(
+            !eligible(fields, HouseAllianceMap::default()),
+            "{fields} without an alliance"
+        );
+    }
+    // A neutral viewer never falls through to the hostile bucket.
+    assert!(eligible(
+        "RadarInvisible=yes\nRadarInvisibleToHouse=enemies",
+        allied.clone()
+    ));
+    assert!(eligible(
+        "RadarInvisible=yes\nRadarInvisibleToHouse=none",
+        allied
+    ));
+}
+
+#[test]
+fn radar_invisible_to_house_needs_radar_invisible() {
+    let local = test_intern("Local");
+    let (entities, interner, houses) = radar_gate_fixture("Enemy");
+    let entry = RadarTrackerEntry {
+        stable_id: 1,
+        x: 0,
+        y: 0,
+    };
+    let frame = radar_frame(&entities, &interner, None, 0);
+    let fog = FogState::default();
+    let eligible = |fields: &str| {
+        let rules = radar_gate_rules(fields);
+        radar_pixel_candidate_eligible(
+            entry,
+            &frame,
+            &houses,
+            Some(local),
+            &fog,
+            &test_alliances(HouseAllianceMap::default()),
+            true,
+            &ControlProjection::for_native_view(
+                &test_radar_session(ScenarioGameMode::Skirmish),
+                &houses,
+            ),
+            Some(&rules),
+            Some(&interner),
+            Some((0, 0)),
+            None,
+        )
+    };
+    assert!(eligible("RadarInvisible=no\nRadarInvisibleToHouse=all"));
+    assert!(!eligible("RadarInvisible=yes\nRadarInvisibleToHouse=all"));
 }
 
 #[test]

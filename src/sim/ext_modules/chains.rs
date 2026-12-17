@@ -22,7 +22,11 @@
 //!
 //! Firings raised by engine events (depth 0), by module code's own
 //! `action` calls and by deferred firings themselves count against neither
-//! cap: those are bounded by the engine's own events. Chains made only of
+//! cap: those are bounded by the engine's own events. Nor does a firing of
+//! a trigger whose actions are all `Module` deliveries, at any depth, and
+//! it never waits: it runs nothing at once, so it cannot extend a chain,
+//! and a module that only watches (a bot's `Killed` trigger) must not use
+//! up the count another module's chains play by. Chains made only of
 //! stock events and stock actions on map triggers are the trigger runtime's
 //! and run as in the original game.
 //!
@@ -95,45 +99,42 @@ impl SimExtChains for Simulation {
         rules: &RuleSet,
         frame_effects: &mut FrameEffects<'_>,
     ) {
-        for index in 0..ext_slots(&self.ext_modules).len() {
-            let source = ext_slots(&self.ext_modules)[index].source;
-            let waiting = self.trigger_runtime.module_triggers().deferred_of(source);
-            if waiting > MAX_DEFERRED && ext_slots(&self.ext_modules)[index].disabled.is_none() {
-                disable_ext_module(
-                    &mut self.trigger_effects,
-                    &mut self.trigger_runtime,
-                    &mut self.ext_modules,
-                    index,
-                    Export::Events,
-                    Fault::Backlog(waiting),
-                );
+        for index in 0..ext_slots(self.ext_modules()).len() {
+            let source = ext_slots(self.ext_modules())[index].source;
+            let waiting = self.trigger_runtime().module_triggers().deferred_of(source);
+            if waiting > MAX_DEFERRED && ext_slots(self.ext_modules())[index].disabled.is_none() {
+                disable_ext_module(self, index, Export::Events, Fault::Backlog(waiting));
             }
         }
-        let difficulty = trigger_difficulty(&self.session, &self.trigger_runtime);
-        for firing in self.trigger_runtime.module_triggers_mut().take_deferred() {
-            let Some(trigger) = self.trigger_runtime.module_triggers().get(firing.trigger) else {
+        let difficulty = trigger_difficulty(self.session(), self.trigger_runtime());
+        for firing in self.module_triggers_mut().take_deferred() {
+            let Some(trigger) = self
+                .trigger_runtime()
+                .module_triggers()
+                .get(firing.trigger())
+            else {
                 continue;
             };
-            if !trigger.enabled || !trigger.admits_difficulty(difficulty) {
+            if !trigger.enabled() || !trigger.admits_difficulty(difficulty) {
                 continue;
             }
-            let (source, fixed_house) = (trigger.source, trigger.house);
+            let (source, fixed_house) = (trigger.source(), trigger.house());
             let clauses: Vec<_> = trigger
-                .events
+                .events()
                 .iter()
-                .filter(|def| def.kind == firing.record.kind)
+                .filter(|def| def.kind == firing.record().kind)
                 .map(|def| def.clauses.clone())
                 .collect();
-            let record = firing.record;
+            let record = firing.record();
             let event = ModuleEvent {
                 other: u64::try_from(record.other).unwrap_or(0),
                 ..ModuleEvent::new(record.kind, u64::try_from(record.subject).unwrap_or(0))
             };
             let house = fixed_house.or_else(|| {
                 module_trigger_house(
-                    &self.substrate.entities,
-                    &self.interner,
-                    &self.houses,
+                    self.entities(),
+                    self.interner(),
+                    self.houses(),
                     rules,
                     event.subject,
                 )
@@ -145,7 +146,7 @@ impl SimExtChains for Simulation {
                 self.run_module_trigger_actions(
                     rules,
                     frame_effects,
-                    firing.trigger,
+                    firing.trigger(),
                     record,
                     house,
                     house,

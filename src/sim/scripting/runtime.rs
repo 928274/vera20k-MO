@@ -70,15 +70,18 @@ impl Simulation {
                 has_target: false,
                 target_entity: None,
             };
-            match entity.attack_target.target() {
+            match self.substrate.entities.attack_target_of(entity.stable_id()) {
                 Some(crate::sim::combat::TargetKind::Entity(id)) => {
-                    if let Some(target) = self.substrate.entities.get(id) {
+                    if let Some((target, status)) = self.substrate.entities.get_with_status(id) {
+                        let on_bridge = status.on_bridge();
                         let coord = crate::sim::movement::ground_pose::object_get_coords(
-                            target, terrain,
+                            target, on_bridge, terrain,
                         );
                         facts.anchor = (coord.x, coord.y, coord.z);
                         facts.target_height =
-                            crate::sim::movement::air_movement::current_fly_height(target, terrain);
+                            crate::sim::movement::air_movement::current_fly_height(
+                                target, on_bridge, terrain,
+                            );
                         facts.is_air_target = facts.target_height > 0;
                         facts.target_entity = Some(id);
                         facts.has_target = true;

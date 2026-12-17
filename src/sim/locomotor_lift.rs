@@ -80,7 +80,6 @@ use crate::sim::movement::locomotor_owner::locomotor_mark_all_occupation_bits;
 use crate::sim::movement::navcom::locomotor_stop_moving;
 use crate::sim::occupancy::CellObjectMember;
 use crate::sim::production::unit_in_contact_war_factory;
-use crate::sim::team_script_vm::leave_team;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::world::CallFollowUps;
 use crate::sim::world::begin_living_ship_sinking;
@@ -360,12 +359,14 @@ impl Simulation {
             return;
         };
         let frame = self.session.binary_frame();
-        let Some(victim) = self.substrate.entities.get(victim_id) else {
+        let Some((victim, victim_status)) = self.substrate.entities.get_with_status(victim_id)
+        else {
             return;
         };
         let admitted = victim.category().is_foot()
             && crate::sim::world::entity_layer(
                 victim,
+                victim_status,
                 self.map.resolved_terrain.as_ref(),
                 Some((rules, &self.interner)),
             ) == crate::sim::world::display_layers::DisplayLayer::GROUND
@@ -498,7 +499,7 @@ impl Simulation {
                     &self.house_alliances,
                     &mut self.lifecycle_test_events,
                     &mut self.sound_events,
-                    &self.team_script_vm,
+                    &*self.team_script_vm,
                     &self.houses,
                     self.map.zone_grid.as_ref(),
                     &self.map.path_grid,
@@ -558,9 +559,10 @@ impl Simulation {
             registry,
         );
         self.apply_call_follow_ups(rules, effects);
-        if let Some(entity) = self.substrate.entities.get(target) {
+        if let Some((entity, status)) = self.substrate.entities.get_with_status(target) {
             let coords = crate::sim::movement::ground_pose::object_get_coords(
                 entity,
+                status.on_bridge(),
                 self.map.resolved_terrain.as_ref(),
             );
             Self::object_raw_receiver_at(
@@ -588,7 +590,7 @@ impl Simulation {
             &self.house_alliances,
             &mut self.lifecycle_test_events,
             &mut self.sound_events,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             &self.map,
             &self.ares_firestorm,
@@ -624,11 +626,11 @@ impl Simulation {
         // self-propelled, so it flies on its ordinary `Speed=` rather than the
         // Jumpjet block's much higher `JumpjetSpeed=`. Native copies the
         // victim's type block at `0x54AD5C`; VERA now substitutes the type's
-        // ground/air `Speed` when NPatch plays. Phobos's warhead override still
+        // ground/air `Speed` under `RuleSet::lifts_magnetron_victim_unpowered`. Phobos's warhead override still
         // applies afterwards, so an explicit `JumpjetSpeed=` override wins.
         let jumpjet_params = (kind == LocomotorKind::Jumpjet).then(|| {
             let mut params = object.jumpjet_params.clone();
-            if rules.npatch_fixes() {
+            if rules.lifts_magnetron_victim_unpowered() {
                 params.speed = crate::util::fixed_math::SimFixed::saturating_from_num(object.speed);
             }
             jumpjet_override.apply_to(&mut params);
@@ -665,12 +667,13 @@ impl Simulation {
             &mut self.lifecycle_outputs,
             target,
         );
-        leave_team(
-            self.object_placement_scope_depth(),
+        let placement_scope_depth = self.object_placement_scope_depth();
+        crate::sim::teams::leave_team(
+            placement_scope_depth,
             &mut self.substrate.entities,
             &mut self.substrate.call_follow_ups,
             &self.session,
-            &mut self.team_script_vm,
+            &mut *self.team_script_vm,
             &self.houses,
             &mut self.trigger_runtime,
             target,
@@ -783,12 +786,19 @@ impl Simulation {
         };
         let firer_house = firer_entity.owner();
         let terrain = self.map.resolved_terrain.as_ref();
-        let held_height = self.substrate.entities.get(held).and_then(|entity| {
-            entity
-                .category()
-                .is_foot()
-                .then(|| crate::sim::movement::air_movement::current_fly_height(entity, terrain))
-        });
+        let held_height = self
+            .substrate
+            .entities
+            .get_with_status(held)
+            .and_then(|(entity, status)| {
+                entity.category().is_foot().then(|| {
+                    crate::sim::movement::air_movement::current_fly_height(
+                        entity,
+                        status.on_bridge(),
+                        terrain,
+                    )
+                })
+            });
         if let Some(entity) = self.substrate.entities.get_mut(held) {
             entity.lift.source = None;
         }
@@ -817,7 +827,7 @@ impl Simulation {
                     &self.house_alliances,
                     &mut self.lifecycle_test_events,
                     &mut self.sound_events,
-                    &self.team_script_vm,
+                    &*self.team_script_vm,
                     &self.houses,
                     self.map.zone_grid.as_ref(),
                     &self.map.path_grid,
@@ -847,7 +857,7 @@ impl Simulation {
                     &self.house_alliances,
                     &mut self.lifecycle_test_events,
                     &mut self.sound_events,
-                    &self.team_script_vm,
+                    &*self.team_script_vm,
                     &self.houses,
                     self.map.zone_grid.as_ref(),
                     &self.map.path_grid,
@@ -878,7 +888,7 @@ impl Simulation {
                     &self.house_alliances,
                     &mut self.lifecycle_test_events,
                     &mut self.sound_events,
-                    &self.team_script_vm,
+                    &*self.team_script_vm,
                     &self.houses,
                     self.map.zone_grid.as_ref(),
                     &self.map.path_grid,
@@ -1049,11 +1059,12 @@ impl Simulation {
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
     ) -> bool {
-        let Some(entity) = self.substrate.entities.get(id) else {
+        let Some((entity, status)) = self.substrate.entities.get_with_status(id) else {
             return false;
         };
         let coords = crate::sim::movement::ground_pose::object_get_coords(
             entity,
+            status.on_bridge(),
             self.map.resolved_terrain.as_ref(),
         );
         // A cell off the map is the dummy cell, which lists nothing.
@@ -1138,12 +1149,13 @@ impl Simulation {
                 self.map.resolved_terrain.as_ref(),
                 member,
             );
-            let Some(owner) = self.substrate.entities.get(id) else {
+            let Some((owner, owner_status)) = self.substrate.entities.get_with_status(id) else {
                 return;
             };
             // `0x0054CCDE..0x0054CD14`: at the crashing jumpjet's Location.
             let location = crate::sim::movement::ground_pose::object_location(
                 owner,
+                owner_status.on_bridge(),
                 self.map.resolved_terrain.as_ref(),
             );
             if let Some(entity) = self.substrate.entities.get(victim) {
@@ -1194,7 +1206,7 @@ fn dropped_crush_damage(
     let warhead = interner.intern(&rules.bridge_warheads.crush_name);
     let receiver = match target {
         CellObjectMember::Entity(other) => {
-            let Some(health) = entities.get(other).map(|entity| entity.health.current()) else {
+            let Some(health) = entities.health(other).map(|health| health.current()) else {
                 return;
             };
             AreaDamageReceiver::Entity(EntityDamageEvent::direct_receiver(

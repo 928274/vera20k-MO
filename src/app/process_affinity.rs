@@ -16,22 +16,12 @@
 //! core while the others idle. [`undo_single_core_pin`] gives the process
 //! the system's processors back.
 
-/// The logical processors this process may run on, then the system's: a
-/// launcher, a tool or a compatibility setting can leave a game fewer than
-/// the PC has. Windows only; `None` elsewhere.
-pub(crate) fn allowed_cores() -> Option<(u32, u32)> {
-    #[cfg(windows)]
-    return platform::masks().map(|(process, system)| (process.count_ones(), system.count_ones()));
-    #[cfg(not(windows))]
-    None
-}
-
 /// Run on every processor the system has when this process is pinned to
 /// one of them, as a launcher pins the original game. Only the first call
 /// does anything: the first match start, long after a launcher that starts
 /// the game set its pin. A restriction to several processors stays, as does
 /// one set later, in Task Manager say. Windows only.
-pub(crate) fn undo_single_core_pin() {
+pub fn undo_single_core_pin() {
     #[cfg(windows)]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();

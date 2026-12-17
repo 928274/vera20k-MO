@@ -241,7 +241,15 @@ impl ProcessedRulesLayers {
     /// source keys cannot reconstruct this process-resident result.
     pub(crate) fn gunner_turret_states(
         &self,
-    ) -> impl Iterator<Item = (ObjectCategory, &str, &GunnerTurrets)> {
+    ) -> impl Iterator<
+        Item = (
+            ObjectCategory,
+            &str,
+            &GunnerTurrets,
+            &crate::rules::ini_parser::IniSection,
+            i32,
+        ),
+    > {
         let families = &self
             .native_type_construction_trace
             .registry_state()
@@ -264,6 +272,8 @@ impl ProcessedRulesLayers {
                         category,
                         member.native_stored_id.as_str(),
                         &member.gunner_turrets,
+                        &member.body,
+                        member.weapon_slots.weapon_count,
                     )
                 })
         })
@@ -550,7 +560,6 @@ impl ProcessedRulesLayers {
     }
 
     /// Phobos insignia state after every reached TechnoType ReadINI pass.
-    #[cfg(feature = "phobos")]
     pub(crate) fn techno_insignia_states(
         &self,
     ) -> impl Iterator<
@@ -879,7 +888,6 @@ impl ProcessedRulesLayers {
     }
 
     /// Phobos `UnitTypeExt`'s `OreGathering.*` vectors, one per VehicleType.
-    #[cfg(feature = "phobos")]
     pub(crate) fn ore_gathering_states(
         &self,
     ) -> impl Iterator<Item = (&str, &crate::rules::object_type::PhobosOreGathering)> {

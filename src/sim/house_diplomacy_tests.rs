@@ -79,7 +79,7 @@ fn paranoid(sim: &mut Simulation, rules: &RuleSet) {
         &mut sim.house_alliances,
         &mut sim.sound_events,
         &sim.projectiles,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &mut sim.houses,
         &mut sim.reveal_viewers,
         &sim.map,
@@ -204,7 +204,7 @@ fn ra2_a_computer_on_the_humans_team_stays_its_ally() {
         handle: None,
         difficulty: crate::sim::house_state::HouseDifficulty::Normal,
         commander: None,
-        original_ai: false,
+        ai_profile: crate::rules::vera_ai::AiProfile::Vera,
         previous_vera: false,
     };
     let mut sim = Simulation::with_seed(9);
@@ -261,7 +261,7 @@ fn computer_paranoid_needs_allies_allowed_and_no_computer_team() {
         handle: None,
         difficulty: crate::sim::house_state::HouseDifficulty::Normal,
         commander: None,
-        original_ai: false,
+        ai_profile: crate::rules::vera_ai::AiProfile::Vera,
         previous_vera: false,
     };
     for (human_team, computer_team, paranoid_runs) in [
@@ -314,22 +314,14 @@ fn make_ally_drops_the_targets_on_the_new_ally() {
     let aim = |sim: &mut Simulation, id, target| {
         sim.substrate
             .entities
-            .get_mut(id)
+            .attack_target_mut_for_test(id)
             .unwrap()
-            .attack_target
             .set_for_test(Some(TargetKind::Entity(target)));
     };
     aim(&mut sim, first, second);
     aim(&mut sim, second, player);
     paranoid(&mut sim, &rules);
-    let target = |id| {
-        sim.substrate
-            .entities
-            .get(id)
-            .unwrap()
-            .attack_target
-            .target()
-    };
+    let target = |id| sim.substrate.entities.attack_target_of(id);
     assert_eq!(target(first), None);
     assert_eq!(
         target(second),
@@ -389,7 +381,7 @@ fn ally_writes_reach_the_remembered_reveal_viewers() {
         &mut sim.house_alliances,
         &mut sim.sound_events,
         &sim.projectiles,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &mut sim.houses,
         &mut sim.reveal_viewers,
         &sim.map,
@@ -416,7 +408,7 @@ fn ally_writes_reach_the_remembered_reveal_viewers() {
         &mut sim.house_alliances,
         &mut sim.sound_events,
         &sim.projectiles,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &mut sim.houses,
         &mut sim.reveal_viewers,
         &sim.map.path_grid,
@@ -496,7 +488,7 @@ fn ally_matrix_answers_as_the_graph_through_ally_writes() {
         &mut sim.house_alliances,
         &mut sim.sound_events,
         &sim.projectiles,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &mut sim.houses,
         &mut sim.reveal_viewers,
         &sim.map,
@@ -531,7 +523,7 @@ fn ally_matrix_answers_as_the_graph_through_ally_writes() {
         &mut sim.house_alliances,
         &mut sim.sound_events,
         &sim.projectiles,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &mut sim.houses,
         &mut sim.reveal_viewers,
         &sim.map.path_grid,
@@ -628,7 +620,7 @@ fn make_enemy_angers_before_it_breaks_both_sides() {
         &mut sim.house_alliances,
         &mut sim.sound_events,
         &sim.projectiles,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &mut sim.houses,
         &mut sim.reveal_viewers,
         &sim.map.path_grid,
@@ -660,7 +652,7 @@ fn make_enemy_angers_before_it_breaks_both_sides() {
         &mut sim.house_alliances,
         &mut sim.sound_events,
         &sim.projectiles,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &mut sim.houses,
         &mut sim.reveal_viewers,
         &sim.map.path_grid,
@@ -778,7 +770,7 @@ fn only_a_human_sender_prints_the_alliance_line() {
         &mut sim.house_alliances,
         &mut sim.sound_events,
         &sim.projectiles,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &mut sim.houses,
         &mut sim.reveal_viewers,
         &sim.map,
@@ -805,7 +797,7 @@ fn only_a_human_sender_prints_the_alliance_line() {
         &mut sim.house_alliances,
         &mut sim.sound_events,
         &sim.projectiles,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &mut sim.houses,
         &mut sim.reveal_viewers,
         &sim.map,
@@ -886,7 +878,7 @@ fn wol_squad_alliances_run_make_ally_live_tail_inside_scenario_init() {
             &mut sim.house_alliances,
             &mut sim.sound_events,
             &sim.projectiles,
-            &sim.team_script_vm,
+            &*sim.team_script_vm,
             &mut sim.houses,
             &mut sim.reveal_viewers,
             &sim.map,

@@ -419,9 +419,9 @@ fn money_pickup_matches_original_reentrant_owner_alive_and_notification_controls
         if input["alive"] == false {
             sim.substrate
                 .entities
-                .get_mut(actor)
+                .status_mut_for_test(actor)
                 .unwrap()
-                .lifecycle
+                .lifecycle_mut_for_test()
                 .set_object_alive_for_test(false);
         }
         zero_slot_priors(&mut sim);
@@ -450,7 +450,7 @@ fn money_pickup_matches_original_reentrant_owner_alive_and_notification_controls
         assert_eq!(i32::from(result), integer(&case["returned"]), "{name}");
         let entity = sim.substrate.entities.get(actor);
         assert_eq!(
-            entity.is_some_and(|e| e.lifecycle.object_alive()),
+            sim.substrate.entities.is_object_alive(actor),
             case["alive"].as_bool().unwrap(),
             "{name}: Alive"
         );
@@ -546,7 +546,7 @@ fn crate_predicates_match_all_original_controls_and_registration_classes() {
                 &sim.substrate.entities,
                 &sim.interner,
                 &sim.session,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.resolved_terrain.as_ref(),
                 &sim.power_states,

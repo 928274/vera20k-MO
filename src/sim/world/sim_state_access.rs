@@ -21,7 +21,6 @@ use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::overlay_grid::recalc_overlay_passability;
 use crate::sim::pathfinding::terrain_speed;
 use crate::sim::pathfinding::zone_map::ZoneGrid;
-use crate::sim::power_system::PowerState;
 use crate::sim::production::ProductionState;
 use crate::sim::rng::MainRng;
 use crate::sim::rng::SimRng;
@@ -29,7 +28,7 @@ use crate::sim::rng::SimRng;
 use crate::sim::scenario_session::ScenarioPauseChange;
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::smudge_grid::SmudgeGrid;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::vision::FogState;
 
@@ -50,7 +49,7 @@ use crate::sim::dirty_cells::DirtyCells;
 use crate::sim::entity_store::EntityStore;
 use crate::sim::movement::movement_tick::MovementPassCache;
 use crate::sim::occupancy::RawCellOccupationGrid;
-use crate::sim::snapshot::retains_snapshot_continuation;
+use crate::sim::snapshot_restore::retains_snapshot_continuation;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::world::ice::CrackedIce;
 
@@ -446,8 +445,13 @@ impl Simulation {
         &self.waves
     }
 
-    pub fn team_script_vm(&self) -> &TeamScriptVm {
-        &self.team_script_vm
+    /// The Ares tunnels' shared passenger lists.
+    pub fn ares_tunnels(&self) -> &crate::sim::ares_tunnel::AresTunnels {
+        &self.ares_tunnels
+    }
+
+    pub fn team_script_vm(&self) -> &dyn TeamRoster {
+        &*self.team_script_vm
     }
 
     pub fn houses(&self) -> &crate::sim::houses::Houses {
@@ -463,6 +467,21 @@ impl Simulation {
 
     pub fn zone_grid(&self) -> Option<&ZoneGrid> {
         self.map.zone_grid.as_ref()
+    }
+
+    /// The live TechnoType tech levels (TechnoType+634 writes).
+    pub fn type_tech_levels(&self) -> &super::TypeTechLevels {
+        &self.type_tech_levels
+    }
+
+    /// The opt-in trainer state (nothing in a normal build).
+    pub fn debug_tools(&self) -> &super::DebugTools {
+        &self.debug_tools
+    }
+
+    /// The live wave links, by firer.
+    pub fn active_wave_links(&self) -> &crate::sim::wave::ActiveWaveLinks {
+        &self.active_wave_links
     }
 
     pub fn resolved_terrain(&self) -> Option<&ResolvedTerrainGrid> {
@@ -553,8 +572,8 @@ impl Simulation {
         self.dirty_cells.radar_generation()
     }
 
-    pub fn power_states(&self) -> &BTreeMap<InternedId, PowerState> {
-        self.power_states.as_map()
+    pub fn power_states(&self) -> &crate::sim::power_system::PowerStates {
+        &self.power_states
     }
 
     pub fn super_weapons(
@@ -971,6 +990,50 @@ pub fn make_house_multiplay_passive(
 }
 
 impl Simulation {
+    /// Whether `viewer` is a defeated house (including seated lobby observers
+    /// after frame 1), whose entire map is revealed without FogOfWar hiding
+    /// live objects or buildings.
+    pub fn viewer_is_defeated(&self, viewer: Option<InternedId>) -> bool {
+        viewer_is_defeated(&self.houses, viewer)
+    }
+
+    /// Whether seeing a mobile object needs current sight on its cell.
+    /// Frozen buildings follow their own Fog of War rules.
+    pub fn requires_local_sight(&self, viewer: InternedId) -> bool {
+        self.houses
+            .requires_local_sight(viewer, self.effective_fog_of_war(Some(viewer)))
+    }
+
+    /// Whether `FogOfWar` concealment applies to `viewer`
+    /// (`gamemd 0x00480249..0x00480290`): defeated houses and seated observers
+    /// drop FogOfWar and keep only ground shroud.
+    pub fn effective_fog_of_war(&self, viewer: Option<InternedId>) -> bool {
+        effective_fog_of_war(&self.session, &self.houses, viewer)
+    }
+}
+
+/// Whether `viewer` is a defeated house (including seated lobby observers
+/// after frame 1).
+pub fn viewer_is_defeated(
+    houses: &crate::sim::houses::Houses,
+    viewer: Option<InternedId>,
+) -> bool {
+    viewer
+        .and_then(|owner| houses.get(&owner))
+        .is_some_and(|house| house.is_defeated())
+}
+
+/// Whether `FogOfWar` concealment applies to `viewer`: false once `viewer`
+/// is defeated (or a seated lobby observer after frame 1).
+pub fn effective_fog_of_war(
+    session: &crate::sim::scenario_session::ScenarioSession,
+    houses: &crate::sim::houses::Houses,
+    viewer: Option<InternedId>,
+) -> bool {
+    session.game_options().fog_of_war && !viewer_is_defeated(houses, viewer)
+}
+
+impl Simulation {
     /// The authored loader runs the final InitCellAttributes sweep on the live
     /// map grid outside the simulation, then installs it again through
     /// [`Self::install_resolved_terrain_for_new_map`].
@@ -1114,6 +1177,51 @@ pub fn light_building_for_test(
 }
 
 impl Simulation {
+    /// One object's Ares attachment update
+    /// ([`crate::sim::game_entity::update_ares_attach_effects`]) outside its
+    /// AI visit.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn update_ares_attach_effects_for_test(&mut self, id: u64, rules: &RuleSet) {
+        crate::sim::game_entity::update_ares_attach_effects(
+            self.object_placement_scope.depth(),
+            &mut self.substrate,
+            &mut self.interner,
+            &self.building_upgrade_art_names,
+            &mut self.terrain_objects,
+            &self.ore_growth_config,
+            &mut self.ore_growth_state,
+            &self.session,
+            &mut self.scenario_rng,
+            &mut self.native_unique_ids,
+            &mut self.fog,
+            &mut self.lifecycle_test_events,
+            &mut self.sound_events,
+            &mut self.projectiles,
+            &mut self.waves,
+            &mut self.expiry_listeners,
+            &mut self.map.resolved_terrain,
+            &self.map.shared_cell_dummy,
+            &mut self.map.overlay_grid,
+            &mut self.map.smudge_grid,
+            &mut self.dirty_cells,
+            &self.power_states,
+            &mut self.alpha_shapes,
+            id,
+            rules,
+        )
+    }
+
+    /// The ore growth rules and per-cell state a fixture's field starts from.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn install_ore_growth_for_test(
+        &mut self,
+        config: crate::sim::ore_growth::OreGrowthConfig,
+        state: crate::sim::ore_growth::OreGrowthState,
+    ) {
+        self.ore_growth_config = config;
+        self.ore_growth_state = state;
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn initialize_campaign_current_house_for_test(
         &mut self,
@@ -1476,6 +1584,11 @@ impl Simulation {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn zone_grid_mut_for_test(&mut self) -> &mut Option<ZoneGrid> {
+        &mut self.map.zone_grid
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn house_alliances_mut_for_test(&mut self) -> &mut HouseAllianceMap {
         self.house_alliances.as_map_mut_for_test()
     }
@@ -1503,12 +1616,16 @@ impl Simulation {
         &mut self.map.crate_authority
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub fn radiation_mut_for_test(&mut self) -> &mut crate::sim::radiation::RadiationState {
-        &mut self.radiation
+    pub fn radiation_mut_for_test(&mut self) -> RadiationTestHandle<'_> {
+        RadiationTestHandle {
+            radiation: &mut self.radiation,
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn power_states_mut_for_test(&mut self) -> &mut BTreeMap<InternedId, PowerState> {
+    pub fn power_states_mut_for_test(
+        &mut self,
+    ) -> &mut BTreeMap<InternedId, crate::sim::power_system::PowerState> {
         self.power_states.map_mut_for_test()
     }
 
@@ -2105,6 +2222,118 @@ impl Simulation {
     /// Original683610/686B20; cold Scenario ctor6833F3 word0x8088.
     pub fn retained_campaign_special_flags(&self) -> crate::map::basic::SpecialFlagsSection {
         retained_campaign_special_flags(&self.session, self.map.bridge_state.as_ref())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn dirty_cells_for_test(&self) -> &DirtyCells {
+        &self.dirty_cells
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn dirty_cells_mut_for_test(&mut self) -> &mut DirtyCells {
+        &mut self.dirty_cells
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ore_growth_state_for_test(&self) -> &crate::sim::ore_growth::OreGrowthState {
+        &self.ore_growth_state
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn validate_side_registry_for_load_for_test(
+        &self,
+        rules: &RuleSet,
+    ) -> Result<(), crate::sim::snapshot_restore::SnapshotRestoreError> {
+        self.validate_side_registry_for_load(rules)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn effective_shared_cell_dummy_for_test(
+        &self,
+    ) -> crate::map::resolved_terrain::SharedCellDummy {
+        super::effective_shared_cell_dummy(
+            self.map.resolved_terrain.as_ref(),
+            &self.map.shared_cell_dummy,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn raw_cell_occupation_for_test(&self) -> &RawCellOccupationGrid {
+        &self.substrate.raw_cell_occupation
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reserve_base_cell_for_test(&mut self, rx: i32, ry: i32, reservation_arg: i32) {
+        self.substrate
+            .base_reservations
+            .reserve(self.map.resolved_terrain.as_ref(), rx, ry, reservation_arg);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn base_reservations_dummy_mask_for_test(&self) -> u128 {
+        self.substrate.base_reservations.dummy_mask()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn repair_zone_hierarchy_around_cell_for_test(
+        &mut self,
+        cell: (i16, i16),
+        bounds: Option<crate::sim::cell_rect::PlayfieldBounds>,
+    ) {
+        let terrain = self.map.resolved_terrain.as_ref().unwrap();
+        let zones = self.map.zone_grid.as_mut().unwrap();
+        crate::sim::pathfinding::zone_incremental::repair_zone_hierarchy_around_cell(
+            zones,
+            cell,
+            bounds,
+            terrain,
+            &[],
+        );
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn apply_radiation_detonation_for_test(
+        &mut self,
+        detonation: crate::sim::radiation::RadDetonation,
+        theater: &str,
+        rules: &RuleSet,
+    ) {
+        let mut light_deltas = Vec::new();
+        self.radiation.apply_detonation(
+            detonation,
+            self.session.binary_frame(),
+            theater,
+            rules,
+            self.map.resolved_terrain.as_ref(),
+            &mut light_deltas,
+        );
+        self.lighting_sources.apply_radiation_deltas(light_deltas);
+    }
+}
+
+/// Test-only bridge for callers outside `vera20k-sim` that pass a
+/// [`crate::sim::light_sources::LightingSources`] alongside a radiation
+/// detonation.
+#[cfg(any(test, feature = "test-support"))]
+pub struct RadiationTestHandle<'a> {
+    radiation: &'a mut crate::sim::radiation::RadiationState,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl RadiationTestHandle<'_> {
+    pub fn apply_detonation(
+        &mut self,
+        det: crate::sim::radiation::RadDetonation,
+        frame: u32,
+        theater: &str,
+        rules: &RuleSet,
+        terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+        lights: &mut crate::sim::light_sources::LightingSources,
+    ) {
+        let mut light_deltas = Vec::new();
+        self.radiation
+            .apply_detonation(det, frame, theater, rules, terrain, &mut light_deltas);
+        lights.apply_radiation_deltas(light_deltas);
     }
 }
 

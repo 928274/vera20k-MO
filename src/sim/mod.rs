@@ -22,13 +22,15 @@
 
 // --- Core types: entity storage, components, commands, RNG, interning ---
 pub(crate) mod abduction; // Ares Abductor= weapons (conductAbduction 10054A80)
-pub mod ai_base_building;
+pub(crate) mod ai_base_building;
 pub(crate) mod ai_base_defense;
-pub mod ai_base_site;
+pub(crate) mod ai_base_site;
 pub mod ammo;
 pub mod anim_class;
 #[cfg(any(test, feature = "test-support"))]
 pub mod arena_fixture;
+#[cfg(any(test, feature = "test-support"))]
+pub use vera20k_sim_world::sim::bridge_hierarchy_fixture;
 pub(crate) mod ares_degrade; // Ares low-power degrading (DamageDelay 100247A0)
 pub(crate) mod ares_firestorm; // Ares firestorm walls (UpdateFirewall 10013280)
 pub(crate) mod ares_garrison; // Ares urban combat and raidable garrisons
@@ -40,17 +42,16 @@ pub(crate) mod ares_toggle_power; // Ares computer power balancing (100228A0)
 pub(crate) mod ares_transports; // Ares InitialPayload (10043C10), Hospital eviction (10012920)
 pub(crate) mod ares_tunnel; // Ares building tunnels (TunnelTypes.cpp, 100097D0)
 pub(crate) mod ares_veterancy; // Ares UpdateVeterancy 10046AF0 and academies
-pub use vera20k_sim_base::sim::{
-    StageClass, Touched, ai_buildable, base_plan, dirty_cells, game_options, intern,
-    ion_blast_ripple, live_read_check_enabled, parallel, rng, timer, type_handle_table,
-};
-pub use vera20k_sim_base::sim::{
-    cell_map, door, estimated_health, object_fall, sim_geo, stage, state_hasher, touch_log,
-};
 #[cfg(any(test, feature = "test-support"))]
 pub use vera20k_sim_base::sim::health_ratio_fixture;
-#[cfg(feature = "phobos")]
 pub use vera20k_sim_base::sim::warhead_anim;
+pub use vera20k_sim_base::sim::{
+    StageClass, Touched, ai_buildable, base_plan, dirty_cells, door, game_options, intern,
+    ion_blast_ripple, live_read_check_enabled, parallel, rng, timer, type_handle_table,
+};
+pub(crate) use vera20k_sim_base::sim::{
+    cell_map, estimated_health, object_fall, sim_geo, stage, state_hasher, touch_log,
+};
 
 pub mod attach_effect;
 pub(crate) mod base_plan_generation;
@@ -58,19 +59,20 @@ pub mod bomb;
 pub mod bounty;
 pub mod build_site;
 pub mod building_art;
-pub mod building_construction;
+pub use vera20k_sim_world::sim::building_construction;
+#[cfg(test)] // shared by test groups
+pub(crate) mod building_construction_tests;
 pub(crate) mod building_entry;
-pub mod building_power;
+pub(crate) mod building_power;
 pub(crate) mod building_upgrades;
 pub(crate) mod c4_plant;
 pub mod campaign_carry_over; // the record 0x008A38E0 one campaign mission hands to the next start
 pub mod capture_manager;
-#[cfg(feature = "debug-tools")]
 pub mod cheats;
 pub mod cloak_disguise;
-pub mod command;
-pub mod command_queue;
-pub mod components;
+pub use vera20k_sim_world::sim::command;
+pub use vera20k_sim_world::sim::command_queue;
+pub use vera20k_sim_world::sim::components;
 pub mod control_authority;
 pub(crate) mod conversion_health;
 pub mod crates; // scenario-start crate placement (Post_Map_Init step 3)
@@ -80,12 +82,12 @@ pub(crate) mod crew_survival; // building SpawnSurvivors and vehicle crew escape
 pub mod debug_event_log;
 pub mod economy; // per-house wallet/storage/statistics value-type (production+economy substrate)
 pub mod entity_store;
-#[cfg(all(test, tests_sim_c_g))]
-mod estimated_health_tests;
+pub mod paged_index;
 pub(crate) mod factory_owners;
 pub(crate) mod flashing;
 pub mod frame_profile;
 pub mod game_entity;
+// `headless_scenario`, `replay`, and `snapshot` live above `vera20k-sim` in `vera20k-sim-snapshot`.
 pub(crate) mod house_threat;
 pub(crate) mod hunter_seeker;
 pub(crate) mod kamikaze; // missiles out of their launcher's control (0x00ABC5F8)
@@ -98,24 +100,27 @@ pub(crate) mod powered_by; // Ares PoweredBy= power sources (PoweredUnitClass 10
 pub mod powered_unit; // Robot Tanks offline without a PowersUnit= building (Deactivate 0x0070FC90)
 pub(crate) mod radar_jammer; // Ares RadarJamRadius= jammers (JammerClass 10068500)
 pub(crate) mod reverse_engineering; // Ares grinder reverse engineering (10022360)
-#[cfg(feature = "telemetry")]
-pub mod telemetry;
-pub(crate) mod vehicle_theft;
 pub mod scenario_bootstrap;
 pub mod scenario_post_map;
+pub mod scenario_services;
 pub mod scenario_session; // app->sim launch descriptor (per-match seed pipeline)
 pub mod score;
 pub(crate) mod secret_lab;
 pub mod sensor_lifecycle;
 pub mod scripting; // sim-layer script extension points (docs/scripting-extension.md)
 pub mod spy_infiltration; // BuildingClass::Infiltrate (a spy's effects on the building it enters)
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
 pub mod temporal;
 pub mod tesla_charging;
+#[cfg(any(test, feature = "test-support"))] // the crates above
+pub mod test_hooks;
+pub(crate) mod vehicle_theft;
 
 // --- Pure read-only deterministic engine-data services (gamemd-exact lookup tables) ---
 
 // --- Subsystem folders (multi-file subsystems with internal mod.rs) ---
-pub mod bounce;
+pub use vera20k_sim_world::sim::bounce;
 pub mod combat; // targeting, weapons, AOE, fire gates, damage resolution
 pub mod miner; // harvester state machine, dock sequences, ore delivery
 pub mod production; // build queue, placement, economy, tech tree, selling
@@ -131,8 +136,6 @@ pub mod radio; // RadioMessage / RadioResponse / RadioPayload
 //     special locomotors, drive tracks, turret rotation ---
 pub mod movement;
 pub use vera20k_sim_pathfinding::sim::pathfinding; // A* search, zone connectivity, terrain speed, path smoothing
-#[cfg(all(test, any(tests_sim_pathfinding_sim, tests_sim_world_a_b)))]
-mod pathfinding_sim_tests;
 pub mod projectile; // serialized BulletClass-style flight state and detonation handoff
 pub mod psychic_detection;
 pub mod wave; // serialized WaveClass-style display registrations and lifetime
@@ -152,15 +155,13 @@ pub mod vision;
 // --- Animation, building overlays, bridge state ---
 pub mod animation;
 pub use vera20k_sim_bridge::sim::{bridge_specs, bridge_state, overlay_grid};
-#[cfg(all(test, tests_sim_bridge_sim))]
-mod bridge_sim_tests;
 
 // --- Infantry deploy-fire state machine ---
 pub mod deploy;
 pub mod gate_runtime;
 pub mod infantry;
 pub(crate) mod mcv_deploy;
-pub mod unit_simple_deploy;
+pub(crate) mod unit_simple_deploy;
 pub(crate) mod visceroid; // UnitClass::UpdateVisceroid
 
 // --- Persistent cell occupancy ---
@@ -180,7 +181,7 @@ pub(crate) mod overlay_mark_host; // the live Simulation's host of OverlayClass:
 pub mod smudge_grid;
 
 // --- Per-cell radiation field (sites, spread/decay; damage applied by combat) ---
-pub mod radiation;
+pub use vera20k_sim_radiation::sim::radiation;
 
 // --- Phobos DigitalDisplay: read-only numeric projections ---
 pub mod digital_display;
@@ -188,10 +189,10 @@ pub mod digital_display;
 pub mod shield;
 
 // --- Passengers, transport, slaves ---
+pub(crate) mod auto_death;
 pub mod parity_digest;
 pub mod passenger;
 pub(crate) mod passenger_deletion;
-pub(crate) mod auto_death;
 pub(crate) mod slave_deposit;
 pub mod slave_manager;
 pub mod spawn_manager;
@@ -205,19 +206,20 @@ pub mod rocking;
 pub(crate) mod terrain_fire; // Ares terrain fire (Catch_Fire 0x71C5B0, 1004F530)
 pub mod terrain_object;
 pub mod terrain_spawn;
+pub mod veinhole; // Phobos Veinholes & Weeds: TS monster growth, shrink, attack anim
 pub mod tiberium;
 mod tiberium_germinate;
 
 // --- Per-match settings, per-player state ---
 pub mod house_diplomacy; // ally graph: install, MakeAlly/MakeEnemy, Computer_Paranoid
 pub mod house_state;
-pub mod house_strategy;
+pub(crate) mod house_strategy;
 pub mod house_tracking;
 pub mod houses;
 pub mod self_heal; // Phobos GainedSelfHeal shared house counts
 
 // --- Trigger runtime (map trigger evaluation during gameplay) ---
-pub mod team_script_vm;
+pub mod teams; // what the world may ask of its teams
 pub mod trigger_runtime;
 // Wasm extension modules: pure state, ABI data types, and runtime hook slots
 // (RFC 0001). The Wasm execution runtime lives above `vera20k-sim` in `vera20k-sim-ext`.
@@ -226,25 +228,39 @@ pub(crate) use ext_state as ext_modules;
 
 // --- AI, replay, selection, debug ---
 pub mod ai_build_need;
-#[cfg(all(test, tests_sim_a_b))]
-mod ai_buildable_parent_tests;
-pub(crate) mod ai_team_creation;
+#[cfg(any(test, feature = "test-support"))] // the team scripts' tests above
+pub use vera20k_sim_world::sim::ai_team_oracle_fixture;
 pub mod ai_unit_choice;
 pub use vera20k_sim_base::sim::commander_state;
 pub mod commander_bridge;
 pub mod drivers;
-pub mod naval_base_placement;
-pub mod replay;
-#[cfg(all(test, tests_sim_p_s))]
-mod replay_determinism_tests;
+pub(crate) mod naval_base_placement;
 pub mod runtime;
-pub mod selection;
+pub use vera20k_sim_world::sim::selection;
 pub mod skirmish_cheats;
 
-// --- Snapshot serialization (mid-match save/load) ---
-pub mod snapshot;
-#[cfg(all(test, tests_sim_p_s))]
-mod stable_identity_tests;
+// These unit tests build their own Simulation with private state. Use the same
+// player as sim-snapshot without introducing a dependency back to that crate.
+#[cfg(all(
+    test,
+    any(
+        tests_sim_p_s,
+        tests_sim_production,
+        tests_sim_trigger,
+        tests_sim_world_p_s
+    )
+))]
+pub mod replay {
+    mod player;
+    pub use player::*;
+}
+
+// --- Snapshot restoration seams (outer GameSnapshot envelope lives in vera20k-sim-snapshot) ---
+pub mod snapshot_restore;
+#[cfg(test)] // shared by test groups
+mod snapshot_test_shim;
+#[cfg(test)]
+pub(crate) use snapshot_test_shim::snapshot_shim as snapshot;
 
 // --- Particle systems (visual + damage particle effects: smoke, gas, fire) ---
 pub mod particles;
@@ -260,14 +276,5 @@ pub mod particles;
 ))]
 #[path = "deploy_tests.rs"]
 mod deploy_tests;
-// Ares 3.0 Misc/Bugfixes.cpp gameplay fixes through their owners.
-#[cfg(all(test, tests_sim_a_b))]
-mod ares_bugfixes_tests;
-// Ares 3.0 Misc/Bugfixes.Buffer.cpp list reads.
-#[cfg(all(test, tests_sim_a_b))]
-mod ares_bugfixes_buffer_tests;
-// Ares 3.0 AnimTypeExt damage.
-#[cfg(all(test, tests_sim_a_b))]
-mod ares_anim_type_tests;
 
 pub(crate) mod airstrike;

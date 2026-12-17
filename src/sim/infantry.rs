@@ -40,7 +40,7 @@ use crate::sim::pathfinding::PathGrid;
 use crate::sim::pathfinding::zone_map::ZoneGrid;
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::superweapon::SuperWeapons;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::vision::FogState;
@@ -212,13 +212,13 @@ impl InfantryRuntime {
 
     /// Install a fixture's fear.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_fear_level_for_test(&mut self, fear: u16) {
+    pub fn set_fear_level_for_test(&mut self, fear: u16) {
         self.fear_level = fear;
     }
 
     /// Install a fixture's stance.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_is_prone_for_test(&mut self, prone: bool) {
+    pub fn set_is_prone_for_test(&mut self, prone: bool) {
         self.is_prone = prone;
     }
 
@@ -230,7 +230,7 @@ impl InfantryRuntime {
 
     /// Install a fixture's failed-path answer.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_cell_entry_blocked_for_test(&mut self, blocked: bool) {
+    pub fn set_cell_entry_blocked_for_test(&mut self, blocked: bool) {
         self.cell_entry_blocked = blocked;
     }
 
@@ -269,8 +269,12 @@ pub fn is_fear_application_blocked(obj: &ObjectType, entity: &GameEntity) -> boo
 /// InfantryClass::FireAt @0x0051DF60, retail gamemd.exe instructions:
 /// 51DF82..51DFAA, after the base returns a Bullet. This write has no
 /// Fearless/FEARLESS gate; mission queuing remains with the FireAt caller.
-pub(crate) fn apply_empty_magazine_panic(obj: &ObjectType, entity: &mut GameEntity) -> bool {
-    if entity.lifecycle.in_limbo()
+pub(crate) fn apply_empty_magazine_panic(
+    obj: &ObjectType,
+    entity: &mut GameEntity,
+    status: crate::sim::entity_store::HotStatus,
+) -> bool {
+    if status.in_limbo()
         || !obj.fraidycat
         || entity.ammo().is_none_or(|ammo| ammo.current() != 0)
     {
@@ -316,12 +320,13 @@ pub(crate) fn apply_unpanic_force(obj: &ObjectType, entity: &mut GameEntity) {
 pub fn apply_fear_from_damage(
     obj: &ObjectType,
     entity: &mut GameEntity,
+    health: crate::sim::combat::Health,
     damage_landed: i32,
     damager_present: bool,
     condition_red_ratio: f64,
     condition_yellow_ratio: f64,
 ) {
-    if damage_landed == 0 || entity.health.current() == 0 {
+    if damage_landed == 0 || health.current() == 0 {
         return;
     }
     let latch = damager_present
@@ -352,7 +357,7 @@ pub fn apply_fear_from_damage(
     }
 
     let add = repeated_fear_add(
-        entity.health.ratio(obj.strength),
+        health.ratio(obj.strength),
         condition_red_ratio,
         condition_yellow_ratio,
     );
@@ -409,7 +414,7 @@ pub(crate) fn infantry_take_web(
     alliances: &HouseAlliances,
     lifecycle_test_events: &mut LifecycleTestEvents,
     sounds: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &crate::sim::houses::Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid_slot: &Option<std::sync::Arc<PathGrid>>,
@@ -422,14 +427,14 @@ pub(crate) fn infantry_take_web(
     web: &crate::rules::warhead_type::WarheadWeb,
     rules: &crate::rules::ruleset::RuleSet,
 ) -> bool {
-    let Some(target) = substrate.entities.get(id) else {
+    let Some((target, target_core)) = substrate.entities.get_with_core(id) else {
         return false;
     };
     // VERA's receivers can find a man killed earlier in the same batch;
     // Firestorm's callers reach only one above zero strength
     // (`0x004467D6`), and a forced Struggle must not replace his death.
     if target.infantry.is_none()
-        || target.health.current() <= 0
+        || !target_core.is_alive()
         || interner
             .object_type(target.type_ref(), rules)
             .is_none_or(|object| object.is_web_immune)
@@ -494,7 +499,7 @@ impl crate::sim::world::Simulation {
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) -> Result<bool, String> {
-        let Some(actor) = self.substrate.entities.get(id) else {
+        let Some((actor, status)) = self.substrate.entities.get_with_status(id) else {
             return Ok(false);
         };
         if actor.category() != crate::map::entities::EntityCategory::Infantry {
@@ -504,7 +509,7 @@ impl crate::sim::world::Simulation {
         // Ares InfantryClass_UpdatePanic1004CC80 (hook5200B3): a
         // Deactivated infantryman only counts its fear down, even Fearless,
         // and takes none of the stance, refill or Scatter work.
-        if ares && actor.deactivated.is_offline() {
+        if ares && status.is_offline() {
             if let Some(infantry) = self
                 .substrate
                 .entities
@@ -599,7 +604,7 @@ impl crate::sim::world::Simulation {
                         &self.house_alliances,
                         &mut self.lifecycle_test_events,
                         &mut self.sound_events,
-                        &self.team_script_vm,
+                        &*self.team_script_vm,
                         &self.houses,
                         self.map.zone_grid.as_ref(),
                         &self.map.path_grid,
@@ -662,7 +667,7 @@ impl crate::sim::world::Simulation {
                             &self.house_alliances,
                             &mut self.lifecycle_test_events,
                             &mut self.sound_events,
-                            &self.team_script_vm,
+                            &*self.team_script_vm,
                             &self.houses,
                             self.map.zone_grid.as_ref(),
                             &self.map.path_grid,
@@ -804,9 +809,13 @@ fn idle_action_ready(entity: &GameEntity, frame: u32) -> Result<bool, String> {
 /// `0x0051D014`/`0x0051D092`) — the same no-smoothing path spawn and deploy
 /// use, which is why an idle man appears to have simply turned rather than
 /// rotated.
-fn set_idle_facing(entity: &mut GameEntity, facing_index: u8, frame: u32) {
+fn set_idle_facing(
+    body_facing: &mut crate::sim::movement::FacingClass,
+    facing_index: u8,
+    frame: u32,
+) {
     let facing_byte = facing_index.wrapping_mul(IDLE_FACING_STEP);
-    entity.body_facing.snap(u16::from(facing_byte) << 8, frame);
+    body_facing.snap(u16::from(facing_byte) << 8, frame);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -823,6 +832,7 @@ enum IdleTurn {
 /// and leaves the stream unwritten.
 fn select_idle_action(
     entity: &mut GameEntity,
+    body_facing: &mut crate::sim::movement::FacingClass,
     object: &ObjectType,
     controlled_by_human: bool,
     frequency: f64,
@@ -869,7 +879,7 @@ fn select_idle_action(
         IdleAction::Fidget2 => IdleTurn::Fidget(DO_IDLE2),
         IdleAction::TurnInPlace => {
             let index = rng.next_range_u32_inclusive(0, IDLE_FACING_MAX) as u8;
-            set_idle_facing(entity, index, frame);
+            set_idle_facing(body_facing, index, frame);
             if roll == 8 && (biased_type || (object.fraidycat && !controlled_by_human)) {
                 IdleTurn::NullSourceScatter
             } else {
@@ -905,11 +915,14 @@ impl crate::sim::world::Simulation {
             .object_type(actor.type_ref(), rules)
             .ok_or("Infantry idle action requires its native type")?;
         let controlled_by_human = owner_is_human(&self.session, &self.houses, actor.owner());
+        let (actor, body_facing) = self
+            .substrate
+            .entities
+            .get_mut_with_body_facing(id)
+            .expect("retained Infantry");
         let turn = select_idle_action(
-            self.substrate
-                .entities
-                .get_mut(id)
-                .expect("retained Infantry"),
+            actor,
+            body_facing,
             object,
             controlled_by_human,
             rules.general.idle_action_frequency,
@@ -936,7 +949,7 @@ impl crate::sim::world::Simulation {
                     &self.house_alliances,
                     &mut self.lifecycle_test_events,
                     &mut self.sound_events,
-                    &self.team_script_vm,
+                    &*self.team_script_vm,
                     &self.houses,
                     self.map.zone_grid.as_ref(),
                     &self.map.path_grid,
@@ -1029,6 +1042,7 @@ pub(crate) fn infantry_idle_comment(
     let event = crate::sim::world::SimSoundEvent::voc_at_location(
         rules.sound_name(comment),
         actor,
+        entities.on_bridge(id),
         terrain,
     );
     sounds.emit(event);
@@ -1185,7 +1199,7 @@ mod tests {
         );
         house.set_player_control_for_test(input["player_control"].as_bool().unwrap_or(false));
         sim.houses.register(house);
-        let mut actor = GameEntity::new_at_frame_zero_for_test(
+        let (mut actor, actor_hot) = GameEntity::new_at_frame_zero_for_test(
             1,
             0,
             0,
@@ -1199,7 +1213,6 @@ mod tests {
             5,
             false,
         );
-        actor.lifecycle.set_in_limbo_for_test(false);
         actor.set_falling_down_for_test(input["object_is_falling_down"].as_bool().unwrap_or(false));
         actor
             .mission_leaf
@@ -1225,7 +1238,13 @@ mod tests {
                 .navigation
                 .set_nav_com_for_test(Some(NavTargetRef::cell(4, 4)));
         }
-        let actor_id = sim.substrate.entities.insert(actor);
+        let actor_id = sim.substrate.entities.insert_pair((actor, actor_hot));
+        sim.substrate
+            .entities
+            .status_mut_for_test(actor_id)
+            .unwrap()
+            .lifecycle_mut_for_test()
+            .set_in_limbo_for_test(false);
         sim.substrate.entities.install_native_stage_fixture(
             actor_id,
             StageClass::from_native_fixture(
@@ -1613,6 +1632,20 @@ mod tests {
         assert_eq!(
             apply_prone_speed(SimFixed::from_num(11), false, None),
             SimFixed::from_num(16)
+        );
+        // The Phobos arms are a plain binary64 product truncated toward zero,
+        // so 0.67 at eleven leptons is 7 where the retail arm says 8.
+        assert_eq!(
+            apply_prone_speed(SimFixed::from_num(10), true, Some(0.67)),
+            SimFixed::from_num(6)
+        );
+        assert_eq!(
+            apply_prone_speed(SimFixed::from_num(11), true, Some(0.67)),
+            SimFixed::from_num(7)
+        );
+        assert_eq!(
+            apply_prone_speed(SimFixed::from_num(10), false, Some(1.5)),
+            SimFixed::from_num(15)
         );
     }
 }

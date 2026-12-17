@@ -19,6 +19,8 @@ use crate::util::native_x87::{NativeF64Bits, sqrt_approx_length};
 /// `next_cell` (`track_fresh`), with Road's row when `road` is set.
 pub(super) fn fresh_track_target_pure(
     entity: &GameEntity,
+    health: crate::sim::combat::Health,
+    on_bridge: bool,
     strength: i32,
     rules: &RuleSet,
     terrain: &ResolvedTerrainGrid,
@@ -26,11 +28,12 @@ pub(super) fn fresh_track_target_pure(
     terrain_speed: &TerrainSpeedConfig,
     next_cell: (u16, u16),
     road: bool,
+    damaged_speed: NativeF64Bits,
 ) -> Option<NativeF64Bits> {
     let loco = entity.locomotor.as_ref()?;
     let speed_type = loco.speed_type();
     let below_yellow = crate::sim::pathfinding::terrain_speed::is_at_or_below_condition_yellow(
-        entity.health.current(),
+        health.current(),
         strength,
         rules.general.condition_yellow,
     );
@@ -43,7 +46,6 @@ pub(super) fn fresh_track_target_pure(
             })
     });
     let xy = super::ground_pose::position_world_xy(&entity.position);
-    let on_bridge = entity.on_bridge();
     // Admission publishes speed before the track applies its cell crossing.
     // Project the candidate's layer without writing the actor's OnBridge flag.
     let next_on_bridge = path_grid
@@ -71,6 +73,7 @@ pub(super) fn fresh_track_target_pure(
             terrain,
             terrain_speed,
             below_yellow,
+            damaged_speed,
         ),
     )
 }
@@ -80,6 +83,8 @@ pub(super) fn fresh_track_target_pure(
 /// more levels from the Cell (`0x4B3C84`).
 pub(super) fn publish_fresh_track_target(
     entity: &mut GameEntity,
+    health: crate::sim::combat::Health,
+    on_bridge: bool,
     strength: i32,
     rules: &RuleSet,
     terrain: &ResolvedTerrainGrid,
@@ -87,9 +92,12 @@ pub(super) fn publish_fresh_track_target(
     terrain_speed: &TerrainSpeedConfig,
     next_cell: (u16, u16),
     road: bool,
+    damaged_speed: NativeF64Bits,
 ) {
     let Some(requested) = fresh_track_target_pure(
         entity,
+        health,
+        on_bridge,
         strength,
         rules,
         terrain,
@@ -97,6 +105,7 @@ pub(super) fn publish_fresh_track_target(
         terrain_speed,
         next_cell,
         road,
+        damaged_speed,
     ) else {
         return;
     };
@@ -155,6 +164,7 @@ fn publish_target_fraction(entity: &mut GameEntity, requested: NativeF64Bits) {
 /// supply 416 for both; the height steps are not traced).
 fn braking_distance(
     entity: &GameEntity,
+    on_bridge: bool,
     destination: Option<crate::sim::components::DriveCoord>,
     terrain: Option<&ResolvedTerrainGrid>,
     grid: Option<&PathGrid>,
@@ -177,7 +187,7 @@ fn braking_distance(
         grid,
     )
     .unwrap_or_else(|| super::ground_pose::z_at_height(0, 0, structural));
-    let current = super::ground_pose::object_location(entity, terrain);
+    let current = super::ground_pose::object_location(entity, on_bridge, terrain);
     sqrt_approx_length([
         current.z.wrapping_sub(destination_z),
         current.y.wrapping_sub(destination.y),
@@ -199,6 +209,7 @@ pub(super) struct PureTrackSpeed {
 /// (`Drive 0x004B0F20..0x004B1295`, `Ship 0x006A05F0..0x006A095D`).
 pub(super) fn advance_pure(
     entity: &GameEntity,
+    on_bridge: bool,
     mover_facts: crate::sim::world::MoverFacts,
     object: Option<&ObjectType>,
     rules: &RuleSet,
@@ -212,6 +223,7 @@ pub(super) fn advance_pure(
     let retained_target = loco.track_target_fraction_native(family);
     advance_pure_with_track(
         entity,
+        on_bridge,
         mover_facts,
         object,
         rules,
@@ -229,6 +241,7 @@ pub(super) fn advance_pure(
 /// without mutating the entity first.
 pub(super) fn advance_pure_with_track(
     entity: &GameEntity,
+    on_bridge: bool,
     mover_facts: crate::sim::world::MoverFacts,
     object: Option<&ObjectType>,
     rules: &RuleSet,
@@ -264,6 +277,11 @@ pub(super) fn advance_pure_with_track(
         slowdown_distance: object.map_or(0, |o| o.slowdown_distance),
         sinking: entity.sinking.is_active(),
         crush_slowdown: entity.foot_speed.crush_slowdown(),
+        crush_slowdown_multiplier: object
+            .map_or(super::drive_locomotion::CRUSH_SLOWDOWN_CAP, |object| {
+                NativeF64Bits::from_bits(object.crush_slowdown_multiplier(rules).to_bits())
+            }),
+        skip_crush_slowdown: object.is_some_and(|object| object.skip_crush_slowdown(rules)),
     };
     let mut applied = entity.foot_speed.native_applied_fraction();
     let mut new_target = None;
@@ -271,7 +289,7 @@ pub(super) fn advance_pure_with_track(
     if let Some(target) = retained_target {
         let step = super::drive_locomotion::track_speed_prefix(
             &prefix,
-            || braking_distance(entity, destination, terrain, grid),
+            || braking_distance(entity, on_bridge, destination, terrain, grid),
             target,
             applied,
         );
@@ -311,6 +329,7 @@ pub(super) fn advance_pure_with_track(
 /// `0x006A05F0..0x006A095D`.
 pub(super) fn advance(
     entity: &mut GameEntity,
+    on_bridge: bool,
     mover_facts: crate::sim::world::MoverFacts,
     object: Option<&ObjectType>,
     rules: &RuleSet,
@@ -318,7 +337,16 @@ pub(super) fn advance(
     terrain: Option<&ResolvedTerrainGrid>,
     grid: Option<&PathGrid>,
 ) -> (i32, Option<u64>) {
-    let Some(pure) = advance_pure(entity, mover_facts, object, rules, houses, terrain, grid) else {
+    let Some(pure) = advance_pure(
+        entity,
+        on_bridge,
+        mover_facts,
+        object,
+        rules,
+        houses,
+        terrain,
+        grid,
+    ) else {
         return (0, None);
     };
     if let Some(target) = pure.new_target
@@ -372,6 +400,7 @@ mod tests {
             assert_eq!(
                 advance(
                     &mut mover,
+                    false,
                     facts,
                     Some(object),
                     &rules,
@@ -387,6 +416,7 @@ mod tests {
             assert_eq!(
                 advance(
                     &mut mover,
+                    false,
                     facts,
                     Some(object),
                     &rules,
@@ -397,6 +427,89 @@ mod tests {
                 (11, None)
             );
         }
+    }
+
+    #[test]
+    fn fresh_target_reads_the_types_damaged_speed_override() {
+        use crate::map::resolved_terrain::{ResolvedTerrainGrid, test_flat_cell};
+
+        let rules = RuleSet::from_ini(&IniFile::from_str(
+            "[General]\nPhobos=yes\n[AudioVisual]\nConditionYellow=50%\n\
+             [VehicleTypes]\n0=MTNK\n1=BFRT\n\
+             [MTNK]\nSpeed=6\nStrength=100\nDamagedSpeed=0.5\n\
+             [BFRT]\nSpeed=6\nStrength=100\n",
+        ))
+        .unwrap();
+        let object = rules.object("MTNK").unwrap();
+        let cells = (0..16)
+            .flat_map(|ry| (0..16).map(move |rx| test_flat_cell(rx, ry)))
+            .collect::<Vec<_>>();
+        let terrain = ResolvedTerrainGrid::from_cells(16, 16, cells);
+        let target = |health: i32, object: &ObjectType| {
+            let mover = entity(LocomotorKind::Drive, 0, SIM_ONE);
+            fresh_track_target_pure(
+                &mover,
+                crate::sim::combat::Health::new(health),
+                false,
+                object.strength,
+                &rules,
+                &terrain,
+                None,
+                &TerrainSpeedConfig::default(),
+                (9, 8),
+                false,
+                rules.damaged_speed_for(object),
+            )
+            .expect("Drive mover")
+        };
+        assert_eq!(
+            target(50, object),
+            NativeF64Bits::from_bits(0.5_f64.to_bits()),
+            "the type's DamagedSpeed replaces the stock 0.75"
+        );
+        assert_eq!(
+            target(50, rules.object("BFRT").unwrap()),
+            NativeF64Bits::from_bits(0.75_f64.to_bits()),
+            "a type without the key keeps the global default"
+        );
+        assert_eq!(
+            target(51, object),
+            NativeF64Bits::ONE,
+            "above ConditionYellow there is no damaged multiplier"
+        );
+    }
+
+    #[test]
+    fn fresh_target_uses_the_global_damaged_speed_for_unset_types() {
+        use crate::map::resolved_terrain::{ResolvedTerrainGrid, test_flat_cell};
+
+        let rules = RuleSet::from_ini(&IniFile::from_str(
+            "[General]\nPhobos=yes\nDamagedSpeed=0.6\n[AudioVisual]\nConditionYellow=50%\n\
+             [VehicleTypes]\n0=MTNK\n[MTNK]\nSpeed=6\nStrength=100\n",
+        ))
+        .unwrap();
+        let object = rules.object("MTNK").unwrap();
+        let mover = entity(LocomotorKind::Drive, 0, SIM_ONE);
+        let cells = (0..16)
+            .flat_map(|ry| (0..16).map(move |rx| test_flat_cell(rx, ry)))
+            .collect::<Vec<_>>();
+        let terrain = ResolvedTerrainGrid::from_cells(16, 16, cells);
+        assert_eq!(
+            fresh_track_target_pure(
+                &mover,
+                crate::sim::combat::Health::new(50),
+                false,
+                object.strength,
+                &rules,
+                &terrain,
+                None,
+                &TerrainSpeedConfig::default(),
+                (9, 8),
+                false,
+                rules.damaged_speed_for(object),
+            ),
+            Some(NativeF64Bits::from_bits(f64::from(0.6_f32).to_bits())),
+        );
     }
 
     #[test]
@@ -430,9 +543,10 @@ mod tests {
         let mut mover = entity(LocomotorKind::Drive, 0, SIM_ONE);
         let mut target = |xy, on_bridge, next, road| {
             mover.position.put_world_xy(xy);
-            mover.set_on_bridge(on_bridge);
             publish_fresh_track_target(
                 &mut mover,
+                crate::sim::combat::Health::new(100),
+                on_bridge,
                 100,
                 &rules,
                 &terrain,
@@ -440,6 +554,7 @@ mod tests {
                 &speed,
                 next,
                 road,
+                crate::rules::phobos_damaged_speed::DEFAULT_DAMAGED_SPEED,
             );
             mover
                 .locomotor
@@ -490,6 +605,7 @@ mod tests {
             assert_eq!(
                 advance(
                     &mut mover,
+                    false,
                     facts,
                     rules.object("MTNK"),
                     &rules,
@@ -546,6 +662,7 @@ mod tests {
                 .set_speed_fraction(fixed(&input["applied_bits"]));
             advance(
                 &mut entity,
+                false,
                 facts,
                 rules.object("MTNK"),
                 &rules,
@@ -616,7 +733,7 @@ mod tests {
                 z: destination[2],
             };
             assert_eq!(
-                braking_distance(&mover, Some(destination), Some(&terrain), None),
+                braking_distance(&mover, false, Some(destination), Some(&terrain), None),
                 native as i32,
                 "{input}"
             );
@@ -657,6 +774,10 @@ mod tests {
                 slowdown_distance: integer(input, "slowdown", 500),
                 sinking: input["sinking"].as_bool().unwrap_or(false),
                 crush_slowdown: input["crush"].as_bool().unwrap_or(false),
+                crush_slowdown_multiplier: crate::util::native_x87::NativeF64Bits::from_bits(
+                    0x3fc9_9999_9999_999a,
+                ),
+                skip_crush_slowdown: false,
             };
             let mut measured = false;
             let step = track_speed_prefix(

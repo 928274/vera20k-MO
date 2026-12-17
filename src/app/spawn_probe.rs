@@ -28,7 +28,10 @@ use crate::assets::csf_file::CsfFile;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct ProbeGameMode {
     pub id: i32,
+    /// Network launch without a room. A room supplies its own agreement.
     pub rules_digest: String,
+    /// Offline skirmish uses all the player's own rule switches.
+    pub offline_rules_digest: String,
     /// `rules_digest` in parts (docs/en/spawn.md, "Rules parts").
     pub rules_parts: RulesParts,
 }
@@ -39,6 +42,8 @@ pub(crate) struct ProbeReport {
     /// build hash. `ExpectedVersion`.
     pub version: String,
     pub build_identity: BuildIdentity,
+    /// Recording format that this game can open. Independent of network compatibility.
+    pub replay_version: u32,
     /// The multiplayer rules agreement for the loaded default Skirmish mode:
     /// eligible id 1, else the first eligible row. A campaign-only client
     /// folder reports the base rules with no mode override. `ExpectedRulesDigest`.
@@ -95,6 +100,15 @@ pub(crate) struct ProbeReport {
     /// The bots in this installation's Bots folder, with the digests a
     /// launch writes in `[HouseBotDigests]`.
     pub bots: Vec<ProbeBot>,
+    /// This build reports what a launch file's match start would certify
+    /// (`--probe --start`, the browser's `probe_start`; docs/en/spawn.md,
+    /// "Start probe"). An older build's report lacks the field.
+    pub start_probe: bool,
+    /// This build names the game-folder art files that change what a
+    /// match start certifies (`--probe --art-check`, the browser's
+    /// `probe_art`; docs/en/spawn.md, "Art check"). An older build's report
+    /// lacks the field.
+    pub art_check: bool,
     /// `--room`'s agreement (docs/en/spawn.md, "Online rooms"); absent
     /// without it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,7 +206,7 @@ pub(crate) struct VersionReport {
 
 pub(crate) fn version_report() -> VersionReport {
     VersionReport {
-        version: agreement::version(),
+        version: crate::app::network_build_version(),
         build_identity: build_identity(),
     }
 }
@@ -427,29 +441,10 @@ pub(crate) fn probe(
         None if assets.client_install().is_some() => "",
         None => anyhow::bail!("the selected mode catalog has no Skirmish game mode"),
     };
-    // The default mode first, then each mode; the parts read each source
-    // once for all of them.
-    let files: Vec<&str> = std::iter::once(default_mode)
-        .chain(modes.iter().map(|mode| mode.override_file.as_str()))
-        .collect();
-    let digests = files
-        .iter()
-        .map(|file| process.multiplayer_rules_digest(file))
-        .collect::<Result<Vec<_>, _>>()
-        .and_then(|digests| Ok((digests, process.multiplayer_rules_parts(&files)?)))
-        .map_err(anyhow::Error::msg)
-        .context("could not digest the multiplayer rules")?;
-    let mut digests = digests.0.into_iter().zip(digests.1);
-    let (rules_digest, rules_parts) = digests.next().context("no default mode")?;
-    let game_modes = modes
-        .iter()
-        .zip(digests)
-        .map(|(mode, (rules_digest, rules_parts))| ProbeGameMode {
-            id: mode.id,
-            rules_digest,
-            rules_parts,
-        })
-        .collect();
+    let (rules_digest, rules_parts, game_modes) =
+        probe_mode_rules(&mut process, default_mode, &modes)
+            .map_err(anyhow::Error::msg)
+            .context("could not digest the launch rules")?;
     // The Session Country array and PrepareSession's Country bodies, as the
     // shell reads them before a multiplayer start; the digested sources do
     // not change.
@@ -516,8 +511,9 @@ pub(crate) fn probe(
         .map(|input| room_agreement(config, &mut process, input))
         .transpose()?;
     Ok(ProbeReport {
-        version: agreement::version(),
+        version: crate::app::network_build_version(),
         build_identity: build_identity(),
+        replay_version: crate::sim::replay::REPLAY_VERSION,
         rules_digest,
         rules_parts,
         game_modes,
@@ -534,8 +530,48 @@ pub(crate) fn probe(
         spectators_alone: true,
         house_bots: true,
         bots,
+        start_probe: true,
+        art_check: true,
         room,
     })
+}
+
+/// Start with the same personal rules as an offline launch. As in network
+/// startup, switch to shared rules before reporting the network agreement.
+fn probe_mode_rules(
+    process: &mut ProcessAssets,
+    default_mode: &str,
+    modes: &[crate::skirmish_modes::SkirmishGameMode],
+) -> Result<(String, RulesParts, Vec<ProbeGameMode>), String> {
+    let files: Vec<&str> = std::iter::once(default_mode)
+        .chain(modes.iter().map(|mode| mode.override_file.as_str()))
+        .collect();
+    let network =
+        super::cncnet::unhosted_network_rules(process.personal_rules()).personal_rules()?;
+    let offline = (&network != process.personal_rules())
+        .then(|| process.multiplayer_rules_digests(&files[1..]))
+        .transpose()?;
+    process.use_personal_rules(network);
+    let digests = process.multiplayer_rules_digests(&files)?;
+    let offline = offline.unwrap_or_else(|| digests[1..].to_vec());
+    let mut network = digests
+        .into_iter()
+        .zip(process.multiplayer_rules_parts(&files)?);
+    let (rules_digest, rules_parts) = network.next().ok_or("no default mode")?;
+    let game_modes = modes
+        .iter()
+        .zip(network)
+        .zip(offline)
+        .map(
+            |((mode, (rules_digest, rules_parts)), offline_rules_digest)| ProbeGameMode {
+                id: mode.id,
+                rules_digest,
+                offline_rules_digest,
+                rules_parts,
+            },
+        )
+        .collect();
+    Ok((rules_digest, rules_parts, game_modes))
 }
 
 /// The agreement an in-game player of `input`'s room reports, from the
@@ -591,7 +627,12 @@ fn room_agreement(
             pin.version
         );
     }
-    let agreement = agreement::local(Some(config), &session, process)?;
+    let agreement = agreement::local(
+        &crate::app::network_build_version(),
+        Some(config),
+        &session,
+        process,
+    )?;
     Ok(ProbeRoom {
         rules_digest: agreement.rules_digest,
         official_rules_version: pin.version.clone(),
@@ -844,8 +885,8 @@ fn color_names(
 }
 
 /// Desktop `--probe [--ra2-dir DIR] [--map PATH]`: the game folder comes from
-/// config.toml as for play unless `--ra2-dir` names one, the mod from
-/// config.toml unless `--mod` or `--no-mod` chooses, the Ares setting from
+/// VERA.INI as for play unless `--ra2-dir` names one, the mod from
+/// VERA.INI unless `--mod` or `--no-mod` chooses, the Ares setting from
 /// VERA.INI unless `--ares` names the one spawn.ini will, and the interface
 /// language from VERA.INI or the system locale unless `--lang` names one.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -864,31 +905,16 @@ pub(crate) fn run_desktop(
     let service_url = service_url
         .map(crate::app::frontend::cncnet_spawn::service_origin)
         .transpose()?;
-    let config = crate::util::config::GameConfig::load()?;
-    let mut config = match ra2_dir {
-        Some(directory) => config.with_retail_directory(
-            directory
-                .canonicalize()
-                .with_context(|| format!("retail directory {}", directory.display()))?,
-        )?,
-        None => config,
-    };
-    // RA2 mode and interface language as startup takes them (`initialize.rs`):
-    // before mod checks and CSF loading so `load_csf` layers the chosen
-    // language file over retail strings.
-    let profile = existing_profile(config.paths.settings_dir());
-    init_probe_language(config.paths.settings_dir(), &profile, lang);
-    if let Some(room) = room.as_ref() {
-        config.force_ra2_mode(room.official_ruleset.is_ra2());
-    } else {
-        config.use_ra2_mode(profile.ra2_mode());
-    }
-    let personal_rules = existing_personal_rules(&profile);
+    let (config, profile) = desktop_config(
+        ra2_dir,
+        lang,
+        room.as_ref().map(|room| room.official_ruleset.is_ra2()),
+    )?;
     let ares = ares.unwrap_or(profile.ares());
     let map = map.map(resolve_probe_map_arg).transpose()?;
     probe(
         &config,
-        personal_rules,
+        profile.personal_rules(),
         crate::app::frontend::startup_options::RetailStartupOptions::default().media_archive_mode,
         map.as_deref(),
         crate::app::mods::launch_mod(&config.paths, mod_switch).map_err(anyhow::Error::msg)?,
@@ -899,6 +925,122 @@ pub(crate) fn run_desktop(
             service_url: service_url.as_deref(),
         }),
     )
+}
+
+/// `vera20k --probe --start <spawn.ini>` (docs/en/spawn.md, "Start probe"):
+/// what the launch file's match start would certify on this installation.
+/// The launch file is read as its launch reads it, before the game opens, so
+/// its `[Settings] Ares=` wins over `ares` as it does at start.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn run_desktop_start(
+    ra2_dir: Option<&Path>,
+    spawn: &Path,
+    mod_switch: Option<&crate::app::mods::ModSwitch>,
+    ares: Option<crate::util::ares_launch::AresSetting>,
+) -> Result<crate::app::start_probe::StartReport> {
+    let request = crate::app::frontend::cncnet_spawn::SpawnRequest::read_preview(spawn)?;
+    let (config, profile) = desktop_config(ra2_dir, None, request.room_ra2_mode())?;
+    let active_mod =
+        crate::app::mods::launch_mod(&config.paths, mod_switch).map_err(anyhow::Error::msg)?;
+    start_probe(&config, &profile, active_mod, ares, request)
+}
+
+/// `vera20k --probe --art-check` (docs/en/spawn.md, "Art check").
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn run_desktop_art_check(
+    ra2_dir: Option<&Path>,
+    mod_switch: Option<&crate::app::mods::ModSwitch>,
+    ares: Option<crate::util::ares_launch::AresSetting>,
+) -> Result<crate::app::start_probe::ArtReport> {
+    let (config, profile) = desktop_config(ra2_dir, None, None)?;
+    let active_mod =
+        crate::app::mods::launch_mod(&config.paths, mod_switch).map_err(anyhow::Error::msg)?;
+    art_probe(&config, &profile, active_mod, ares)
+}
+
+/// The configuration a desktop probe reads: `config.toml`, or `ra2_dir` in
+/// its place, with RA2 mode and the interface language as startup takes them
+/// (`initialize.rs`), before mod checks and CSF loading so `load_csf` layers
+/// the chosen language file over retail strings. `room_ra2` is an online
+/// room's pin, which overrides the profile's RA2 mode.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn desktop_config(
+    ra2_dir: Option<&Path>,
+    lang: Option<&str>,
+    room_ra2: Option<bool>,
+) -> Result<(
+    crate::util::config::GameConfig,
+    crate::app::persistence::options_profile::RetailOptionsProfile,
+)> {
+    let config = crate::util::config::GameConfig::load()?;
+    let mut config = match ra2_dir {
+        Some(directory) => config.with_retail_directory(
+            directory
+                .canonicalize()
+                .with_context(|| format!("retail directory {}", directory.display()))?,
+        )?,
+        None => config,
+    };
+    let profile = existing_profile(config.paths.settings_dir());
+    init_probe_language(config.paths.settings_dir(), &profile, lang);
+    match room_ra2 {
+        Some(ra2) => config.force_ra2_mode(ra2),
+        None => config.use_ra2_mode(profile.ra2_mode()),
+    }
+    Ok((config, profile))
+}
+
+/// The process a start probe or an art check reads: the sources startup
+/// loads ([`load_process_sources`]) for `active_mod` and `ares`, opened for
+/// play as [`probe`] opens them.
+fn play_process(
+    config: &crate::util::config::GameConfig,
+    profile: &crate::app::persistence::options_profile::RetailOptionsProfile,
+    active_mod: Option<crate::app::mods::ActiveMod>,
+    ares: crate::util::ares_launch::AresSetting,
+) -> Result<ProcessAssets> {
+    crate::bot_files::set_bots_dir(Some(config.paths.bots_dir()));
+    let (process, _, _) = load_process_sources(
+        config,
+        profile.personal_rules(),
+        crate::app::frontend::startup_options::RetailStartupOptions::default().media_archive_mode,
+        active_mod,
+        ares,
+        profile.kratos(),
+        true,
+    )?;
+    process
+        .manager()
+        .context("retail sources missing")?
+        .open_for_play();
+    Ok(process)
+}
+
+/// The start probe of `request` on the desktop and in the browser
+/// (`app::start_probe::start_report`): the launch's `[Settings] Ares=`, else
+/// `ares`, else the profile's.
+pub(crate) fn start_probe(
+    config: &crate::util::config::GameConfig,
+    profile: &crate::app::persistence::options_profile::RetailOptionsProfile,
+    active_mod: Option<crate::app::mods::ActiveMod>,
+    ares: Option<crate::util::ares_launch::AresSetting>,
+    request: crate::app::frontend::cncnet_spawn::SpawnRequest,
+) -> Result<crate::app::start_probe::StartReport> {
+    let ares = request.ares_setting.or(ares).unwrap_or(profile.ares());
+    let mut process = play_process(config, profile, active_mod, ares)?;
+    crate::app::start_probe::start_report(config, &mut process, request)
+}
+
+/// The art check on the desktop and in the browser
+/// (`app::start_probe::art_check`).
+pub(crate) fn art_probe(
+    config: &crate::util::config::GameConfig,
+    profile: &crate::app::persistence::options_profile::RetailOptionsProfile,
+    active_mod: Option<crate::app::mods::ActiveMod>,
+    ares: Option<crate::util::ares_launch::AresSetting>,
+) -> Result<crate::app::start_probe::ArtReport> {
+    let mut process = play_process(config, profile, active_mod, ares.unwrap_or(profile.ares()))?;
+    crate::app::start_probe::art_check(&mut process)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -966,22 +1108,6 @@ pub(crate) fn existing_profile(
     .retained_profile
 }
 
-/// Options shared by a launcher's network match.
-pub(crate) fn existing_personal_rules(
-    profile: &crate::app::persistence::options_profile::RetailOptionsProfile,
-) -> crate::rules::personal_rules::PersonalRules {
-    let mut rules = crate::rules::personal_rules::PersonalRules::default();
-    rules.set_terrain_deformation(profile.terrain_deformation());
-    rules.set_superweapon_limit(i32::from(profile.superweapon_limit()));
-    // That match plays the player's own Wasm budget too (`cncnet`, which
-    // shares the player's own rules), so its digest counts it.
-    rules.set_wasm_budget(profile.wasm_budget());
-    // Building Production Queue and Original AI stay off: the probe reports
-    // the digest a launcher's network match agrees on, which plays without
-    // them (`App::start_spawn_session`).
-    rules
-}
-
 #[cfg(all(test, tests_app))]
 mod tests {
     use super::*;
@@ -1005,7 +1131,7 @@ mod tests {
             profile.npatch(),
             profile.phobos(),
             profile.ra2_mode(),
-            &existing_personal_rules(&profile),
+            &profile.personal_rules(),
         )
     }
 
@@ -1020,12 +1146,12 @@ mod tests {
         let guest = TestDirectory::new("agreed-ini-guest");
         host.write(
             "VERA.INI",
-            b"[VERA]\nAres=yes\nKratos=on\nNPatch=On\nTerrainDeformation=true\nSuperweaponLimit=7\nWasmBudget=5000\n",
+            b"[VERA]\nAres=yes\nKratos=on\nNPatch=On\nTerrainDeformation=true\nSuperweaponLimit=7\nFixOriginalBugs=yes\nWasmBudget=5000\n",
         );
         let ini = agreed_ini_of(host.path());
         assert_eq!(
             serde_json::to_string(&ini).unwrap(),
-            r#"{"VERA":{"Ares":"On","Kratos":"On","NPatch":"On","Phobos":"Auto","RA2Mode":"no","SuperweaponLimit":"7","TerrainDeformation":"yes","WasmBudget":"5000"}}"#
+            r#"{"VERA":{"Ares":"On","FixOriginalBugs":"yes","Kratos":"On","NPatch":"On","Phobos":"Auto","RA2Mode":"no","SuperweaponLimit":"7","TerrainDeformation":"yes","WasmBudget":"5000"}}"#
         );
         let written: String = ini["VERA"]
             .iter()
@@ -1036,10 +1162,80 @@ mod tests {
             format!("[VERA]\nFullScreen=yes\n{written}").as_bytes(),
         );
         assert_eq!(agreed_ini_of(guest.path()), ini);
-        assert_eq!(
-            existing_personal_rules(&existing_profile(guest.path())).wasm_budget(),
-            5000
+        let played = existing_profile(guest.path()).personal_rules();
+        assert_eq!(played.wasm_budget(), 5000);
+        assert!(played.fix_original_bugs());
+    }
+
+    #[test]
+    fn skirmish_probe_matches_each_offline_mode_without_changing_network_rules() {
+        let dir = crate::assets::asset_manager::test_support::audio_test_install("offline-probe");
+        for (name, text) in [
+            ("rulesmd.ini", "[General]\nBuildSpeed=.7\n"),
+            ("artmd.ini", "[UNIT]\nVoxel=yes\n"),
+            ("aimd.ini", "[AI]\nValue=1\n"),
+            ("MPBattleMD.ini", "[General]\nMaximumCheerRate=12\n"),
+            ("MPFreeForAllMD.ini", "[General]\nMaximumCheerRate=10\n"),
+        ] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let modes = &crate::skirmish_modes::stock_skirmish_modes()[..2];
+        let read = |settings: &str| {
+            std::fs::write(
+                dir.path().join("VERA.INI"),
+                format!("[VERA]\nWasmBudget=5000\n{settings}"),
+            )
+            .unwrap();
+            let own = existing_profile(dir.path()).personal_rules();
+            let assets = AssetManager::new(dir.path(), MediaArchiveMode::STOCK_DIGITAL).unwrap();
+            let mut process =
+                ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false).with_personal_rules(own);
+            process.initialize_sources_if_needed(&assets).unwrap();
+            process.return_from_loading(assets);
+            let (default, _, rows) =
+                probe_mode_rules(&mut process, &modes[0].override_file, modes).unwrap();
+            assert_eq!(default, rows[0].rules_digest);
+            assert_eq!(
+                process
+                    .native_rules()
+                    .unwrap()
+                    .personal_rules()
+                    .wasm_budget(),
+                5000
+            );
+            process.use_own_personal_rules();
+            for (mode, row) in modes.iter().zip(&rows) {
+                assert_eq!(
+                    row.offline_rules_digest,
+                    process
+                        .multiplayer_rules_digest(&mode.override_file)
+                        .unwrap()
+                );
+            }
+            rows
+        };
+        let baseline = read("");
+        assert_ne!(baseline[0].rules_digest, baseline[1].rules_digest);
+        assert!(
+            baseline
+                .iter()
+                .all(|row| row.offline_rules_digest == row.rules_digest)
         );
+        assert_eq!(read("PerFactoryQueues=yes\n"), baseline);
+        for settings in [
+            "ExperimentalMaster=yes\nPerFactoryQueues=yes\n",
+            "BuildingProductionQueue=yes\n",
+            "OriginalAI=yes\n",
+            "RetailPathfinding=yes\n",
+            "SuperweaponLimits=Test=2\n",
+        ] {
+            let rows = read(settings);
+            for (row, base) in rows.iter().zip(&baseline) {
+                assert_eq!(row.rules_digest, base.rules_digest, "{settings}");
+                assert_eq!(row.rules_parts, base.rules_parts, "{settings}");
+                assert_ne!(row.offline_rules_digest, base.rules_digest, "{settings}");
+            }
+        }
     }
 
     #[test]
@@ -1091,11 +1287,13 @@ mod tests {
         let report = ProbeReport {
             version: "v".into(),
             build_identity: build_identity(),
+            replay_version: crate::sim::replay::REPLAY_VERSION,
             rules_digest: "r".into(),
             rules_parts: RulesParts::for_test(),
             game_modes: vec![ProbeGameMode {
                 id: 1,
                 rules_digest: "r".into(),
+                offline_rules_digest: "local".into(),
                 rules_parts: RulesParts::for_test(),
             }],
             map: Some(ProbeMap {
@@ -1140,6 +1338,8 @@ mod tests {
                 file: "alpha.wasm".into(),
                 sha256: "0".repeat(64),
             }],
+            start_probe: true,
+            art_check: true,
             room: None,
         };
         let value = serde_json::to_value(&report).unwrap();
@@ -1148,6 +1348,7 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "art_check",
                 "bots",
                 "build_identity",
                 "campaigns",
@@ -1161,14 +1362,18 @@ mod tests {
                 "max_offline_houses",
                 "max_start_waypoints",
                 "quick_match_maps",
+                "replay_version",
                 "rules_digest",
                 "rules_parts",
                 "shared_starts",
                 "spectators_alone",
+                "start_probe",
                 "version"
             ]
         );
+        assert_eq!(value["replay_version"], crate::sim::replay::REPLAY_VERSION);
         assert_eq!(value["rules_parts"]["v"], 2);
+        assert_eq!(value["game_modes"][0]["offline_rules_digest"], "local");
         assert_eq!(value["game_modes"][0]["rules_parts"], value["rules_parts"]);
         let map: Vec<_> = value["map"].as_object().unwrap().keys().cloned().collect();
         assert_eq!(
@@ -1236,7 +1441,7 @@ mod tests {
         let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["build_identity", "version"]);
-        assert_eq!(value["version"], agreement::version());
+        assert_eq!(value["version"], crate::app::network_build_version());
         assert_eq!(
             value["build_identity"],
             serde_json::to_value(build_identity()).unwrap()
@@ -1266,7 +1471,7 @@ mod tests {
     fn version_is_the_package_version_and_network_build() {
         let identity = build_identity();
         assert_eq!(
-            agreement::version(),
+            crate::app::network_build_version(),
             format!("{}:{}", identity.package_version, identity.network_build)
         );
     }

@@ -518,13 +518,13 @@ pub(super) fn apply_veteran_crate(
         return;
     }
     for id in ground_members_in_radius(&*substrate, center, radius) {
-        let Some(entity) = substrate.entities.get(id) else {
+        let Some((entity, status)) = substrate.entities.get_with_status(id) else {
             continue;
         };
         // `Object+0x74`: ObjectClass::Mark sets it on PUT and clears it on
         // REMOVE (`0x005F58F7`, `jumpjet_cruise` `0x0054D0FF..0x0054D12C`),
         // which is the cell-membership byte `lifecycle.cell_marked` owns.
-        if !entity.lifecycle.cell_marked() {
+        if !status.cell_marked() {
             continue;
         }
         if !interner
@@ -553,6 +553,15 @@ pub(super) fn apply_veteran_crate(
     }
 }
 
+/// `0x00482C61..0x00482C67`: Phobos replaces the stock `Health - Strength`
+/// packet with `Strength` when below Strength, else `Health + 1`, which the
+/// native receiver turns into the same signed difference. The port keeps the
+/// difference and floors it at −1 when no-scatter is on.
+fn heal_base_amount(current: i32, strength: i32, no_scatter: bool) -> i32 {
+    let amount = current.wrapping_sub(strength);
+    if no_scatter { amount.min(-1) } else { amount }
+}
+
 /// The HealBase arm's live Logic loop `0x00482C18..0x00482C9C`: each
 /// same-house Techno receives `Health - Type.Strength` through
 /// `ReceiveDamage(&amount, 0, C4Warhead=, NULL, 1, 1, NULL)`. Each receiver
@@ -567,6 +576,9 @@ pub(super) struct HealBaseWalk {
     index: usize,
     /// `[CombatDamage] C4Warhead=`.
     warhead: InternedId,
+    /// Phobos `[CrateRules] HealBaseNoScatter=` (default true): a receiver
+    /// at or above Strength takes −1 rather than 0.
+    no_scatter: bool,
 }
 
 impl HealBaseWalk {
@@ -576,6 +588,7 @@ impl HealBaseWalk {
         Self {
             index: 0,
             warhead: interner.intern(&rules.bridge_warheads.c4_name),
+            no_scatter: rules.phobos() && rules.crate_rules.heal_base_no_scatter.unwrap_or(true),
         }
     }
 
@@ -595,7 +608,7 @@ impl HealBaseWalk {
             self.index += 1;
             // Non-Techno Logic members have their own stores. The native loop
             // tests the collector's Techno bit, not the recipient's category.
-            let Some(entity) = entities.get(id) else {
+            let Some((entity, core)) = entities.get_with_core(id) else {
                 continue;
             };
             let collector = entities.get(collector)?;
@@ -605,7 +618,11 @@ impl HealBaseWalk {
             let Some(object_type) = interner.object_type(entity.type_ref(), rules) else {
                 continue;
             };
-            let amount = entity.health.current().wrapping_sub(object_type.strength);
+            let amount = heal_base_amount(
+                core.health().current(),
+                object_type.strength,
+                self.no_scatter,
+            );
             return Some(crate::sim::combat::EntityDamageEvent::direct_receiver(
                 id,
                 amount,
@@ -1202,7 +1219,9 @@ pub(super) enum UnitCrateOutcome {
 /// `HarvesterUnit=`. `[CrateRules] UnitCrateType=` overrides both.
 /// With no type yet, draw `RandomRanged(0, UnitTypes.Count - 1)` until a
 /// `CrateGoodie=` type passes: with Bases on, a `BaseUnit=` type is accepted
-/// for a human house or a pre-empted pickup; with Bases off, never.
+/// for a human house or a pre-empted pickup; with Bases off, never. Phobos'
+/// `CrateGoodie.RerollChance` rejects a drawn goodie with that probability
+/// (`0x4821BD`), before the base-unit gate.
 ///
 /// gamemd's retry at `0x00482166..0x004821E9` never terminates when no type
 /// passes all of those gates. This returns `None` without a draw instead
@@ -1285,7 +1304,14 @@ pub(super) fn choose_unit_crate_type<'r>(
         return None;
     }
     let count = i32::try_from(ids.len()).unwrap_or(i32::MAX);
-    loop {
+    // Phobos' `CellClass_GoodieCheck_CrateGoodie @ 0x4821BD` retries for as
+    // long as a candidate is rejected; with every goodie at a reroll chance of
+    // 1.0 gamemd never returns. Stop after this many draws (a rules-data-only
+    // divergence) so a pickup cannot hang the tick. The bound is high enough
+    // that a valid chance just below 1.0 (0.9999 needs about 10,000 draws on
+    // average) fails only in a vanishing tail, not in normal play.
+    const MAX_DRAWS: u32 = 100_000;
+    for _ in 0..MAX_DRAWS {
         let index = scenario_rng.next_range_i32_inclusive(0, count.wrapping_sub(1));
         let Some(candidate) = usize::try_from(index)
             .ok()
@@ -1294,10 +1320,20 @@ pub(super) fn choose_unit_crate_type<'r>(
         else {
             continue;
         };
+        // The Phobos reroll runs on every drawn `CrateGoodie=` type before the
+        // base-unit gate: `chance >= RandomDouble()` rejects the type and the
+        // caller draws again.
+        if rules.phobos() && candidate.crate_goodie {
+            let chance = f64::from_bits(candidate.crate_goodie_reroll_chance.bits());
+            if chance > 0.0 && chance >= scenario_rng.random_double() {
+                continue;
+            }
+        }
         if eligible(candidate) {
             return Some(candidate);
         }
     }
+    None
 }
 
 /// The Unit arm's construction and placement `0x004821FA..0x00482461`:
@@ -1406,6 +1442,19 @@ pub(super) fn place_unit_crate(
 #[cfg(all(test, tests_sim_c_g))]
 mod extra_upgrade_tests {
     use super::*;
+
+    /// Phobos `HealBaseNoScatter` at `0x00482C61`: a receiver at or above
+    /// Strength takes −1, so the signed heal packet cannot be 0 and the
+    /// stock 0-damage SCATTER tail does not run; `false` keeps the stock 0.
+    #[test]
+    fn heal_base_no_scatter_floors_a_full_receiver_at_minus_one() {
+        assert_eq!(heal_base_amount(100, 100, true), -1);
+        assert_eq!(heal_base_amount(100, 100, false), 0);
+        assert_eq!(heal_base_amount(80, 100, true), -20);
+        assert_eq!(heal_base_amount(80, 100, false), -20);
+        assert_eq!(heal_base_amount(120, 100, true), -1);
+        assert_eq!(heal_base_amount(120, 100, false), 20);
+    }
 
     /// Range and rate-of-fire crates scale from identity; Healing heals 2%
     /// of Strength a crate, at least 1.

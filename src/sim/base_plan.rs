@@ -211,12 +211,10 @@ impl BasePlanState {
         selected
     }
 
-    /// A `PowersUpBuilding=` product is consumed onto its host before
-    /// `BuildingClass::Unlimbo`, so `fill_successful_building` has no caller
-    /// for its node. Latch it here: the original game's per-tick Recalc
-    /// derives the installed state again, while VERA's one-shot plan needs
-    /// the filled latch to keep expanding.
-    pub fn mark_filled(&mut self, index: usize) {
+    /// Phobos `[AI] AIForbidConYard=`: the KickOutUnit gate marks the node
+    /// placed without a building (`pBaseNode->Placed = true; Attempts = 0`,
+    /// `0x4451F8`).
+    pub fn mark_placed(&mut self, index: usize) {
         if let Some(node) = self.nodes.get_mut(index) {
             node.filled = true;
             node.retry_count = 0;
@@ -373,10 +371,10 @@ mod tests {
     fn mark_filled_latches_a_consumed_upgrade_node() {
         let mut plan = BasePlanState::default();
         plan.set_nodes_for_test(vec![node(7, 10, 4, false, 3)]);
-        plan.mark_filled(0);
+        plan.mark_placed(0);
         assert!(plan.nodes()[0].filled);
         assert_eq!(plan.nodes()[0].retry_count, 0);
-        plan.mark_filled(9);
+        plan.mark_placed(9);
         assert_eq!(plan.nodes().len(), 1, "an out-of-range index does nothing");
     }
 

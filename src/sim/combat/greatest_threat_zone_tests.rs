@@ -57,7 +57,7 @@ fn hunt_takes_ship(rules: &RuleSet, hunter: &str, ship_x: u16) -> bool {
         &sim.fog,
         &sim.house_alliances,
         &sim.active_wave_links,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &sim.houses,
         sim.map.zone_grid.as_ref(),
         sim.map.path_grid.as_deref(),
@@ -108,7 +108,7 @@ fn attack_takes_ship(rules: &RuleSet, order: ThreatOrder) -> (Option<u64>, u64, 
         &sim.fog,
         &sim.house_alliances,
         &sim.active_wave_links,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &sim.houses,
         sim.map.zone_grid.as_ref(),
         sim.map.path_grid.as_deref(),
@@ -178,9 +178,8 @@ fn phobos_attack_greatest_prefers_the_damaged_equal_distance_target() {
         .strength;
     sim.substrate
         .entities
-        .get_mut(damaged)
+        .health_mut_for_test(damaged)
         .unwrap()
-        .health
         .set_for_test(strength / 2);
     let target = greatest_threat_represented(
         sim.playfield_bounds(),
@@ -195,7 +194,7 @@ fn phobos_attack_greatest_prefers_the_damaged_equal_distance_target() {
         &sim.fog,
         &sim.house_alliances,
         &sim.active_wave_links,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &sim.houses,
         sim.map.zone_grid.as_ref(),
         sim.map.path_grid.as_deref(),
@@ -257,9 +256,8 @@ fn phobos_attack_greatest_keeps_a_fractional_threat_difference() {
     for (id, health) in [(lower, strength / 2 + 1), (higher, strength / 2)] {
         sim.substrate
             .entities
-            .get_mut(id)
+            .health_mut_for_test(id)
             .unwrap()
-            .health
             .set_for_test(health);
     }
     let target = greatest_threat_represented(
@@ -275,7 +273,7 @@ fn phobos_attack_greatest_keeps_a_fractional_threat_difference() {
         &sim.fog,
         &sim.house_alliances,
         &sim.active_wave_links,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &sim.houses,
         sim.map.zone_grid.as_ref(),
         sim.map.path_grid.as_deref(),
@@ -337,7 +335,7 @@ fn phobos_inrange_without_a_weapon_refuses_the_cross_zone_ship() {
         &sim.fog,
         &sim.house_alliances,
         &sim.active_wave_links,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &sim.houses,
         sim.map.zone_grid.as_ref(),
         sim.map.path_grid.as_deref(),
@@ -401,7 +399,7 @@ fn phobos_attack_type_list_filters_candidates() {
         &sim.fog,
         &sim.house_alliances,
         &sim.active_wave_links,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &sim.houses,
         sim.map.zone_grid.as_ref(),
         sim.map.path_grid.as_deref(),
@@ -453,9 +451,8 @@ fn phobos_attack_house_threat_follows_the_current_target_owner() {
         .expect("infantry targeting the leader");
     sim.substrate
         .entities
-        .get_mut(threat)
+        .attack_target_mut_for_test(threat)
         .unwrap()
-        .attack_target
         .set_for_test(Some(crate::sim::combat::TargetKind::Entity(hunter)));
     let target = greatest_threat_represented(
         sim.playfield_bounds(),
@@ -470,7 +467,7 @@ fn phobos_attack_house_threat_follows_the_current_target_owner() {
         &sim.fog,
         &sim.house_alliances,
         &sim.active_wave_links,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &sim.houses,
         sim.map.zone_grid.as_ref(),
         sim.map.path_grid.as_deref(),
@@ -538,7 +535,7 @@ fn phobos_attack_target_types_select_their_own_class() {
             &sim.fog,
             &sim.house_alliances,
             &sim.active_wave_links,
-            &sim.team_script_vm,
+            &*sim.team_script_vm,
             &sim.houses,
             sim.map.zone_grid.as_ref(),
             sim.map.path_grid.as_deref(),
@@ -622,7 +619,7 @@ fn phobos_attack_naval_targeting_skips_a_cloaked_submarine() {
                 &sim.fog,
                 &sim.house_alliances,
                 &sim.active_wave_links,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.zone_grid.as_ref(),
                 sim.map.path_grid.as_deref(),
@@ -661,4 +658,77 @@ fn phobos_attack_naval_targeting_skips_a_cloaked_submarine() {
         all.is_some(),
         "Naval_All sees the cloaked submarine through the sensor"
     );
+}
+
+/// `AreaThreats` asks the leader's `GetGuardRange(1)`: on Area Guard the
+/// `AreaGuardRange=` override is doubled before it measures the candidate.
+/// The Rhino has no `GuardRange=` here, so without the override its doubled
+/// weapon range (5.75 cells, 11.5 after the doubling, 2944 leptons) stops
+/// short of a Destroyer at 12 cells (3072 leptons); `AreaGuardRange=8` doubles
+/// to 16 cells and clears it by four, so the assertion does not sit on the
+/// boundary the doubled value lands on.
+#[test]
+fn phobos_area_threats_uses_area_guard_range() {
+    use crate::sim::mission::MissionId;
+
+    let Some(phobos) =
+        phobos_rules_with_patch("[HTNK]\nTargetZoneScanType=any\nAreaGuardRange=8\n")
+    else {
+        return;
+    };
+    let rules = &phobos.rules;
+    let mut sim = crate::sim::arena_fixture::rival_arena_with_size(rules, 1, 48);
+    crate::sim::arena_fixture::flood(
+        &mut sim,
+        rules,
+        48,
+        (0..48).flat_map(|y| (24..48).map(move |x| (x, y))),
+    );
+    intern_rule_type_ids(&mut sim.interner, rules);
+    sim.resolve_type_handles(rules);
+    let hunter = sim
+        .spawn_object("HTNK", "Russians", 20, 24, 64, rules)
+        .expect("tank on land");
+    sim.substrate
+        .entities
+        .mission_mut_for_test(hunter)
+        .expect("hunter")
+        .set_current_for_test(MissionId::from_known(MissionType::AreaGuard), 0);
+    let candidate = sim
+        .spawn_object("DEST", "Americans", 32, 24, 64, rules)
+        .expect("destroyer on water");
+    let picked = greatest_threat_represented(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        &mut sim.substrate,
+        &sim.bombs,
+        &sim.interner,
+        &sim.type_tech_levels,
+        &sim.terrain_objects,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &sim.fog,
+        &sim.house_alliances,
+        &sim.active_wave_links,
+        &*sim.team_script_vm,
+        &sim.houses,
+        sim.map.zone_grid.as_ref(),
+        sim.map.path_grid.as_deref(),
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        &sim.power_states,
+        rules,
+        None,
+        hunter,
+        ScanMission::PhobosAttack {
+            target: Some(PhobosTargetType::AreaThreats),
+            list: None,
+            only_target_house_enemy: None,
+            order: ThreatOrder::Nearest,
+            agent_mode: false,
+        },
+        None,
+    )
+    .and_then(crate::sim::combat::TargetKind::object_id);
+    assert_eq!(picked, Some(candidate));
 }

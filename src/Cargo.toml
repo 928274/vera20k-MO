@@ -1,6 +1,6 @@
 [package]
 name = "vera20k-core"
-version = "0.4.8"
+version = "0.5.0"
 edition = "2024"
 license.workspace = true
 description = "VERA20k's GPU-free engine facade and standalone binaries, re-exporting its layered crates"
@@ -25,6 +25,11 @@ path = "bin/parity-digest.rs"
 [[bin]]
 name = "sim-bench"
 path = "bin/sim-bench.rs"
+
+# Read-only replay inspection, with no sampling in the game client.
+[[bin]]
+name = "movement-trace"
+path = "bin/movement-trace.rs"
 
 # Headless skirmish control over JSON Lines (play_cli/README.md).
 [[bin]]

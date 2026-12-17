@@ -84,9 +84,13 @@ fn escape_counter_matches_native_cell_list_and_raw_owner_gates() {
         mover.set_owner_for_test(ours);
         mover.set_type_ref_for_test(sim.intern("MOVER"));
         mover.set_category_for_test(EntityCategory::Infantry);
-        mover.set_in_playfield(true);
         mover.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Walk));
         sim.substrate.entities.insert(mover);
+        sim.substrate
+            .entities
+            .status_mut_for_test(90)
+            .unwrap()
+            .set_in_playfield_for_test(true);
         sim.substrate
             .mission_assign_exact(90, crate::sim::mission::MissionId::from_raw(5), 0)
             .unwrap();
@@ -109,7 +113,8 @@ fn escape_counter_matches_native_cell_list_and_raw_owner_gates() {
             let moving = input["occupant"] == "moving";
             if infantry {
                 let mut locomotor = LocomotorState::for_test_kind(LocomotorKind::Walk);
-                let LocomotorRuntimePayload::Walk(walk) = locomotor.runtime_payload_mut() else {
+                let LocomotorRuntimePayload::Walk(walk) = locomotor.runtime_payload_mut_for_test()
+                else {
                     unreachable!()
                 };
                 walk.set_moving_for_test(moving);
@@ -147,7 +152,7 @@ fn escape_counter_matches_native_cell_list_and_raw_owner_gates() {
         if input["raw_owner"] == 1 {
             sim.substrate
                 .raw_cell_occupation
-                .mark_ground_infantry(11, 10, bits, enemy);
+                .mark_ground_infantry_for_test(11, 10, bits, enemy);
         } else {
             sim.substrate.raw_cell_occupation.mark_ground(11, 10, bits);
         }
@@ -177,7 +182,7 @@ fn escape_counter_matches_native_cell_list_and_raw_owner_gates() {
                     &sim.debug_tools,
                     &sim.fog,
                     &sim.house_alliances,
-                    &sim.team_script_vm,
+                    &*sim.team_script_vm,
                     &sim.houses,
                     sim.map.resolved_terrain.as_ref(),
                     sim.map.overlay_grid.as_ref(),
@@ -246,10 +251,14 @@ fn target_shortcut_scene(
     mover.set_owner_for_test(ours);
     mover.set_type_ref_for_test(sim.intern("MOVER"));
     mover.set_category_for_test(EntityCategory::Infantry);
-    mover.set_in_playfield(true);
     mover.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Walk));
     mover.navigation.set_nav_com_for_test(Some(nav_com));
     sim.substrate.entities.insert(mover);
+    sim.substrate
+        .entities
+        .status_mut_for_test(90)
+        .unwrap()
+        .set_in_playfield_for_test(true);
     sim.substrate
         .mission_assign_exact(90, crate::sim::mission::MissionId::from_raw(mission), 0)
         .unwrap();
@@ -277,8 +286,18 @@ fn a_tethered_enter_mover_may_take_its_warped_out_navcom() {
     depot.set_owner_for_test(ours);
     depot.set_type_ref_for_test(sim.intern("DEPOT"));
     depot.set_category_for_test(EntityCategory::Structure);
-    depot.set_temporal_for_test(crate::sim::temporal::TemporalState::warped_by_for_test(92));
     sim.substrate.entities.insert(depot);
+    {
+        let (depot, status) = sim
+            .substrate
+            .entities
+            .get_mut_with_status_for_test(91)
+            .unwrap();
+        depot.set_temporal_for_test(
+            status,
+            crate::sim::temporal::TemporalState::warped_by_for_test(92),
+        );
+    }
     sim.substrate.occupancy.add(
         11,
         10,
@@ -300,7 +319,7 @@ fn a_tethered_enter_mover_may_take_its_warped_out_navcom() {
             &sim.debug_tools,
             &sim.fog,
             &sim.house_alliances,
-            &sim.team_script_vm,
+            &*sim.team_script_vm,
             &sim.houses,
             sim.map.resolved_terrain.as_ref(),
             sim.map.overlay_grid.as_ref(),
@@ -349,7 +368,7 @@ fn an_engineer_patrolling_to_a_tree_cell_is_not_refused_by_the_tree() {
             &sim.debug_tools,
             &sim.fog,
             &sim.house_alliances,
-            &sim.team_script_vm,
+            &*sim.team_script_vm,
             &sim.houses,
             sim.map.resolved_terrain.as_ref(),
             sim.map.overlay_grid.as_ref(),

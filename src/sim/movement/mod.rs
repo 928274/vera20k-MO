@@ -65,6 +65,8 @@ pub mod foot_path;
 pub(crate) use foot_path::foot_can_reach_navigation_cell;
 #[cfg(all(test, tests_sim_movement))]
 mod foot_path_window_tests;
+#[cfg(all(test, tests_sim_movement))]
+mod navcom_threat_tests;
 pub(crate) use drive_locomotion::drive_do_turn;
 #[cfg(test)] // shared by test groups
 pub(crate) mod approach_oracle_seam;
@@ -73,24 +75,27 @@ pub(crate) use foot_path::Code2Chain;
 pub use foot_path::FindPathResult;
 #[cfg(test)]
 pub(crate) use foot_path::FootPathOutcome;
-pub(crate) use foot_path::coord_cell;
-pub(crate) use track_fresh::{BlockingObject, ProcessMovementArgs};
+pub use foot_path::coord_cell;
+pub(crate) use track_fresh::{ProcessMovementArgs};
+pub use track_fresh::BlockingObject;
 mod foot_range_stop;
 mod foot_speed;
 pub mod ground_pose;
 pub mod infantry_action;
-pub mod infantry_entry;
+pub use vera20k_sim_world::sim::movement::infantry_entry;
 mod infantry_jumpjet_destination;
 mod infantry_scatter;
 pub(crate) mod locomotor_owner;
-pub(crate) mod locomotor_ready;
+pub(crate) use vera20k_sim_world::sim::movement::locomotor_ready;
 mod locomotor_turn;
 pub(crate) use locomotor_turn::locomotor_do_turn;
+#[cfg(any(test, feature = "test-support"))]
+pub use locomotor_turn::locomotor_do_turn_for_test;
 mod mech;
 pub(crate) use mech::MechHead;
 pub mod motion_query;
-pub(crate) mod movement_bridge;
-mod movement_commands;
+pub use vera20k_sim_world::sim::movement::movement_bridge;
+pub(crate) mod movement_commands;
 mod movement_path;
 mod movement_step;
 pub mod movement_tick;
@@ -111,9 +116,10 @@ mod per_cell;
 pub use per_cell::PerCellReason;
 pub(crate) mod ready_producer;
 mod scatter;
-#[cfg(test)]
-pub(crate) use infantry_scatter::answered_process;
-pub(crate) use scatter::{DamageRetaliation, ScatterFlags};
+#[cfg(any(test, feature = "test-support"))]
+pub use infantry_scatter::answered_process;
+pub(crate) use scatter::{DamageRetaliation};
+pub use scatter::ScatterFlags;
 mod burrowing;
 #[cfg(all(test, tests_sim_movement))]
 mod burrowing_tests;
@@ -121,7 +127,7 @@ mod scatter_cell;
 pub mod slope_transition;
 mod track_continuation;
 mod track_fresh;
-mod track_fresh_dispatch;
+use vera20k_sim_world::sim::movement::track_fresh_dispatch;
 pub(crate) mod track_head;
 mod track_host;
 mod track_path;
@@ -133,7 +139,7 @@ pub(crate) use walk_path::FailedWalkStage;
 pub mod track_process;
 mod track_speed;
 pub(crate) mod track_turn;
-pub mod tunnel_movement;
+pub use vera20k_sim_world::sim::movement::tunnel_movement;
 mod tunnel_process;
 #[cfg(all(test, tests_sim_movement))]
 mod tunnel_tests;
@@ -147,15 +153,18 @@ mod walk_step;
 pub mod air_movement;
 pub mod bump_crush;
 pub mod drive_track;
-pub mod facing_class;
-pub mod fly_height;
-pub mod group_destination;
+pub use vera20k_sim_world::sim::movement::facing_class;
+pub use vera20k_sim_world::sim::movement::fly_height;
+pub use vera20k_sim_world::sim::movement::group_destination;
 pub mod hover;
 pub mod jumpjet_movement;
 pub mod locomotion;
-pub mod locomotor;
+pub use vera20k_sim_world::sim::movement::locomotor;
+#[cfg(all(test, tests_sim_motion))]
+#[path = "locomotor_tests.rs"]
+mod locomotor_tests;
 pub mod parachute_descent;
-pub mod rocket_movement;
+pub use vera20k_sim_world::sim::movement::rocket_movement;
 mod teleport_chrono;
 pub mod teleport_movement;
 pub mod tube_movement;
@@ -184,8 +193,8 @@ pub(crate) use foot_approach::owns_foot_approach;
 pub use foot_coordinate::foot_current_coordinate;
 pub use foot_coordinate::foot_navigation_coordinate;
 pub(crate) use foot_coordinate::foot_should_be_on_bridge;
-#[cfg(test)]
-pub(crate) use foot_path::estimate_zone_cost;
+#[cfg(any(test, feature = "test-support"))]
+pub use foot_path::estimate_zone_cost;
 pub(crate) use foot_path::estimate_zone_cost_in_query;
 #[cfg(test)]
 pub(crate) use foot_path::find_path_goal_for_answer;
@@ -196,7 +205,7 @@ pub(crate) use foot_path::foot_path_request_runs;
 pub use foot_path::foot_path_zone_precheck;
 pub(crate) use foot_path::foot_stop_driver;
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) use foot_speed::current_speed_for_test;
+pub use foot_speed::current_speed_for_test;
 pub(crate) use infantry_scatter::infantry_destination_inputs_available;
 pub(crate) use infantry_scatter::infantry_setter_receiver;
 pub(crate) use infantry_scatter::set_infantry_null_destination;
@@ -215,7 +224,7 @@ pub(crate) use teleport_chrono::chrono_place;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use teleport_chrono::chrono_update_position;
 pub(crate) use track_continuation::begin_track_end_continuation;
-pub(crate) use track_fresh::find_blocking_object;
+pub use track_fresh::find_blocking_object;
 pub(crate) use track_fresh::scatter_cell_contacts;
 pub(crate) use track_host::force_track;
 pub(crate) use track_host::track_process_prefix;
@@ -344,6 +353,8 @@ pub(crate) fn tick_movement_with_grid(
 
 #[cfg(all(test, tests_sim_movement))]
 mod balloon_hover_tests;
+#[cfg(any(test, feature = "test-support"))] // shared with the crates above
+pub mod bridge_layer_fixture;
 #[cfg(all(test, any(tests_sim_movement, tests_sim_h_o, tests_sim_combat_a_c)))]
 pub(crate) mod bridge_layer_oracle_tests;
 #[cfg(all(test, tests_sim_movement))]

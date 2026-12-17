@@ -116,6 +116,14 @@ impl Houses {
         self.states.get(name)
     }
 
+    /// Mobile objects on revealed ground need current sight under Fog of War
+    /// unless the viewer has a map-wide reveal. Gap generators can invalidate
+    /// the repeat-reveal check without ending that reveal. The caller still
+    /// checks the actual cell for shroud and hostile gaps.
+    pub fn requires_local_sight(&self, viewer: InternedId, fog_of_war: bool) -> bool {
+        fog_of_war && !self.get(&viewer).is_some_and(HouseState::map_is_clear)
+    }
+
     pub fn get_mut(&mut self, name: &InternedId) -> Option<&mut HouseState> {
         self.note_write();
         self.states.get_mut(name)
@@ -187,7 +195,7 @@ impl Houses {
     }
 
     /// Request the House+0x1FC tech-tree recheck for a registered house.
-    pub fn request_house_tech_tree_recheck(&mut self, owner: InternedId) {
+    pub(super) fn request_house_tech_tree_recheck(&mut self, owner: InternedId) {
         if let Some(house) = self.get_mut(&owner) {
             house.request_tech_recheck();
         }

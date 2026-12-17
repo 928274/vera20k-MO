@@ -72,12 +72,12 @@
 //!     house's economy.
 //! - `Forces`:
 //!   - the team block of `HouseClass::Update` (`0x004F8A00..0x004F8B08`,
-//!     `ai_team_creation::update_team_creation`): AI trigger evaluation
-//!     (`0x006F0AB0`) and team creation;
+//!     `ai_team_creation::update_team_creation` in `vera20k-sim-teams`): AI
+//!     trigger evaluation (`0x006F0AB0`) and team creation;
 //!   - `TeamClass::AI @ 0x006E9140` for the house's teams
-//!     (`team_script_vm::team_ai::team_ai`): recruiting, regrouping, the
-//!     under-strength retreat and the team script. The teams stay as they
-//!     are until the claim goes;
+//!     (`team_script_vm::team_ai::team_ai` in `vera20k-sim-teams`):
+//!     recruiting, regrouping, the under-strength retreat and the team
+//!     script. The teams stay as they are until the claim goes;
 //!   - the strategy tick's `All_To_Hunt @ 0x00501400`
 //!     (`house_strategy::sell_off_and_hunt`, `phobos_last_legs_actions`);
 //!   - the regroup after an MCV deploys (`move_ground_forces_to_base`, the
@@ -304,7 +304,7 @@ impl DomainClaims {
     }
 
     /// Releases every bit `source` holds; the seats stay seats.
-    pub fn release(&mut self, source: ModuleSource) {
+    pub(crate) fn release(&mut self, source: ModuleSource) {
         for claim in self
             .houses
             .values_mut()
@@ -376,7 +376,7 @@ pub fn module_claims(
 /// [`DomainClaims::write`]). A claim that newly covers `Production`
 /// turns the house AI's MCV Hunt into Guard
 /// ([`crate::sim::mcv_deploy::yield_base_hunts`]).
-pub fn write_claim(
+pub(crate) fn write_claim(
     occupancy: &OccupancyGrid,
     entities: &mut EntityStore,
     miners: &crate::sim::miner::MinerStore,
@@ -410,41 +410,44 @@ pub fn write_claim(
     status
 }
 
-/// The mod module claims `bits` of house `name`, as its `ControlDomains`
-/// write does.
 #[cfg(any(test, feature = "test-support"))]
-pub fn claim_for_test(
-    occupancy: &OccupancyGrid,
-    entities: &mut EntityStore,
-    miners: &crate::sim::miner::MinerStore,
-    interner: &StringInterner,
-    houses: &mut Houses,
-    terrain: Option<&ResolvedTerrainGrid>,
-    ext_modules: &mut crate::sim::ext_modules::ExtModules,
-    binary_frame: u32,
-    name: &str,
-    bits: u8,
-    rules: &RuleSet,
-) -> Status {
-    let owner = interner.get(name).expect("house");
-    let index = houses.index_of(owner).expect("house index") as u32;
-    let status = write_claim(
-        occupancy,
-        entities,
-        miners,
-        interner,
-        houses,
-        terrain,
-        ext_modules,
-        binary_frame,
-        owner,
-        index,
-        ModuleSource::Mod,
-        bits,
-        rules,
-    );
-    sync_module_seats(houses, &ext_modules.claims);
-    status
+impl Simulation {
+    /// The mod module claims `bits` of house `name`, as its `ControlDomains`
+    /// write does.
+    pub fn claim_for_test(&mut self, name: &str, bits: u8, rules: &RuleSet) -> Status {
+        let owner = self.interner.get(name).expect("house");
+        let index = self.houses.index_of(owner).expect("house index") as u32;
+        let status = write_claim(
+            &self.substrate.occupancy,
+            &mut self.substrate.entities,
+            &self.substrate.miners,
+            &self.interner,
+            &mut self.houses,
+            self.map.resolved_terrain.as_ref(),
+            &mut self.ext_modules,
+            self.session.binary_frame(),
+            owner,
+            index,
+            ModuleSource::Mod,
+            bits,
+            rules,
+        );
+        sync_module_seats(&mut self.houses, &self.ext_modules.claims);
+        status
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Simulation {
+    /// [`seat_mod_ai_houses`] for the houses named in `houses`.
+    pub fn seat_mod_ai_houses_for_test(&mut self, houses: &[String]) {
+        seat_mod_ai_houses(
+            &self.interner,
+            &mut self.houses,
+            &mut self.ext_modules,
+            houses,
+        );
+    }
 }
 
 /// "Mod AI" seats (module docs): each house named in `houses` starts
@@ -544,8 +547,41 @@ pub fn sync_module_seats(houses: &mut Houses, claims: &DomainClaims) -> Vec<Inte
 }
 
 impl Simulation {
+    /// A module's `ControlDomains` write: `source` claims `bits` of house
+    /// `owner`, the house at `index` (`write_claim`). A house that becomes
+    /// a seat takes its sight now; inside the object pass, whose sight walks
+    /// keep their viewers, the pass seats it at its end.
+    pub fn write_module_claim(
+        &mut self,
+        owner: InternedId,
+        index: u32,
+        source: ModuleSource,
+        bits: u8,
+        rules: &RuleSet,
+    ) -> Status {
+        let status = write_claim(
+            &self.substrate.occupancy,
+            &mut self.substrate.entities,
+            &self.substrate.miners,
+            &self.interner,
+            &self.houses,
+            self.map.resolved_terrain.as_ref(),
+            &mut self.ext_modules,
+            self.session.binary_frame(),
+            owner,
+            index,
+            source,
+            bits,
+            rules,
+        );
+        if !self.reveal_viewers.in_pass() {
+            self.settle_module_seats(rules);
+        }
+        status
+    }
+
     /// [`settle_module_seats`] on the world's owners.
-    pub fn settle_module_seats(&mut self, rules: &RuleSet) {
+    pub(crate) fn settle_module_seats(&mut self, rules: &RuleSet) {
         settle_module_seats(
             self.playfield_bounds(),
             self.playfield_size_height(),

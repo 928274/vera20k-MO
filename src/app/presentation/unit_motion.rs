@@ -268,30 +268,35 @@ impl Picture {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct UnitMotion {
+pub struct UnitMotion {
     presented: Picture,
+    /// Last presented anchors by stable id, rebuilt on `commit_presented` /
+    /// `clear` so `Layer::Input` pickers read plain coordinates without naming
+    /// `UnitMotion`.
+    painted_anchors: crate::app::types::PaintedAnchors,
     /// Object visitors share the match while constructing a candidate draw.
     /// Readers outside that draw only ever see the last published picture.
     drawing: RefCell<Picture>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct IntermediateKinds {
-    pub(crate) jumpjet: bool,
-    pub(crate) fly: bool,
-    pub(crate) infantry: bool,
-    pub(crate) ship: bool,
-    pub(crate) hover: bool,
-    pub(crate) shp_drive: bool,
+pub struct IntermediateKinds {
+    pub jumpjet: bool,
+    pub fly: bool,
+    pub infantry: bool,
+    pub ship: bool,
+    pub hover: bool,
+    pub shp_drive: bool,
 }
 
 impl UnitMotion {
     pub(crate) fn clear(&mut self) {
         self.presented.begin(0, None, 1.0);
+        self.painted_anchors.clear();
         self.drawing.get_mut().begin(0, None, 1.0);
     }
 
-    pub(crate) fn begin_draw(&mut self, frame: u32, fraction: Option<f32>, zoom: f32) {
+    pub fn begin_draw(&mut self, frame: u32, fraction: Option<f32>, zoom: f32) {
         self.drawing.get_mut().begin(frame, fraction, zoom);
     }
 
@@ -299,11 +304,20 @@ impl UnitMotion {
         self.drawing.borrow().fraction.is_some()
     }
 
-    pub(crate) fn commit_presented(&mut self) {
+    pub fn commit_presented(&mut self) {
         std::mem::swap(&mut self.presented, self.drawing.get_mut());
+        self.painted_anchors.clear();
+        self.painted_anchors.reserve(self.presented.units.len());
+        for (&id, &row) in &self.presented.units {
+            let mut anchor = self.presented.transform(row).anchor;
+            if row.locomotor == LocomotorKind::Fly {
+                anchor[1] = self.presented.fly_body_y(row);
+            }
+            self.painted_anchors.insert(id, anchor);
+        }
     }
 
-    pub(crate) fn needs_redraw(&self, frame: u32, fraction: Option<f32>) -> bool {
+    pub fn needs_redraw(&self, frame: u32, fraction: Option<f32>) -> bool {
         let fraction = fraction
             .filter(|f| f.is_finite())
             .unwrap_or(1.0)
@@ -318,7 +332,7 @@ impl UnitMotion {
 
     /// Visible units with distinct endpoints on the last intermediate
     /// present, including independent voxel hull and turret turns.
-    pub(crate) fn intermediate_units(&self) -> usize {
+    pub fn intermediate_units(&self) -> usize {
         if self.presented.fraction.is_some_and(|f| f > 0.0 && f < 1.0) {
             self.presented.moving
         } else {
@@ -329,7 +343,7 @@ impl UnitMotion {
     /// For the spawn benchmark. Translation witnesses require a displayed
     /// anchor distinct from both endpoints: a 1 px step at native zoom
     /// often leaves no in-between pixel.
-    pub(crate) fn intermediate_kinds(&self) -> IntermediateKinds {
+    pub fn intermediate_kinds(&self) -> IntermediateKinds {
         let mut kinds = IntermediateKinds::default();
         if self.intermediate_units() != 0 {
             for row in self.presented.units.values() {
@@ -572,12 +586,11 @@ impl UnitMotion {
     }
 
     pub(crate) fn painted_anchor(&self, id: u64) -> Option<[f32; 2]> {
-        let row = *self.presented.units.get(&id)?;
-        let mut anchor = self.presented.transform(row).anchor;
-        if row.locomotor == LocomotorKind::Fly {
-            anchor[1] = self.presented.fly_body_y(row);
-        }
-        Some(anchor)
+        self.painted_anchors.get(&id).copied()
+    }
+
+    pub fn painted_anchors(&self) -> &crate::app::types::PaintedAnchors {
+        &self.painted_anchors
     }
 }
 
@@ -587,6 +600,63 @@ mod tests {
     use crate::sim::game_entity::GameEntity;
     use crate::sim::movement::locomotor::LocomotorState;
 
+    fn placed_status() -> crate::sim::entity_store::HotStatus {
+        let mut status = crate::sim::entity_store::HotStatus::default();
+        status
+            .lifecycle_mut_for_test()
+            .set_object_alive_for_test(true);
+        status.lifecycle_mut_for_test().set_in_limbo_for_test(false);
+        status
+    }
+
+    fn record_of(entity: &GameEntity) -> ObjectRecord {
+        record_of_with_body_facing(entity, crate::sim::movement::FacingClass::default())
+    }
+
+    fn record_of_with_body_facing(
+        entity: &GameEntity,
+        body_facing: crate::sim::movement::FacingClass,
+    ) -> ObjectRecord {
+        ObjectRecord::of_test_in_with_hot(
+            entity,
+            body_facing,
+            placed_status(),
+            None,
+            crate::rules::ruleset::RuleSet::empty_for_test(),
+        )
+    }
+
+    fn record_of_with_stage_and_body_facing(
+        entity: &GameEntity,
+        stage_value: i32,
+        body_facing: crate::sim::movement::FacingClass,
+    ) -> ObjectRecord {
+        let mut sim = crate::sim::world::Simulation::new();
+        *sim.interner_mut_for_test() = crate::sim::intern::test_interner();
+        let needed = entity.type_ref().index().max(entity.owner().index()) as usize + 1;
+        let interner = sim.interner_mut_for_test();
+        while interner.len() < needed {
+            let filler = interner.len();
+            interner.intern(&format!("TEST-FILLER-{filler}"));
+        }
+        sim.entities_mut_for_test().insert(entity.clone());
+        *sim.entities_mut_for_test()
+            .body_facing_mut_for_test(entity.stable_id())
+            .unwrap() = body_facing;
+        *sim.entities_mut_for_test()
+            .status_mut_for_test(entity.stable_id())
+            .unwrap() = placed_status();
+        sim.entities_mut_for_test()
+            .set_native_stage_value_for_test(entity.stable_id(), stage_value);
+        crate::app::presentation::frame::PresentationFrame::of_test(
+            &sim,
+            crate::rules::ruleset::RuleSet::empty_for_test(),
+        )
+        .object(entity.stable_id())
+        .cloned()
+        .expect("the inserted entity has a record")
+    }
+
     fn placed_unit(
         name: &str,
         category: EntityCategory,
@@ -595,8 +665,6 @@ mod tests {
     ) -> GameEntity {
         let mut vehicle =
             GameEntity::test_default_of_category(7, name, "Americans", 10, 10, category);
-        vehicle.lifecycle.set_object_alive_for_test(true);
-        vehicle.lifecycle.set_in_limbo_for_test(false);
         vehicle.locomotor = Some(LocomotorState::for_test_kind(kind));
         vehicle.position.put_location(DriveCoord::cell(10, 10, z));
         vehicle
@@ -606,7 +674,7 @@ mod tests {
     fn climbing_fly_uses_one_body_row_and_the_same_ground_point() {
         let mut jet = placed_unit("ORCA", EntityCategory::Aircraft, LocomotorKind::Fly, 128);
         let mut motion = UnitMotion::default();
-        let lower = ObjectRecord::of_test(&jet);
+        let lower = record_of(&jet);
         let level = AirPose {
             body_offset_y: 4.,
             ground_y: 200.,
@@ -620,7 +688,7 @@ mod tests {
         assert_eq!(motion.painted_anchor(jet.stable_id()), Some([x, y + 4.]));
 
         jet.position.put_location(DriveCoord::cell(10, 10, 256));
-        let upper = ObjectRecord::of_test(&jet);
+        let upper = record_of(&jet);
         let climb = AirPose {
             body_offset_y: 6.,
             tilt: [0.5, -1.],
@@ -663,7 +731,7 @@ mod tests {
         let mut motion = UnitMotion::default();
         let air = AirPose::default();
         let id = heli.stable_id();
-        let top = ObjectRecord::of_test(&heli);
+        let top = record_of(&heli);
         motion.begin_draw(6, Some(1.), 1.);
         motion.drawn(id, motion.sample(&top, EntityDrawBand::Air, air).unwrap());
         motion.commit_presented();
@@ -671,7 +739,7 @@ mod tests {
         let mut descending = DriveCoord::cell(10, 10, 216);
         descending.x += 8;
         heli.position.put_location(descending);
-        let low = ObjectRecord::of_test(&heli);
+        let low = record_of(&heli);
         motion.begin_draw(7, Some(0.5), 1.);
         let halfway = motion.sample(&low, EntityDrawBand::Air, air).unwrap();
         assert_eq!(motion.depth_height(halfway, 216), 224);
@@ -690,7 +758,7 @@ mod tests {
         // Jumpjet In_Which_Layer (0x0054B8D0) returns Ground below two
         // levels while this helicopter is still descending.
         heli.position.put_location(DriveCoord::cell(10, 10, 200));
-        let landing = ObjectRecord::of_test(&heli);
+        let landing = record_of(&heli);
         motion.begin_draw(8, Some(0.25), 1.);
         let ground = motion
             .sample(&landing, EntityDrawBand::Ground, air)
@@ -712,7 +780,7 @@ mod tests {
         let band = EntityDrawBand::Ground;
         let air = AirPose::default();
         let mut motion = UnitMotion::default();
-        let old = ObjectRecord::of_test(&gi);
+        let old = record_of(&gi);
         motion.begin_draw(2, Some(1.), 1.);
         motion.drawn(id, motion.sample(&old, band, air).unwrap());
         motion.commit_presented();
@@ -720,8 +788,9 @@ mod tests {
         let mut to = old.hud.location;
         to.x += 128;
         gi.position.put_location(to);
-        gi.body_facing.snap(0x4000, 3);
-        let next = ObjectRecord::of_test_with_stage_value(&gi, 2);
+        let mut body_facing = crate::sim::movement::FacingClass::default();
+        body_facing.snap(0x4000, 3);
+        let next = record_of_with_stage_and_body_facing(&gi, 2, body_facing);
         motion.begin_draw(3, Some(0.5), 1.);
         let sample = motion.sample(&next, band, air).unwrap();
         let pose = motion.pose(sample, next.pose);
@@ -736,7 +805,7 @@ mod tests {
         to.x += 32;
         gi.position.put_location(to);
         gi.mission_leaf.set_infantry_doing_verified(4).unwrap(); // FireUp
-        let shooting = ObjectRecord::of_test(&gi);
+        let shooting = record_of_with_body_facing(&gi, body_facing);
         motion.begin_draw(4, Some(0.), 1.);
         let sample = motion.sample(&shooting, band, air).unwrap();
         assert_eq!(motion.pose(sample, shooting.pose), shooting.pose);
@@ -755,7 +824,7 @@ mod tests {
         let air = AirPose::default();
         let mut motion = UnitMotion::default();
         let id = trooper.stable_id();
-        let old = ObjectRecord::of_test(&trooper);
+        let old = record_of(&trooper);
         motion.begin_draw(9, Some(1.), 1.);
         motion.drawn(id, motion.sample(&old, band, air).unwrap());
         motion.commit_presented();
@@ -763,7 +832,7 @@ mod tests {
         let mut step = old.hud.location;
         step.x += 9;
         trooper.position.put_location(step);
-        let new = ObjectRecord::of_test(&trooper);
+        let new = record_of(&trooper);
         assert_eq!(
             new.pose.screen,
             [old.pose.screen[0] + 1., old.pose.screen[1]]
@@ -827,7 +896,7 @@ mod tests {
         let band = EntityDrawBand::Ground;
         let air = AirPose::default();
         let mut motion = UnitMotion::default();
-        let mut parked = ObjectRecord::of_test(&tank);
+        let mut parked = record_of(&tank);
         parked.pose.slope = Some(SlopeRenderPhase::Stable(0));
         motion.begin_draw(3, Some(1.), 1.);
         motion.drawn(id, motion.sample(&parked, band, air).unwrap());
@@ -860,13 +929,12 @@ mod tests {
     #[test]
     fn repeated_draws_move_the_body_and_its_attachments_together_only_on_present() {
         let mut tank = GameEntity::test_default(8, "MTNK", "Americans", 10, 10);
-        tank.lifecycle.set_object_alive_for_test(true);
-        tank.lifecycle.set_in_limbo_for_test(false);
         tank.position.put_location(DriveCoord::cell(10, 10, 0));
         tank.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Drive));
-        tank.body_facing.snap(0xf000, 0);
+        let mut body_facing = crate::sim::movement::FacingClass::default();
+        body_facing.snap(0xf000, 0);
         let motion = &mut UnitMotion::default();
-        let old = ObjectRecord::of_test(&tank);
+        let old = record_of_with_body_facing(&tank, body_facing);
         let id = tank.stable_id();
         motion.begin_draw(10, Some(1.0), 1.0);
         motion.drawn(
@@ -880,8 +948,8 @@ mod tests {
         let mut to = old.hud.location;
         to.x += 256;
         tank.position.put_location(to);
-        tank.body_facing.snap(0x1000, 1);
-        let new = ObjectRecord::of_test(&tank);
+        body_facing.snap(0x1000, 1);
+        let new = record_of_with_body_facing(&tank, body_facing);
         motion.begin_draw(11, Some(0.5), 1.0);
         let half = motion
             .sample(&new, EntityDrawBand::Ground, AirPose::default())
