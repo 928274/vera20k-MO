@@ -25,7 +25,7 @@ use crate::map::entities::EntityCategory;
 use crate::map::lighting;
 use crate::map::terrain::{TILE_HEIGHT, TILE_WIDTH};
 use crate::render::batch::SpriteInstance;
-use crate::render::draw_state::{DrawState, FX_SHADOW};
+use crate::render::draw_state::{DrawState, FX_CLOAK, FX_SHADOW};
 use crate::render::native_z::{
     SHP_DRAW_Z_ADJUST_PX, ZGradient, pack_voxel_z_gradient, pack_z_gradient,
 };
@@ -1488,6 +1488,7 @@ pub(crate) fn unit_visitor<'a>(
                             no_shadow,
                             slope_state,
                             band,
+                            drawer.disable_shadow_cache,
                             [(
                                 entry,
                                 texture_source,
@@ -2605,6 +2606,15 @@ enum GroundUnitShadow {
 
 /// Prepare the body-masked ground-unit shadow for `entity` from its emitted
 /// `parts`, returning `None` when no ground shadow should draw.
+///
+/// ART `DisableShadowCache=` (+0xDBF, read at `0x0071598B`, tested at
+/// `0x00706C33`) keeps a TechnoType on `706BD0`'s uncached legacy stencil:
+/// the VXL bottom-face outline keyed at `LEGACY_SHADOW_FRAME`. The v0.5.0
+/// ground strategies instead retain the native `ShadowIndex` limb template
+/// (`render::unit_atlas::render_styled`), which for MO's `[CNTR]` (Centurion,
+/// art `DisableShadowCache=yes UseBuffer=yes`) is the crawler's round base
+/// section, so the unit's shadow draws as a circle. Keep those types on the
+/// legacy arm.
 fn prepare_ground_unit_shadow(
     vxl_pose_frame_cache: &std::cell::RefCell<VxlPoseFrameCache>,
     flushes: u32,
@@ -2616,10 +2626,14 @@ fn prepare_ground_unit_shadow(
     no_shadow: bool,
     slope: UnitRenderSlopeState,
     band: EntityDrawBand,
+    disable_shadow_cache: bool,
     parts: impl IntoIterator<Item = (UnitSpriteEntry, UnitTextureSource, [f32; 2])>,
 ) -> Option<GroundUnitShadow> {
     if !unit_shadow_admitted(entity, no_shadow, band) || has_lifted_unit_shadow(entity) {
         return None;
+    }
+    if disable_shadow_cache {
+        return Some(GroundUnitShadow::UnmaskedFallback);
     }
     let collected: Vec<_> = parts.into_iter().collect();
     let shadow_parts: Vec<_> = collected
@@ -2749,7 +2763,28 @@ fn techno_shadow_admitted(
     entity: &crate::app::presentation::frame::ObjectRecord,
     no_shadow: bool,
 ) -> bool {
-    !no_shadow && entity.cloak.as_ref().is_none_or(|cloak| cloak.state() == 0)
+    if no_shadow {
+        return false;
+    }
+    // Native 706BD0 refuses the shadow once raw +220 (CloakState) leaves 0.
+    // Retail's nine-stage cloak leaves state 0 with the body, so that gate is
+    // kept verbatim there.
+    if entity.seen.observer.cloaking_stages > 1 {
+        return entity.cloak.as_ref().is_none_or(|cloak| cloak.state() == 0);
+    }
+    // MO's Ares cloak reads `[General] CloakingStages=1` and a type's
+    // `CloakingSpeed`: `StartCloaking` then holds the body opaque for many
+    // frames while `visual_character` still answers 0, and a fully cloaked
+    // unit the owner sees answers 3 (50% ghost). Suppressing at the state
+    // change made the shadow vanish long before the body faded. Admit it for
+    // every screen character the body still draws (cloak_selector returns
+    // None past 4), and let `emit_shadow_stencil` fade its alpha with the
+    // body's translucency.
+    shadow_admitted_for_character(entity.seen.visual_character)
+}
+
+fn shadow_admitted_for_character(visual_character: u8) -> bool {
+    visual_character <= 4
 }
 
 /// A native ground stencil is the grounded entry a Track/Wheel type keys
@@ -2818,6 +2853,14 @@ fn emit_unit_shadow_sprite(
     if !unit_shadow_admitted(entity, no_shadow, band) || has_lifted_unit_shadow(entity) {
         return;
     }
+    // `DisableShadowCache=` (+0xDBF, 0x00706C33) never enters 706BD0's
+    // retained native ShadowIndex template. Whichever strategy the caller
+    // prepared, draw the legacy VXL bottom-face stencil uncached.
+    let shadow = if drawer.disable_shadow_cache {
+        GroundUnitShadow::UnmaskedFallback
+    } else {
+        shadow
+    };
     let key = UnitSpriteKey {
         type_id: type_id.into(),
         turret_index: 0,
@@ -2928,6 +2971,14 @@ fn emit_shadow_stencil(
 ) {
     let mut shadow_state: DrawState = draw_state;
     shadow_state.fx_flags |= FX_SHADOW;
+    // MO's cloak transition keeps the shadow on screen; alpha-blend it out
+    // with the body's own cloak opacity instead of dropping it at the first
+    // CloakState change. The FX_SHADOW blitter reads only SpriteInstance.alpha.
+    let alpha = if draw_state.fx_flags & FX_CLOAK != 0 {
+        draw_state.fx_params[0]
+    } else {
+        1.0
+    };
     let zshape_origin = entry
         .native_draw_bounds
         .map_or([0.0, 0.0], |[_, y, _, h]| {
@@ -2940,7 +2991,7 @@ fn emit_shadow_stencil(
         uv_size: entry.uv_size,
         depth,
         tint: lighting::DEFAULT_TINT,
-        alpha: 1.0,
+        alpha,
         draw_state: shadow_state,
         z_adjust: voxel_adjust,
         z_gradient: voxel_shadow_z_gradient(uncached_bit_blit),
@@ -3762,6 +3813,7 @@ fn emit_turret_unit_sprites(
         no_shadow,
         slope_state,
         band,
+        drawer.disable_shadow_cache,
         body_entry_opt
             .into_iter()
             .map(|(entry, source)| (entry, source, [0.0, 0.0]))
@@ -4689,6 +4741,75 @@ mod tests {
     }
 
     #[test]
+    fn a_cloak_transition_keeps_the_shadow_and_fades_it_with_the_body() {
+        // 0 is the opaque window Ares' StartCloaking opens (CloakingSpeed),
+        // 2/3 are the body's 50% ghost, 5 is a body cloak_selector refuses.
+        assert!(shadow_admitted_for_character(0));
+        assert!(shadow_admitted_for_character(2));
+        assert!(shadow_admitted_for_character(3));
+        assert!(!shadow_admitted_for_character(5));
+
+        // The native 706BD0 gate stays for retail's nine stages; only MO's
+        // single-stage Ares cloak follows the body's screen character.
+        let mut entity = GameEntity::test_default(1, "GBION", "Americans", 10, 10);
+        entity.set_category_for_test(EntityCategory::Unit);
+        let mut cloak = crate::sim::cloak_disguise::CloakRuntime::new(0);
+        cloak.set_state_for_test(1);
+        entity.set_cloak_for_test(Some(Box::new(cloak)));
+        let mut record = ObjectRecord::of_test(&entity);
+        record.seen.observer.cloaking_stages = 9;
+        assert!(!techno_shadow_admitted(&record, false));
+        assert!(!techno_shadow_admitted(&record, true));
+        record.seen.observer.cloaking_stages = 1;
+        record.seen.visual_character = 0;
+        assert!(techno_shadow_admitted(&record, false));
+        assert!(!techno_shadow_admitted(&record, true));
+        record.seen.visual_character = 5;
+        assert!(!techno_shadow_admitted(&record, false));
+
+        let entry = UnitSpriteEntry {
+            uv_origin: [0.0; 2],
+            uv_size: [1.0; 2],
+            pixel_size: [24.0, 18.0],
+            offset_x: -12.0,
+            offset_y: -9.0,
+            native_draw_bounds: Some([-12, -9, 24, 18]),
+            page: 0,
+        };
+        let cloak = DrawState {
+            fx_flags: FX_CLOAK,
+            fx_params: [0.5, f32::from(crate::render::draw_state::TRANSLUCENCY_50), 0.0, 0.0],
+            ..Default::default()
+        };
+        let mut pieces = Vec::new();
+        emit_shadow_stencil(
+            entry,
+            UnitTextureSource::Stable(0),
+            [100.0, 200.0],
+            0.5,
+            -3.0,
+            cloak,
+            false,
+            &mut pieces,
+        );
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].instance.alpha, 0.5, "the shadow fades with the body");
+        assert_ne!(pieces[0].instance.draw_state.fx_flags & FX_SHADOW, 0);
+        let mut pieces = Vec::new();
+        emit_shadow_stencil(
+            entry,
+            UnitTextureSource::Stable(0),
+            [100.0, 200.0],
+            0.5,
+            -3.0,
+            DrawState::default(),
+            false,
+            &mut pieces,
+        );
+        assert_eq!(pieces[0].instance.alpha, 1.0, "an opaque body keeps its shadow");
+    }
+
+    #[test]
     fn draw_voxel_shadow_distinguishes_cached_misses_from_uncached_draws() {
         let key = UnitSpriteKey {
             type_id: "MTNK".into(),
@@ -4874,6 +4995,7 @@ mod tests {
                 false,
                 UnitRenderSlopeState::Stable(0),
                 EntityDrawBand::Ground,
+                false,
                 [(body_entry, UnitTextureSource::Stable(body_entry.page), [0.0, 0.0])],
             ),
             Some(GroundUnitShadow::Retained)
@@ -4892,6 +5014,7 @@ mod tests {
             false,
             UnitRenderSlopeState::Stable(2),
             EntityDrawBand::Ground,
+            false,
             [(body_entry, UnitTextureSource::Stable(body_entry.page), [0.0, 0.0])],
         ) else {
             panic!("expected PoseMasked shadow for sloped Drive unit");
@@ -4912,6 +5035,7 @@ mod tests {
             false,
             UnitRenderSlopeState::Stable(0),
             EntityDrawBand::Ground,
+            false,
             [(body_entry, UnitTextureSource::Stable(body_entry.page), [0.0, 0.0])],
         ) else {
             panic!("expected PoseMasked shadow for Ship unit");
@@ -4935,6 +5059,7 @@ mod tests {
                 false,
                 UnitRenderSlopeState::Stable(0),
                 EntityDrawBand::Ground,
+                false,
                 [(body_entry, UnitTextureSource::Stable(body_entry.page), [0.0, 0.0])],
             ),
             Some(GroundUnitShadow::PoseMasked(_))
@@ -4953,9 +5078,79 @@ mod tests {
                 false,
                 UnitRenderSlopeState::Stable(0),
                 EntityDrawBand::Ground,
+                false,
                 [(body_entry, UnitTextureSource::Stable(body_entry.page), [0.0, 0.0])],
             ),
             Some(GroundUnitShadow::PoseMasked(_))
         ));
+    }
+
+    #[test]
+    fn disable_shadow_cache_keeps_the_legacy_ground_shadow_stencil() {
+        use crate::render::unit_atlas::{LEGACY_SHADOW_FRAME, UnitAtlas};
+        let key = |layer, slope_type, frame| UnitSpriteKey {
+            type_id: "CNTR".into(),
+            turret_index: 0,
+            facing: 0,
+            layer,
+            frame,
+            slope_type,
+            barrel_pitch: 0,
+        };
+        let body_key = key(VxlLayer::Body, 0, 0);
+        let round_template = shadow_lookup_key(key(VxlLayer::Shadow, 0, 0), true);
+        let atlas = UnitAtlas::from_test_pixel_sprites(vec![
+            (body_key.clone(), vec![33; 16], 4, 4),
+            (key(VxlLayer::Shadow, 0, 0), vec![1; 36], 6, 6),
+            (round_template, vec![1; 36], 6, 6),
+        ]);
+        let body_entry = atlas.get(&body_key).unwrap();
+        let pose_cache = std::cell::RefCell::new(VxlPoseFrameCache::default());
+        let mut unit = GameEntity::test_default(1, "CNTR", "Americans", 10, 10);
+        unit.set_category_for_test(EntityCategory::Unit);
+        unit.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Drive));
+        let record = ObjectRecord::of_test(&unit);
+
+        // Without the ART flag the same flat Drive unit takes the retained
+        // native ShadowIndex template; MO's [CNTR] sets DisableShadowCache=yes
+        // so it must stay on 706BD0's uncached legacy bottom-face stencil.
+        assert!(matches!(
+            prepare_ground_unit_shadow(
+                &pose_cache,
+                0,
+                &atlas,
+                &record,
+                "CNTR",
+                0,
+                0,
+                false,
+                UnitRenderSlopeState::Stable(0),
+                EntityDrawBand::Ground,
+                false,
+                [(body_entry, UnitTextureSource::Stable(body_entry.page), [0.0, 0.0])],
+            ),
+            Some(GroundUnitShadow::Retained)
+        ));
+        assert!(matches!(
+            prepare_ground_unit_shadow(
+                &pose_cache,
+                0,
+                &atlas,
+                &record,
+                "CNTR",
+                0,
+                0,
+                false,
+                UnitRenderSlopeState::Stable(0),
+                EntityDrawBand::Ground,
+                true,
+                [(body_entry, UnitTextureSource::Stable(body_entry.page), [0.0, 0.0])],
+            ),
+            Some(GroundUnitShadow::UnmaskedFallback)
+        ));
+        assert_eq!(
+            shadow_lookup_key(key(VxlLayer::Shadow, 0, 0), false).frame,
+            LEGACY_SHADOW_FRAME
+        );
     }
 }

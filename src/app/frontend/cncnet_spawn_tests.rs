@@ -277,6 +277,64 @@ fn a_lone_spectator_watches_two_ai_offline() {
     assert!(error.contains("at least two AI players"), "{error}");
 }
 
+/// Mental Omega's CnCNet client writes `[Settings] IsSpectator=True` on the
+/// watcher's own spawn.ini and repeats the flag in `[IsSpectator] Multi1`.
+/// It also writes the watcher's camera waypoint into `[SpawnLocations]`,
+/// which owns no starting position for a playing House.
+const MO_SPECTATOR_SPAWN: &str = "\
+[Settings]
+Name=92827
+Scenario=spawnmap.ini
+PlayerCount=1
+Side=3
+IsSpectator=True
+Color=1
+AIPlayers=2
+Seed=429232341
+GameSpeed=0
+Credits=70000
+TechLevel=10
+[HouseHandicaps]
+Multi2=0
+Multi3=1
+[HouseCountries]
+Multi2=11
+Multi3=3
+[HouseColors]
+Multi2=4
+Multi3=3
+[IsSpectator]
+Multi1=True
+[SpawnLocations]
+Multi1=90
+";
+
+#[test]
+fn a_cncnet_spectator_launch_watches_its_two_ai() {
+    let request = SpawnRequest::parse(MO_SPECTATOR_SPAWN).expect("a spectator launch is admitted");
+    let SpawnGame::Skirmish(session) = request.game else {
+        panic!("expected an offline skirmish")
+    };
+    assert!(session.local_player().is_observer());
+    assert_eq!(session.local_slot().start_position, LaunchStartPosition::Auto);
+    assert_eq!(
+        session.local_slot().color_index,
+        crate::rules::skirmish_colors::OBSERVER_PRIORITY
+    );
+    assert_eq!(session.opponents.len(), 2);
+}
+
+#[test]
+fn the_spawner_flag_alone_marks_the_local_human_as_a_spectator() {
+    let flag_only = MO_SPECTATOR_SPAWN.replace("[IsSpectator]\nMulti1=True\n", "");
+    let request = SpawnRequest::parse(&flag_only).expect("the spawner flag admits a watcher");
+    let SpawnGame::Skirmish(session) = request.game else {
+        panic!("expected an offline skirmish")
+    };
+    assert!(session.local_player().is_observer());
+    assert_eq!(session.opponents.len(), 2);
+}
+
 /// `[MPColors] Color=` carries the client's colour index: YR's eight
 /// priorities and VERA's extra lobby colours 9..30, or a `[Colors]` entry
 /// when a Phobos build admits SkirmishUnlimitedColors. Priority 8 is the

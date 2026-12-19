@@ -780,3 +780,138 @@ fn ares_pre_impact_anim_constructs_the_waiting_shell_and_plays_its_report() {
         "the Next successor plays its own Report when the chain switches"
     );
 }
+
+/// MO's MADMAN self-destruct is a two-stage chain: `[MadWH]`
+/// `PreImpactAnim=EUREKACHARGE` (100 frames) holds the bullet through Ares
+/// hook `467E59` (`10036960`), then `AnimList=EUREKARING` (120 frames) draws
+/// the ring expanding from its small first frame. An unbound `PreImpactAnim`
+/// root or a missing frame count collapses the second stage to that small
+/// frame, which is the reported "ring too small / second stage missing".
+#[test]
+fn mo_madman_two_stage_ring_chain_plays_both_stages() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let path = std::env::temp_dir().join(format!(
+        "vera20k-madring-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir(&path).expect("create SHP root");
+    for &(name, frames) in &[("EUREKACHARGE.SHP", 100_u16), ("EUREKARING.SHP", 120)] {
+        let mut data = vec![0_u8; 8 + usize::from(frames) * 24];
+        data[6..8].copy_from_slice(&frames.to_le_bytes());
+        data[12..14].copy_from_slice(&1_u16.to_le_bytes());
+        data[14..16].copy_from_slice(&1_u16.to_le_bytes());
+        std::fs::write(path.join(name), data).expect("write SHP");
+    }
+    let assets = crate::assets::asset_manager::AssetManager::from_loose_root_for_test(&path);
+    let ini = IniFile::from_str(
+        "[Animations]\n0=EUREKACHARGE\n1=EUREKARING\n\
+         [Warheads]\n0=MadWH\n\
+         [MadWH]\nAnimList=EUREKARING\nPreImpactAnim=EUREKACHARGE\n",
+    );
+    let art = IniFile::from_str(
+        "[EUREKACHARGE]\nRate=800\n[EUREKARING]\nTranslucent=yes\nUseNormalLight=yes\nZAdjust=-999\n",
+    );
+    let mut rules = RuleSet::from_ini_with_fixed_art_and_sounds_for_test(&ini, &art, &[])
+        .expect("Ares warhead reads its pre-impact anim");
+    rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art));
+    let roots = crate::rules::effect_asset_catalog::anim_class_roots(&rules);
+    rules.bind_anim_class_assets(&roots, &assets, "TEM", "TEMPERATE");
+    let frame_count = |name: &str| {
+        rules
+            .art()
+            .anim_runtime_config(name)
+            .and_then(|config| config.raw_shp_frame_count)
+    };
+    assert!(roots.iter().any(|root| root == "EUREKACHARGE"));
+    assert!(roots.iter().any(|root| root == "EUREKARING"));
+    assert_eq!(frame_count("EUREKACHARGE"), Some(100));
+    assert_eq!(frame_count("EUREKARING"), Some(120));
+
+    let mut sim = Simulation::with_seed(17);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+    let at = ProjectileCoord::new(8 * 256 + 128, 8 * 256 + 128, 0);
+    let id = sim.substrate.allocate_stable_id();
+    let mut spawn = nuke_spawn(&mut sim.interner, "MadWH", at, None);
+    spawn.target = ProjectileTarget::Cell { rx: 8, ry: 8 };
+    spawn.initial_target_position = at;
+    sim.admit_projectile(id, spawn);
+    let admitted = sim.projectiles.get(id).unwrap().position();
+    let impact = {
+        let interner = &sim.interner;
+        let ares_ball = |warhead, nuke_sw| {
+            super::nuke::ares_nuke_ball(&rules, interner, warhead, nuke_sw)
+        };
+        let context = NukeImpactContext::new(interner, &|| true).with_ares(&ares_ball);
+        sim.projectiles
+            .get_mut(id)
+            .unwrap()
+            .nuke_impact(
+                &context,
+                sim.map.resolved_terrain.as_ref(),
+                &SharedCellDummy::fresh(),
+                admitted,
+            )
+            .expect("Ares' PreImpactAnim makes the bullet wait")
+    };
+    super::nuke::impact(
+        sim.object_placement_scope_depth(),
+        &mut sim.substrate,
+        &mut sim.interner,
+        &mut sim.terrain_objects,
+        &sim.ore_growth_config,
+        &mut sim.ore_growth_state,
+        &mut sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.lifecycle_test_events,
+        &mut sim.sound_events,
+        &mut sim.lighting_sources,
+        &mut sim.projectiles,
+        &mut sim.waves,
+        &sim.houses,
+        &sim.effect_anims,
+        &mut sim.map.resolved_terrain,
+        &sim.map.shared_cell_dummy,
+        &mut sim.map.overlay_grid,
+        &mut sim.map.smudge_grid,
+        &mut sim.dirty_cells,
+        &sim.lightning_storm,
+        &sim.psychic_dominator,
+        &mut sim.alpha_shapes,
+        &rules,
+        impact,
+    );
+    let charge = sim
+        .projectiles
+        .get(id)
+        .unwrap()
+        .awaited_anim()
+        .expect("the charge anim is constructed");
+    assert_eq!(sim.interner.resolve(sim.anim(charge).unwrap().type_id()), "EUREKACHARGE");
+    assert_eq!(sim.anim(charge).unwrap().effective_end(), 100);
+    let mut max_charge = 0;
+    let mut ring_frames = Vec::new();
+    for frame in 1..=260 {
+        step(&mut sim, &rules);
+        if let Some(anim) = sim.anim(charge) {
+            max_charge = max_charge.max(anim.runtime().current_frame);
+        }
+        for (_, anim) in sim.anims() {
+            if sim.interner.resolve(anim.type_id()) == "EUREKARING" {
+                ring_frames.push((frame, anim.runtime().current_frame, anim.effective_end()));
+            }
+        }
+    }
+    assert_eq!(max_charge, 99, "the charge stage plays every frame");
+    assert_eq!(ring_frames.first().map(|ring| ring.0), Some(102));
+    assert!(ring_frames.len() >= 120, "the ring stage is not cut short");
+    assert_eq!(ring_frames.iter().map(|ring| ring.1).max(), Some(119));
+    assert!(ring_frames.iter().all(|ring| ring.2 == 120));
+    let _ = std::fs::remove_dir_all(&path);
+}

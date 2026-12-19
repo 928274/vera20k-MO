@@ -596,10 +596,10 @@ impl SpawnRequest {
         // A launcher may host one human against AI while the relay and match
         // service still own the clock and lifecycle.
         let multiplayer = player_count > 1 || ini.section("Relay").is_some();
-        ensure!(
-            !boolean(settings, "IsSpectator", false)?,
-            "spectator launches are unsupported"
-        );
+        // CnCNet's Spawner writes `[Settings] IsSpectator=True` on a watcher's
+        // own spawn.ini. The watching houses come from `[IsSpectator] MultiN`;
+        // `skirmish` reads this flag too, so the spawner's contract is admitted
+        // instead of refusing the launch (docs/en/spawn.md, "Spectators").
         ensure!(
             !boolean(settings, "LoadSaveGame", false)?,
             "CnCNet/native saved games are unsupported"
@@ -857,6 +857,12 @@ fn skirmish(
     let mut humans: Vec<Option<SkirmishHumanSlot>> = vec![None; player_count];
     let mut names = std::collections::BTreeSet::new();
     let mut local_player_index = 0;
+    // CnCNet Spawner's `[Settings] IsSpectator` marks the client that receives
+    // this launch file as a watcher. The `[IsSpectator] MultiN` rows below are
+    // authoritative for each house; the flag alone makes the local `[Settings]`
+    // human watch too, so a spawner that writes only the flag still starts a
+    // match between its AI players.
+    let settings_spectator = boolean(settings, "IsSpectator", false)?;
 
     for house in 0..player_count {
         let section = if house == 0 {
@@ -888,7 +894,7 @@ fn skirmish(
         // colour or start; scenario startup normalizes them. *(VERA)* One
         // person alone may watch too, as the Skirmish page's Observer does,
         // while two or more AI play (checked below).
-        let observer = spectator(ini, house)?;
+        let observer = spectator(ini, house)? || (settings_spectator && house == 0);
         let (country, color) = if observer {
             // A network launch's spectator is normalized with the room's
             // assignments; offline nothing else does, so it takes the
@@ -898,20 +904,23 @@ fn skirmish(
         } else {
             (country(section, "Side")?, color(section, "Color")?)
         };
-        let start = start(
-            ini,
-            house,
-            house_limit,
-            StartHolder::Human {
-                shares: shared_starts,
-            },
-            &mut held_starts,
-        )?;
-        ensure!(
-            !observer || start == LaunchStartPosition::Auto,
-            "spectator Multi{} cannot have a start location",
-            house + 1
-        );
+        // A spectator owns no start. The CnCNet client still writes the
+        // watcher's camera waypoint into `[SpawnLocations] MultiN` (MO's
+        // `Multi1=90`), so ignore that row rather than refusing the launch or
+        // reserving a starting waypoint no playing House will use.
+        let start = if observer {
+            LaunchStartPosition::Auto
+        } else {
+            start(
+                ini,
+                house,
+                house_limit,
+                StartHolder::Human {
+                    shares: shared_starts,
+                },
+                &mut held_starts,
+            )?
+        };
         validate_house_extensions(ini, house)?;
         // MultiN of a human is never an additional AI slot.
         let key = format!("Multi{}", house + 1);

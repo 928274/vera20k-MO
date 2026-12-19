@@ -83,7 +83,7 @@ fn register_effect_anim_frames(
     for frame in 0..raw_count {
         needed.insert(ShpSpriteKey {
             palette_context,
-            type_id: anim_type.into(),
+            type_id: anim_key_type_id(anim_type),
             facing: 0,
             frame,
             house_color: HouseColorIndex(0),
@@ -339,7 +339,7 @@ fn insert_building_anim_frame_keys(
     for frame in 0..count.max(1) {
         needed.insert(ShpSpriteKey {
             palette_context,
-            type_id: anim_type.into(),
+            type_id: anim_key_type_id(anim_type),
             facing: 0,
             frame,
             house_color: match palette_context {
@@ -422,6 +422,16 @@ enum ShpImageKind {
 
 type ShpFiles = HashMap<(ShpImageKind, String), String>;
 
+/// AnimType IDs are case-insensitive (`AnimTypeClass::FindIndex @ 0x00427CB0`):
+/// a mod may register `[Animations] 531=MadBlast` and name the same type as
+/// `AnimList=MADBLAST`. `anim_class_roots` folds its roots to uppercase, so the
+/// atlas registers frames and its frame-count map under that spelling; every
+/// DrawIt key must use it too, since `StringInterner::resolve` answers the
+/// registry's first-seen casing instead.
+pub fn anim_key_type_id(type_id: &str) -> smol_str::SmolStr {
+    type_id.to_ascii_uppercase_smolstr()
+}
+
 /// BulletDraw46838D..468409 selects AnimPalette before FirersPalette. The
 /// latter requires the bullet's retained scheme, not its source's current house.
 pub fn projectile_key(
@@ -456,7 +466,7 @@ pub fn projectile_key(
 pub fn tiled_anim_key(type_id: &str, frame: u16) -> ShpSpriteKey {
     ShpSpriteKey {
         palette_context: ShpPaletteContext::AnimPalette,
-        type_id: type_id.into(),
+        type_id: anim_key_type_id(type_id),
         facing: 0,
         frame,
         house_color: HouseColorIndex(0),

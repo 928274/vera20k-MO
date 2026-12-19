@@ -315,6 +315,24 @@ impl FiredBullet {
         })
     }
 
+    /// `BulletClass::MoveTo @ 0x00468670` (vt+0x1F0) as the airburst/split
+    /// emitters call it: Phobos `BulletExt::SimulatedFiringUnlimbo`
+    /// (`src/Ext/Bullet/Body.cpp`) and Ares `BulletClass_DetonateAt_Splits
+    /// @ 0x00469EBA` both hand it a vector whose magnitude is already the
+    /// child bullet's Speed (`velocity.Z = -pBullet->Speed`). FireAt's homing
+    /// normalization in [`Self::launched`] would shrink that to a unit vector,
+    /// leaving the child course-locked and falling straight down at the
+    /// carrier's cell. Restore the simulated firing vector and its Speed.
+    pub(crate) fn with_simulated_firing_velocity(
+        mut self,
+        velocity: crate::sim::projectile::ProjectileVelocity,
+    ) -> Self {
+        self.velocity = velocity;
+        self.speed = crate::sim::projectile::projectile_velocity_magnitude(velocity)
+            .clamp(0.0, f64::from(u16::MAX)) as u16;
+        self
+    }
+
     /// The bullet carrying Ares's superweapon type (BulletExt NukeSW).
     pub(crate) fn with_ares_nuke_sw(
         self,

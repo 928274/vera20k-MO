@@ -4,11 +4,15 @@ use super::*;
 use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
 
 #[test]
-fn description_is_the_native_version_description() {
+fn description_is_mo_short_product_version() {
     assert_eq!(
         description(),
-        "Phobos v0.5.0.0-alpha1. Please test the build before shipping.",
-        "the native product name, version and build warning"
+        "Phobos v0.5.0.0-alpha1.",
+        "MO's short form: product name and version, no testing-build warning"
+    );
+    assert!(
+        phobos_version::version_description().starts_with("Phobos v0.5.0.0-alpha1. "),
+        "the native metadata keeps its own full description"
     );
 }
 
@@ -33,6 +37,17 @@ fn only_a_phobos_game_draws_the_description() {
         false
     ));
     assert!(!shows_description(Some(&phobos), &GameScreen::InGame, true));
+}
+
+#[test]
+fn description_is_white_on_a_transparent_background() {
+    assert_eq!(TEXT_RGB, [255, 255, 255], "pure white foreground");
+    let tint: [f32; 3] = TEXT_RGB.map(|channel| f32::from(channel) / 255.0);
+    assert_eq!(tint, [1.0; 3]);
+    assert!(
+        background_instances([690, 0, 110, 22], [0.0, 0.0]).is_empty(),
+        "no black box behind the description"
+    );
 }
 
 #[test]

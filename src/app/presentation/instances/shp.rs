@@ -2757,7 +2757,7 @@ fn emit_building_anims(
             crate::render::sprite_atlas::attached_anim_palette_context(Some(runtime_config));
         let anim_key: ShpSpriteKey = ShpSpriteKey {
             palette_context: context,
-            type_id: anim_name.into(),
+            type_id: crate::render::sprite_atlas::anim_key_type_id(anim_name),
             facing: 0,
             frame,
             house_color: if context == crate::render::sprite_atlas::ShpPaletteContext::GlobalAnim {

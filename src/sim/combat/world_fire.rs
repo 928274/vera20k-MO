@@ -1579,6 +1579,23 @@ struct FireAtLaunchSource {
     offset_y: i32,
 }
 
+/// The Z of a `Dropping=` carrier's launch coordinate. Ares' `Dropping`
+/// (`BulletType +0x29C`) zeroes the FLH offset at
+/// `TechnoClass::FireAt @ 0x006FDD50`, `0x006FE2D8..0x006FE2FE`; VERA's
+/// `fireat_launch_source` swaps in the firer's GetCoords and compensates the
+/// Y difference for the muzzle-anim `ZAdjust`. The bullet's Location is still
+/// FireAt's fire coordinate (`[ESP+0x44]`, read by the report and muzzle anim
+/// at `0x006FF38F` / `0x006FF3C2`), whose Z carries the FLH height — MO's
+/// `[EUREKA] PrimaryFireFLH=150,0,250`. Dropping that Z puts the carrier on
+/// the ground; Phobos' `BulletClass_Logics_AirburstWeapon @ 0x469EC0` emits
+/// the children at `pThis->Location`, and `BulletExt::SimulatedFiringUnlimbo`'s
+/// drop-down arm gives them `velocity.Z = -Speed`, so every `Cluster` child
+/// then detonates on the carrier's own cell instead of fanning out over
+/// `AirburstSpread` cells.
+pub(super) fn dropping_launch_z(get_coords_z: i32, fire_coord_z: i32) -> i32 {
+    get_coords_z.max(fire_coord_z)
+}
+
 fn fireat_launch_source(
     entities: &EntityStore,
     voxel_anims: &VoxelAnimStore,
@@ -1601,10 +1618,17 @@ fn fireat_launch_source(
     )
     .filter(|_| dropping)
     {
-        Some(coord) => FireAtLaunchSource {
-            coord,
-            offset_y: fire.offset_y + (coord.y - fire.coord.y),
-        },
+        Some(coord) => {
+            let coord = ProjectileCoord::new(
+                coord.x,
+                coord.y,
+                dropping_launch_z(coord.z, fire.coord.z),
+            );
+            FireAtLaunchSource {
+                coord,
+                offset_y: fire.offset_y + (coord.y - fire.coord.y),
+            }
+        }
         None => FireAtLaunchSource {
             coord: fire.coord,
             offset_y: fire.offset_y,

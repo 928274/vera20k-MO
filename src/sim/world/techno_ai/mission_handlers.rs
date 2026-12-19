@@ -201,7 +201,11 @@ pub(crate) fn dispatch_foot_mission(
                     .object_type(entity.type_ref(), rules)
                     .is_some_and(|obj| {
                         obj.deploy_fire
-                            && !deploy_shim_desolator(obj, rules.ares())
+                            && !deploy_fire_uses_radiation_site(
+                                rules,
+                                obj,
+                                entity.veterancy.rank(),
+                            )
                             && obj.undeploy_delay < 0
                     }),
         }
@@ -714,15 +718,16 @@ pub(crate) fn dispatch_foot_mission(
                 .entities
                 .get(id)
                 .and_then(|actor| {
-                    sim.interner.object_type_in_category(
-                        actor.type_ref(),
-                        crate::rules::object_type::ObjectCategory::Infantry,
-                        rules,
-                    )
+                    sim.interner
+                        .object_type_in_category(
+                            actor.type_ref(),
+                            crate::rules::object_type::ObjectCategory::Infantry,
+                            rules,
+                        )
+                        .map(|object| (actor.veterancy.rank(), object))
                 })
-                .is_some_and(|object| {
-                    object.undeploy_delay >= 0
-                        || (object.deploy_fire && deploy_shim_desolator(object, rules.ares()))
+                .is_some_and(|(veterancy, object)| {
+                    deployed_guard_shim_admits(rules, object, veterancy)
                 }) =>
         {
             infantry_guard_handled = true;
@@ -1827,6 +1832,60 @@ fn deploy_shim_desolator(object: &crate::rules::object_type::ObjectType, ares: b
     } else {
         object.immune_to_radiation
     }
+}
+
+/// The shim's radiation arm (`52139A..5213EE`) compares the cell's site level
+/// with `GetDeployWeapon`'s `RadLevel/3`, so a non-radiation deployed weapon
+/// can never be fired there. Ares 3.0 replaces the `"DESO"` ID with
+/// `IsDesolator` (10049790, hook 0x51F76D) and `ImmuneToRadiation=` with the
+/// same flag in the Guard shim (100497C0/100497F0, hooks 0x52138C/0x5215F9).
+/// MO's `[YUNRU]` takes `IsDesolator=yes` for radiation immunity but deploys
+/// `EarthBreaker` (`AreaFire=yes`, `RadLevel=0`): admitting that type to the
+/// radiation arm swallows `5214B9`'s deployed non-radiation DeployFire
+/// reacquire and her D-key skill never fires. Only an Ares game whose deploy
+/// weapon is radiation-bearing keeps the shim's first arm; the retail reading
+/// (`ImmuneToRadiation=`) and its native oracle rows stay untouched.
+pub(super) fn deployed_shim_uses_radiation_site(
+    rules: &RuleSet,
+    object: &crate::rules::object_type::ObjectType,
+    veterancy: u16,
+) -> bool {
+    if !rules.ares() {
+        return true;
+    }
+    let (index, _) = crate::sim::combat::combat_weapon::deploy_weapon(object, veterancy);
+    crate::sim::combat::combat_weapon::weapon_for_index(object, veterancy, index)
+        .and_then(|record| record.weapon_id)
+        .and_then(|id| rules.weapon(id))
+        .is_none_or(|weapon| weapon.rad_level > 0)
+}
+
+/// The one deployed firing mechanism the shim521320 owns: the native (or
+/// Ares) desolator test plus a deployed weapon whose `RadLevel` can drive the
+/// `52139A` arm's `RadLevel/3` comparison. A desolator role whose deployed
+/// weapon is not radiation-bearing (MO's `[YUNRU]`, `EarthBreaker`) belongs
+/// to `5214B9`'s ordinary DeployFire reacquire instead. Every consumer of
+/// that boundary uses this same answer, so the two arms stay complementary.
+pub(crate) fn deploy_fire_uses_radiation_site(
+    rules: &RuleSet,
+    object: &crate::rules::object_type::ObjectType,
+    veterancy: u16,
+) -> bool {
+    deploy_shim_desolator(object, rules.ares())
+        && deployed_shim_uses_radiation_site(rules, object, veterancy)
+}
+
+/// `InfantryClass::Mission_Guard`'s call to the deployed shim521320
+/// (`0x0051F620`): an UndeployDelay type always takes it, otherwise a
+/// DeployFire type only when its deployed firing mechanism is the shim's
+/// radiation site. A non-radiation deployer falls through to `5214B9`.
+pub(super) fn deployed_guard_shim_admits(
+    rules: &RuleSet,
+    object: &crate::rules::object_type::ObjectType,
+    veterancy: u16,
+) -> bool {
+    object.undeploy_delay >= 0
+        || (object.deploy_fire && deploy_fire_uses_radiation_site(rules, object, veterancy))
 }
 
 /// Undeployed half of Infantry Guard521320, original5214F7..5216B6.

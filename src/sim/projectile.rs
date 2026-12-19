@@ -2527,6 +2527,33 @@ impl Projectile {
             ProjectileAiPhase::Flight(_) => {}
         }
 
+        // `Dropping=` (BulletType +0x29C) makes `BulletClass::Fire`
+        // (0x006FF014) detonate the shot at once: the firer's GetCoords with
+        // FLH reset to 0,0,0 (0x006FE2D8..0x006FE2FE). Fire's Unlimbo still
+        // appends it to the Logic vector, so this first AI visit is where the
+        // barrel explosion runs; no flight step or collision probe precedes
+        // it. MO uses these as instant airburst launchers (EUREKA's
+        // [EurekaBlastP]); retail's only such type, [V3AirburstP], has no
+        // weapon in use.
+        if projectile.collision.dropping {
+            let candidate = projectile.position;
+            let impact =
+                raise_to_ground(candidate, terrain, shared_cell_dummy, projectile.on_bridge);
+            finish_impact(
+                projectile,
+                &mut result,
+                candidate,
+                impact,
+                true,
+                ProjectileDetonationReason::Collision,
+                terrain,
+                shared_cell_dummy,
+                nuke,
+                &mut collides_at,
+            );
+            return result;
+        }
+
         let target_position = match projectile.target {
             ProjectileTarget::Cell { rx, ry } => cell_target_coord(terrain, rx, ry),
             // BulletClass::AI resolves a null AbstractClass target through
@@ -2896,26 +2923,55 @@ impl Projectile {
         } else {
             ProjectileDetonationReason::Fuse
         };
-        projectile.position = impact;
-        if let Some(nuke) = nuke
-            && let Some(nuke_impact) =
-                projectile.nuke_impact(nuke, terrain, shared_cell_dummy, candidate)
-        {
-            result.nuke_impacts.push(nuke_impact);
-            if nuke_impact.waits {
-                return result;
-            }
-        }
         // `0x00467FA2`: the AI hands its impact flag to the resolution
         // ladder, which picks where the detonation lands.
-        result.detonations.push(ladder_detonation(
+        finish_impact(
             projectile,
+            &mut result,
+            candidate,
+            impact,
             impact_flag,
             reason,
+            terrain,
+            shared_cell_dummy,
+            nuke,
             &mut collides_at,
-        ));
+        );
         result
     }
+}
+
+/// The `NUKE` wait and the `0x00467FA2` detonation handoff shared by a flight
+/// step's impact and a `Dropping=` shot's fire-time explosion.
+fn finish_impact(
+    projectile: &mut Projectile,
+    result: &mut ProjectileAdvanceResult,
+    candidate: ProjectileCoord,
+    impact: ProjectileCoord,
+    impact_flag: bool,
+    reason: ProjectileDetonationReason,
+    terrain: Option<&ResolvedTerrainGrid>,
+    shared_cell_dummy: &SharedCellDummy,
+    nuke: Option<&NukeImpactContext<'_>>,
+    collides_at: &mut impl FnMut(
+        &Projectile,
+        ProjectileCoord,
+        ProjectileCollisionPhase,
+    ) -> Option<ProjectileCollisionResponse>,
+) {
+    projectile.position = impact;
+    if let Some(nuke) = nuke
+        && let Some(nuke_impact) =
+            projectile.nuke_impact(nuke, terrain, shared_cell_dummy, candidate)
+    {
+        result.nuke_impacts.push(nuke_impact);
+        if nuke_impact.waits {
+            return;
+        }
+    }
+    result
+        .detonations
+        .push(ladder_detonation(projectile, impact_flag, reason, collides_at));
 }
 
 /// AI 467C70..467C84 preserves Check state even when Dropping suppresses admission.
@@ -4115,5 +4171,77 @@ mod tests {
             store.commit_pure_flight(100, renamed);
             assert_eq!(store.take_touched(), Touched::Ids(vec![100]));
         }
+    }
+
+    /// `Dropping=` (BulletType `+0x29C`) detonates in `BulletClass::Fire`
+    /// (`0x006FF014`, vt+0x1F0) before the first AI: the firer's GetCoords
+    /// with FLH reset to 0,0,0 (`0x006FE2D8..0x006FE2FE`). MO's
+    /// `[EurekaBlastP]` (EUREKA's EurekaBlast) is such a launcher; without
+    /// this, its invisible `Speed=1` bullet crawls to the target and the
+    /// `PreImpactAnim=EUREKACHARGEB` ring plays above the target instead of
+    /// on EUREKA. Retail's only `Dropping=` type, `[V3AirburstP]`, has no
+    /// weapon in use, so the branch is dormant there.
+    #[test]
+    fn dropping_bullet_detonates_at_its_firer_on_the_first_ai_visit() {
+        let mut store = ProjectileStore::new();
+        let mut shot = spawn(ProjectileTarget::Cell { rx: 9, ry: 9 });
+        shot.origin = ProjectileCoord::new(512, 512, 0);
+        shot.velocity = ProjectileVelocity::new(1, 0, 0);
+        shot.speed_leptons_per_frame = 1;
+        shot.collision.dropping = true;
+        let id = store.spawn(1, shot);
+        let result = store.advance(
+            0,
+            &BTreeMap::new(),
+            None,
+            &SharedCellDummy::fresh(),
+            |_, _| None,
+        );
+        let detonation = result
+            .detonations
+            .iter()
+            .find(|detonation| detonation.projectile_id == id)
+            .expect("a Dropping shot detonates on its first AI visit");
+        assert_eq!(detonation.impact, ProjectileCoord::new(512, 512, 0));
+        assert_eq!(detonation.reason, ProjectileDetonationReason::Collision);
+    }
+
+    /// Ares hook `467E59` (`10036960`) still takes the warhead's
+    /// `PreImpactAnim` on that fire-time detonation, so the wait begins at
+    /// the firer rather than after a flight to the target.
+    #[test]
+    fn dropping_bullet_waits_on_its_pre_impact_anim_at_the_firer() {
+        let mut store = ProjectileStore::new();
+        let mut shot = spawn(ProjectileTarget::Cell { rx: 9, ry: 9 });
+        shot.origin = ProjectileCoord::new(512, 512, 0);
+        shot.collision.dropping = true;
+        let id = store.spawn(1, shot);
+        let interner = StringInterner::new();
+        let ball = |_, _| AresNukeBall {
+            sw_bullet: false,
+            radar: false,
+            flash: None,
+            pre_impact_anim: true,
+            nuke_sw: None,
+        };
+        let context = NukeImpactContext::new(&interner, &|| true).with_ares(&ball);
+        let result = store
+            .advance_one(
+                id,
+                0,
+                |_| None,
+                None,
+                &SharedCellDummy::fresh(),
+                3,
+                false,
+                false,
+                0,
+                |_, _, _| None,
+                Some(&context),
+            )
+            .unwrap();
+        assert_eq!(result.nuke_impacts.len(), 1);
+        assert!(result.nuke_impacts[0].waits());
+        assert!(result.detonations.is_empty());
     }
 }

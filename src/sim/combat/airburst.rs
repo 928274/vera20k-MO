@@ -448,6 +448,10 @@ fn spawn_ares_child(
         location,
         velocity,
     ) {
+        // Ares' `BulletClass_DetonateAt_Splits @ 0x00469EBA` calls MoveTo with
+        // `velocity.Z = -pBullet->Speed`; FireAt's homing normalization does
+        // not apply to that simulated firing vector.
+        let bullet = bullet.with_simulated_firing_velocity(velocity);
         // Fire is this child's last act: left for the world caller
         // ([`crate::sim::world::CallFollowUp::AdmitBullet`]), which makes it
         // when its call returns.

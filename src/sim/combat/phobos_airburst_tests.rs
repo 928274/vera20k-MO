@@ -320,3 +320,164 @@ fn default_airburst_spread_is_the_native_three_by_three_area() {
     expected.sort_unstable();
     assert_eq!(cells, expected, "Cluster is ignored without UseCluster");
 }
+
+/// MO's `[EurekaBlastP]` -> `[EurekaBlastFrag]` chain: the `Dropping=yes`
+/// carrier explodes at EUREKA's fire coordinate, then Phobos emits one
+/// `ROT=100` child per cell of `AirburstSpread=5`. The child's `MADBLASTB`
+/// impacts are the visible fan of shockwaves.
+fn eureka_fan_scene(parent_z: i32) -> Scene {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let ini = rules_ini_full(
+        "Airburst=yes\nAirburstWeapon=CHILD_GUN\nCluster=9\nAirburstSpread=5\n\
+         AroundTarget=yes\nDropping=yes\n",
+        "",
+        "ROT=100\nArm=2\nAcceleration=30\nAA=yes\nAG=yes\n",
+        "AnimList=MADBLASTB\n",
+        "",
+        "[Animations]\n0=MADBLASTB\n[MADBLASTB]\nRate=600\n",
+        VERSES_FULL,
+        "",
+    );
+    let mut scene = build_scene(&ini, (6, 20), (10, 20), parent_z, (10, 20), 1.0);
+    scene.rules.set_phobos_for_test(true);
+    scene.rules.set_weapon_speed_for_test("CHILD_GUN", 25);
+    let art = IniFile::from_str("[MADBLASTB]\nRate=600\n");
+    scene
+        .rules
+        .install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art));
+    scene.rules.bind_anim_frame_count_for_test("MADBLASTB", 60);
+    scene
+}
+
+/// Phobos `SimulatedFiringUnlimbo` (`src/Ext/Bullet/Body.cpp`) and Ares
+/// `BulletClass_DetonateAt_Splits @ 0x00469EBA` call `BulletClass::MoveTo
+/// @ 0x00468670` with `velocity.Z = -pBullet->Speed`. FireAt's homing
+/// normalization must not shrink that vector to unit length.
+#[test]
+fn phobos_airburst_children_keep_the_simulated_firing_speed() {
+    let mut scene = eureka_fan_scene(600);
+    detonate(&mut scene);
+    let children = child_ids(&scene);
+    assert_eq!(children.len(), 81, "one child per cell in AirburstSpread=5");
+    let speeds: Vec<u16> = children
+        .iter()
+        .map(|id| {
+            scene
+                .world
+                .projectiles
+                .get(*id)
+                .unwrap()
+                .speed_leptons_per_frame()
+        })
+        .collect();
+    assert!(
+        speeds.iter().all(|speed| *speed == 25),
+        "MoveTo keeps the child weapon's Speed=25, got {speeds:?}"
+    );
+}
+
+/// The same chain through production frames: without the simulated firing
+/// vector the 81 children stay course-locked, fall straight down and all 81
+/// `MADBLASTB` impacts pile up on the carrier's own cell. The carrier's Z is
+/// MO's `[EUREKA] PrimaryFireFLH` height, not a synthetic 600-lepton tower.
+#[test]
+fn mo_eureka_airburst_children_fan_out_to_their_target_cells() {
+    let mut scene = eureka_fan_scene(250);
+    detonate(&mut scene);
+    let mut flight_cells = std::collections::BTreeSet::new();
+    let mut blast_cells = std::collections::BTreeSet::new();
+    for _ in 1..=40 {
+        let commands = scene.world.take_due_commands();
+        scene
+            .world
+            .advance_tick(&commands, Some(&scene.rules), None, None, 33);
+        for (_, projectile) in scene.world.projectiles.iter() {
+            let at = projectile.position();
+            flight_cells.insert((at.x / 256, at.y / 256));
+        }
+        for (_, anim) in scene.world.anims() {
+            if scene
+                .world
+                .interner
+                .resolve(anim.type_id())
+                .eq_ignore_ascii_case("MADBLASTB")
+            {
+                let at = anim.world_coord();
+                blast_cells.insert((at.x / 256, at.y / 256));
+            }
+        }
+    }
+    assert!(
+        flight_cells.len() >= 10,
+        "the children fan out over the target cells, got {flight_cells:?}"
+    );
+    assert!(
+        blast_cells.len() >= 20,
+        "each child detonates at its own cell, got {blast_cells:?}"
+    );
+}
+
+/// MO's EUREKA (`[EUREKA] PrimaryFireFLH=150,0,250`) fires an invisible
+/// `Dropping=` carrier. FireAt's fire coordinate keeps that FLH height even
+/// when Dropping zeroes the FLH offset and VERA swaps in the firer's
+/// GetCoords; losing it puts the carrier on the ground, where Phobos'
+/// drop-down children all detonate on the carrier's own cell.
+#[test]
+fn dropping_launch_coordinate_keeps_the_flh_height() {
+    let ini = crate::sim::arena_fixture::clear_ground_ini(
+        "[InfantryTypes]\n0=DROPER\n\
+         [DROPER]\nLocomotor={4A582744-9839-11D1-B709-00A024DDAFD1}\n\
+         MovementZone=Infantry\nSpeed=4\nPrimary=DROPW\n\
+         [DROPW]\nProjectile=DROPP\nWarhead=QUIET\nDamage=0\nRange=9\nSpeed=1\n\
+         [DROPP]\nDropping=yes\nROT=100\n\
+         [Warheads]\n0=QUIET\n[QUIET]\nVerses=0%,0%,0%,0%,0%,0%,0%,0%,0%,0%,0%\n",
+    );
+    let art = IniFile::from_str("[DROPER]\nPrimaryFireFLH=150,0,250\n");
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
+    let mut world = crate::sim::arena_fixture::rival_arena(&rules, 31);
+    intern_rule_type_ids(&mut world.interner, &rules);
+    world.resolve_type_handles(&rules);
+    let id = world
+        .spawn_object("DROPER", "Americans", 10, 20, 0, &rules)
+        .unwrap();
+    let fire = {
+        let (actor, facing) = world
+            .substrate
+            .entities
+            .get_mut_with_body_facing(id)
+            .unwrap();
+        let source = crate::sim::combat::fire_coord::FireSource::of_entity(actor, *facing, None);
+        crate::sim::combat::fire_coord::fire_coordinate(
+            &world.substrate.entities,
+            &world.interner,
+            &world.terrain_objects,
+            world.map.resolved_terrain.as_ref(),
+            world.session.binary_frame(),
+            &rules,
+            &source,
+            rules.object("DROPER").unwrap(),
+            0,
+            0,
+            crate::rules::flh::Flh::default(),
+        )
+    };
+    let get_coords = crate::sim::combat::world_fire::object_get_coords(
+        &world.substrate.entities,
+        &world.substrate.voxel_anims,
+        &world.terrain_objects,
+        world.map.resolved_terrain.as_ref(),
+        id,
+    )
+    .unwrap();
+    assert!(
+        fire.coord.z - get_coords.z >= 200,
+        "the FLH height reaches the fire coordinate: flh={} get_coords={}",
+        fire.coord.z,
+        get_coords.z
+    );
+    assert_eq!(
+        crate::sim::combat::world_fire::dropping_launch_z(get_coords.z, fire.coord.z),
+        fire.coord.z,
+        "Dropping keeps FireAt's fire-coordinate Z"
+    );
+}

@@ -503,7 +503,9 @@ fn spawn_child(
     );
     // Phobos hands the vector to `BulletClass::MoveTo`, the virtual at
     // `0x00468670` (vtable `0x007E48D4`) that VERA ports as Fire: its
-    // ROT renormalisation and Inviso placement apply as for any shot.
+    // Inviso placement applies as for any shot, but `MoveTo` keeps the
+    // simulated firing vector's full Speed rather than FireAt's homing
+    // normalization.
     let Some(bullet) = FiredBullet::launched(
         &world.substrate.entities,
         &world.interner,
@@ -521,6 +523,7 @@ fn spawn_child(
     ) else {
         return;
     };
+    let bullet = bullet.with_simulated_firing_velocity(velocity);
     admit_fired_bullet(world, rules, context.weapon, bullet_id, bullet);
     // `SimulatedFiringUnlimbo` sets `BulletExt::FirerHouse = pHouse` for
     // every child, so a later split keeps the house after the source dies.

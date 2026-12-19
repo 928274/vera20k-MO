@@ -972,6 +972,30 @@ pub(crate) fn infantry_deploy_completion(
     Ok(completed_doing == 27)
 }
 
+/// The `"DESO"` / Ares `IsDesolator` arm of Infantry Mission_Unload51F6E0
+/// (`5F3E50→410A40`; Ares 3.0 10049790, hook 0x51F76D). It selects the Guard
+/// shim521320's radiation-site firing path, whose `52139A` compares the cell
+/// level with GetDeployWeapon's `RadLevel/3` (see
+/// `techno_ai::mission_handlers::deploy_fire_uses_radiation_site`). Ares'
+/// role alone is not enough: MO's `[YUNRU]` takes `IsDesolator=yes` for
+/// radiation immunity but deploys `EarthBreaker` (`AreaFire=yes`,
+/// `RadLevel=0`), so its AreaFire Unload must take the ordinary in-place
+/// target arm instead of the DESO sequence delay. Retail keeps the literal
+/// ID test, so its oracle rows are untouched.
+pub(crate) fn area_fire_unload_uses_radiation_site(
+    rules: &RuleSet,
+    object: &crate::rules::object_type::ObjectType,
+    deployed_weapon: Option<&str>,
+) -> bool {
+    if !rules.ares_form() {
+        return object.id.eq_ignore_ascii_case("DESO");
+    }
+    object.techno_combat().roles().is_desolator()
+        && deployed_weapon
+            .and_then(|id| rules.weapon(id))
+            .is_some_and(|weapon| weapon.rad_level > 0)
+}
+
 impl Simulation {
     /// Original Infantry Mission_Unload51F6E0. Action admission does not gate
     /// the subsequent weapon, direct Mission::Assign(Guard), or NULL class
@@ -1093,12 +1117,20 @@ impl Simulation {
             if area_fire {
                 //5F3E50→410A40 compares native literal82557C "DESO";
                 // Ares 3.0 10049790 (hook 0x51F76D) tests `IsDesolator`.
-                let desolator = if rules.ares_form() {
-                    object.techno_combat().roles().is_desolator()
-                } else {
-                    object.id.eq_ignore_ascii_case("DESO")
-                };
-                if desolator {
+                // Ares' role alone is not enough: the arm it selects is the
+                // Guard shim521320's radiation site, whose `52139A` compares
+                // the cell level with GetDeployWeapon's `RadLevel/3`
+                // (`mission_handlers::deploy_fire_uses_radiation_site`).
+                // MO's [YUNRU] takes IsDesolator=yes for radiation immunity
+                // but deploys EarthBreaker (AreaFire=yes, RadLevel=0); it must
+                // take the ordinary AreaFire Unload target arm below instead
+                // of the DESO sequence delay, or her D-key skill has no
+                // target and never fires. Retail keeps the literal ID test.
+                if area_fire_unload_uses_radiation_site(
+                    rules,
+                    object,
+                    deployed_weapon.map(|(weapon, _)| weapon),
+                ) {
                     delay = rules
                         .animation_sequence_in_category(
                             crate::rules::object_type::ObjectCategory::Infantry,

@@ -15,7 +15,7 @@ use crate::render::batch::SpriteInstance;
 use crate::render::bridge_atlas::is_high_bridge_body_identity;
 use crate::render::native_z::{self, ZGradient, pack_z_gradient};
 use crate::render::overlay_atlas::{CRATE_BODY_FRAME, OverlaySpriteKey};
-use crate::render::sprite_atlas::ShpSpriteKey;
+use crate::render::sprite_atlas::{ShpSpriteKey, anim_key_type_id};
 use crate::render::tactical_draw_plan::{RenderZPolicy, SpriteEncoding};
 use crate::rules::art_data::{AnimTypeRuntimeConfig, anim_translucency_source_alpha};
 use crate::map::houses::HouseColorMap;
@@ -691,7 +691,7 @@ pub(crate) fn build_display_effect_instances_with_stats(
             } else {
                 crate::render::sprite_atlas::ShpPaletteContext::GlobalAnim
             },
-            type_id: type_name.into(),
+            type_id: anim_key_type_id(type_name),
             facing: 0,
             frame,
             house_color: remap_color.unwrap_or(HouseColorIndex(0)),

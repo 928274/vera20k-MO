@@ -8,9 +8,15 @@
 //! which VERA20K does not implement, so this module is that site's first
 //! VERA writer and carries the version description instead.
 //!
-//! The text is the native product name, version and build warning from
-//! [`crate::app::phobos_version`], drawn while Phobos plays in the game; a
-//! game with Phobos off keeps the retail screen, which prints nothing here.
+//! MO asks for white text on a transparent background, so the native black
+//! fill box is not emitted; `place` still positions the text where the box's
+//! inset put it. This is a presentation-only preference, not a rules change.
+//!
+//! The text is the product name and version from
+//! [`crate::app::phobos_version`], drawn while Phobos plays in the game; MO
+//! asks for the short `Phobos <version>.` form without the native testing
+//! build's warning sentence. A game with Phobos off keeps the retail screen,
+//! which prints nothing here.
 //!
 //! ## Dependency rules
 //! - Part of the app layer — may depend on everything.
@@ -32,13 +38,14 @@ const MARGIN_X: i32 = 10;
 const BOX_PAD: i32 = 10;
 /// The text's inset inside the box (`rect.X + 5`, y `5`).
 const TEXT_INSET: i32 = 5;
-/// Native `COLOR_RED`.
-const TEXT_RGB: [u8; 3] = [255, 0, 0];
+/// MO's pure-white foreground (the native Phobos build uses `COLOR_RED`).
+const TEXT_RGB: [u8; 3] = [255, 255, 255];
 
-/// The build description a Phobos build stamps into the tactical view:
-/// `Phobos <version>. <build warning>`.
+/// The build description a Phobos build stamps into the tactical view.
+/// MO's short form keeps the native product name and version from
+/// `Phobos::VersionDescription` but drops its testing-build warning sentence.
 pub(crate) fn description() -> String {
-    phobos_version::version_description()
+    format!("Phobos {}.", phobos_version::product_version())
 }
 
 /// Where the description prints: its top left, and the black box behind it
@@ -49,6 +56,15 @@ pub(crate) fn place(view_width: i32, text_width: i32, text_height: i32) -> ([i32
         [box_x + TEXT_INSET, TEXT_INSET],
         [box_x, 0, text_width + BOX_PAD, text_height + BOX_PAD],
     )
+}
+
+/// The description's background. Native Phobos draws a black box; MO wants a
+/// transparent background, so this emits no fill instance.
+pub(crate) fn background_instances(
+    _fill_rect: [i32; 4],
+    _camera: [f32; 2],
+) -> Vec<SpriteInstance> {
+    Vec::new()
 }
 
 /// Whether the description belongs on this screen: Phobos must play in the
@@ -100,21 +116,10 @@ pub(crate) fn build_instances(
     let text_width = font.text_width(&text) as i32;
     let text_height = font.cell_height() as i32;
     let (at, fill_rect) = place(view_width as i32, text_width, text_height);
-    let fill = SpriteInstance {
-        position: [
-            fill_rect[0] as f32 + camera[0],
-            fill_rect[1] as f32 + camera[1],
-        ],
-        size: [fill_rect[2] as f32, fill_rect[3] as f32],
-        uv_origin: [0.0, 0.0],
-        uv_size: [1.0, 1.0],
-        tint: [0.0; 3],
-        alpha: 1.0,
-        ..Default::default()
-    };
+    let fill = background_instances(fill_rect, camera);
     let tint: [f32; 3] = TEXT_RGB.map(|channel| f32::from(channel) / 255.0);
     let texts = font.build_text(&text, at[0] as f32, at[1] as f32, 1.0, 0.0, tint, camera);
-    (vec![fill], texts)
+    (fill, texts)
 }
 
 #[cfg(all(test, tests_app_presentation))]

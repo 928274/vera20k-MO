@@ -819,3 +819,83 @@ fn native_deployed_guard_unsupported_controls_remain_declared() {
             .is_some_and(|ammo| ammo.current() == -1)
     );
 }
+
+/// MO's `[YUNRU]`: Ares `IsDesolator=yes` grants radiation immunity to the
+/// deployed hero, but `EarthBreaker` has `RadLevel=0`, so Guard521320's
+/// `52139A` site arm can never fire it. The `5214B9` non-radiation DeployFire
+/// arm must keep the unit instead. Retail's `ImmuneToRadiation=` reading and
+/// DESO's radiation weapon are unchanged.
+#[test]
+fn ares_desolator_without_a_radiation_weapon_keeps_the_deployed_fire_guard_arm() {
+    use crate::sim::deploy::area_fire_unload_uses_radiation_site;
+    use crate::sim::world::techno_ai::mission_handlers::{
+        deploy_fire_uses_radiation_site, deployed_guard_shim_admits,
+    };
+
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let ini = IniFile::from_str(
+        "[General]\nAres=yes\n[InfantryTypes]\n0=DESO\n1=YUNRU\n\
+         [DESO]\nStrength=150\nDeployer=yes\nDeployFire=yes\nIsDesolator=yes\n\
+         Primary=DESO0\nSecondary=RadEruptionWeapon\n\
+         [YUNRU]\nStrength=200\nDeployer=yes\nDeployFire=yes\nIsDesolator=yes\n\
+         Primary=YunruEMP\nSecondary=EarthBreaker\n\
+         [DESO0]\nDamage=1\n\
+         [RadEruptionWeapon]\nDamage=1\nRadLevel=500\nAreaFire=yes\n\
+         [YunruEMP]\nDamage=1\n\
+         [EarthBreaker]\nDamage=240\nAreaFire=yes\nFireOnce=no\n",
+    );
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &IniFile::from_str("")).unwrap();
+    assert!(rules.ares(), "IsDesolator= is an Ares-only key");
+    let deso = rules.object("DESO").unwrap();
+    let yunru = rules.object("YUNRU").unwrap();
+    assert!(deso.deploy_fire && yunru.deploy_fire);
+    assert!(
+        deployed_guard_shim_admits(&rules, deso, 0),
+        "DESO keeps Guard521320's radiation-site arm"
+    );
+    assert!(
+        !deployed_guard_shim_admits(&rules, yunru, 0),
+        "Yunru's EarthBreaker takes 5214B9's deployed DeployFire reacquire"
+    );
+    // The same boundary decides the `5214B9` stance and Mission_Unload's
+    // AreaFire target. All three must agree, or the deployed hero has no
+    // Guard handler and no target at all (the D-key skill does nothing).
+    assert!(deploy_fire_uses_radiation_site(&rules, deso, 0));
+    assert!(!deploy_fire_uses_radiation_site(&rules, yunru, 0));
+    assert!(area_fire_unload_uses_radiation_site(
+        &rules,
+        deso,
+        Some("RadEruptionWeapon")
+    ));
+    assert!(!area_fire_unload_uses_radiation_site(
+        &rules,
+        yunru,
+        Some("EarthBreaker")
+    ));
+}
+
+/// Without Ares the Unload arm keeps the native literal `"DESO"` test, so the
+/// 52 supplied retail oracle rows stay untouched.
+#[test]
+fn retail_area_fire_unload_keeps_the_literal_deso_id() {
+    use crate::sim::deploy::area_fire_unload_uses_radiation_site;
+
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(
+            "[InfantryTypes]\n0=DESO\n1=YUNRU\n[DESO]\nStrength=150\n[YUNRU]\nStrength=200\n",
+        ),
+        &IniFile::from_str(""),
+    )
+    .unwrap();
+    assert!(!rules.ares_form());
+    assert!(area_fire_unload_uses_radiation_site(
+        &rules,
+        rules.object("DESO").unwrap(),
+        Some("RadEruptionWeapon")
+    ));
+    assert!(!area_fire_unload_uses_radiation_site(
+        &rules,
+        rules.object("YUNRU").unwrap(),
+        Some("EarthBreaker")
+    ));
+}

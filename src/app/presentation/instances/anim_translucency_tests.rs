@@ -774,3 +774,39 @@ fn free_anim_suppressed_ramp_emits_no_piece_for_ordinary_or_special_paths() {
         );
     }
 }
+
+/// MO registers `[Animations] 531=MadBlast` while `[Mad2WH]
+/// AnimList=MADBLAST` names the same type. `anim_class_roots` folds every root
+/// to uppercase, so the atlas holds `MADBLAST` frames and its frame-count map
+/// uses that spelling; `StringInterner::resolve` keeps the first-seen registry
+/// casing. DrawIt must fold its own key the same way, or every frame misses the
+/// atlas and MADMAN's outer shockwave draws nothing.
+#[test]
+fn mixed_case_anim_registry_name_uses_the_canonical_atlas_key() {
+    let (sim, rules, id, _) = fixture("MadBlast", "", 0x600, 0);
+    let atlas = SpriteAtlas::from_test_entries(HashMap::from([(
+        ShpSpriteKey {
+            palette_context: ShpPaletteContext::GlobalAnim,
+            type_id: "MADBLAST".into(),
+            facing: 0,
+            frame: 0,
+            house_color: HouseColorIndex(0),
+        },
+        ShpSpriteEntry {
+            uv_origin: [0.25, 0.125],
+            uv_size: [0.125, 0.25],
+            pixel_size: [8., 6.],
+            offset_x: -4.,
+            offset_y: -3.,
+            canvas_rect: [-4., -3., 8., 6.],
+            extended: false,
+            page: 2,
+            source_palette: 5,
+        },
+    )]));
+    let out = emit(&sim, &rules, id, &atlas);
+    assert_eq!(out.len(), 1, "the mixed-case Anim still plans its body");
+    assert_eq!(out[0].pieces.len(), 1);
+    assert_eq!(out[0].pieces[0].target, ObjectTexture::ShpPage(2));
+    assert_eq!(out[0].pieces[0].instance.source_palette, 5);
+}
