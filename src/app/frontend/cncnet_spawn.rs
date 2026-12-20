@@ -22,7 +22,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::rules::ini_parser::{IniFile, IniSection};
-use crate::rules::skirmish_colors::{FIRST_EXTRA_PRIORITY, MAX_EXTRA_COLORS, OBSERVER_PRIORITY};
+use crate::rules::skirmish_colors::{
+    FIRST_EXTRA_PRIORITY, MAX_EXTRA_COLORS, OBSERVER_PRIORITY, SkirmishColorMode,
+};
 use crate::sim::game_options::is_selectable_game_speed;
 use crate::skirmish_launch::{
     AiDifficulty, BotSeat, LaunchCountry, LaunchHumanRole, LaunchStartPosition, LaunchTeam,
@@ -564,6 +566,43 @@ impl SpawnRequest {
                  select a mod that ships ares.mix, or set Ares to On",
                 country.raw_index()
             );
+        }
+        Ok(())
+    }
+
+    /// Refuse the observer's colour where the opened game's lobby reserves it.
+    /// The launch file is read before its game opens, so [`Self::parse`] admits
+    /// the whole priority width; `colors` is the loaded rules'
+    /// [`SkirmishColorMode`] (`shell_rules::lobby_colors`).
+    ///
+    /// *(MO)* MO's `[MPColors]` ids address `[Colors]` directly and id 8 is
+    /// Magenta, so `SkirmishColorMode::MENTAL_OMEGA` (and Phobos' UNLIMITED)
+    /// admit it as a player's colour. Only a YR-priority lobby leaves 8 to
+    /// the observer.
+    pub fn check_color_limits(&self, colors: SkirmishColorMode) -> Result<()> {
+        let session = match &self.game {
+            SpawnGame::Skirmish(session) => &**session,
+            SpawnGame::Network(network) => &network.session,
+            SpawnGame::Campaign(_) => return Ok(()),
+        };
+        if colors.mo_color_order() || colors.unlimited() {
+            return Ok(());
+        }
+        let admit = |key: &str, index: u8| -> Result<()> {
+            ensure!(
+                index != OBSERVER_PRIORITY,
+                "{key}={index} is the observer's colour, not a player's"
+            );
+            Ok(())
+        };
+        for human in session.humans.iter().filter(|human| !human.is_observer()) {
+            admit("Color", human.slot.color_index)?;
+        }
+        for opponent in &session.opponents {
+            admit(
+                &format!("Multi{}", opponent.raw_slot_index + 1),
+                opponent.color_index,
+            )?;
         }
         Ok(())
     }
@@ -1261,12 +1300,15 @@ fn color(section: &IniSection, key: &str) -> Result<u8> {
     // lobby colours 9..30, as VERA's own rooms do (`SkirmishColorMode`). This
     // early reader admits the list's whole width; the loaded rules' list
     // resolves the entry, and a priority past it keeps the native pass-through.
-    // Priority 8 is the observer's, never a player's.
+    //
+    // *(MO)* Mental Omega's client sends its `[MPColors]` id 0..12, not a
+    // native priority: `Resources/GameOptions.ini` lists id 8 as 紫红色
+    // (Magenta), which `SkirmishColorMode::MENTAL_OMEGA` maps to the
+    // `Magenta` [Colors] entry. Only a YR-priority lobby reserves 8 for the
+    // observer. The launch file is read before its game opens, so this early
+    // reader admits 8 and `SpawnRequest::check_color_limits` asks the loaded
+    // rules' `SkirmishColorMode` whether it is the observer's colour.
     let priority = ranged(section, key, -1, 0, max_spawn_color_index())?;
-    ensure!(
-        crate::rules::PHOBOS_ENABLED || priority != i32::from(OBSERVER_PRIORITY),
-        "{key}={priority} is the observer's colour, not a player's"
-    );
     Ok(priority as u8)
 }
 

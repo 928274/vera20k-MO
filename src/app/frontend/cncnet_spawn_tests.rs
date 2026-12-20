@@ -337,8 +337,9 @@ fn the_spawner_flag_alone_marks_the_local_human_as_a_spectator() {
 
 /// `[MPColors] Color=` carries the client's colour index: YR's eight
 /// priorities and VERA's extra lobby colours 9..30, or a `[Colors]` entry
-/// when a Phobos build admits SkirmishUnlimitedColors. Priority 8 is the
-/// observer's.
+/// when a Phobos build admits SkirmishUnlimitedColors. The early reader
+/// admits the whole width; only the loaded rules' `SkirmishColorMode` says
+/// whether priority 8 is the observer's or MO's Magenta.
 #[test]
 fn spawn_colour_index_width_follows_the_phobos_capability() {
     assert!(SpawnRequest::parse(SKIRMISH).is_ok());
@@ -346,8 +347,70 @@ fn spawn_colour_index_width_follows_the_phobos_capability() {
         SpawnRequest::parse(&SKIRMISH.replacen("Color=2", &format!("Color={value}"), 1))
     };
     assert!(color(9).is_ok() && color(30).is_ok());
-    assert_eq!(color(8).is_ok(), crate::rules::PHOBOS_ENABLED);
     assert_eq!(color(31).is_ok(), crate::rules::PHOBOS_ENABLED);
+
+    let eight = color(8).expect("the early reader admits the whole priority width");
+    assert!(eight.check_color_limits(SkirmishColorMode::MENTAL_OMEGA).is_ok());
+    assert!(eight.check_color_limits(SkirmishColorMode::UNLIMITED).is_ok());
+    let error = format!("{:#}", eight.check_color_limits(SkirmishColorMode::VANILLA).unwrap_err());
+    assert!(error.contains("Color=8 is the observer's colour"), "{error}");
+}
+
+/// MO's CnCNet client writes `[MPColors]` ids into `[HouseColors]`: id 8 is
+/// 紫红色 (Magenta) in `Resources/GameOptions.ini`, not YR's observer
+/// priority. Maps that seat an AI in that colour (欧洲, 雪国) must start
+/// under MO's `[Colors]` table, while a YR lobby still refuses it.
+#[test]
+fn mo_house_color_id_eight_is_a_player_colour_not_an_observer() {
+    const MO_MAGENTA_AI: &str = "\
+[Settings]
+Name=92827
+Scenario=spawnmap.ini
+UIGameMode=常规作战
+UIMapName=(8) 欧洲
+PlayerCount=1
+Side=0
+IsSpectator=False
+Color=6
+MentalAI=True
+AIPlayers=1
+Seed=77
+GameSpeed=0
+Credits=70000
+TechLevel=10
+[HouseHandicaps]
+Multi2=0
+[HouseCountries]
+Multi2=2
+[HouseColors]
+Multi2=8
+[SpawnLocations]
+Multi1=0
+Multi2=1
+";
+    let request = SpawnRequest::parse(MO_MAGENTA_AI).expect("MO's Magenta AI seat is admitted");
+    let SpawnGame::Skirmish(session) = &request.game else {
+        panic!("expected an offline skirmish")
+    };
+    assert_eq!(session.opponents.len(), 1);
+    assert_eq!(session.opponents[0].color_index, 8);
+    assert!(request.check_color_limits(SkirmishColorMode::MENTAL_OMEGA).is_ok());
+    let error = format!(
+        "{:#}",
+        request
+            .check_color_limits(SkirmishColorMode::VANILLA)
+            .unwrap_err()
+    );
+    assert!(error.contains("Multi2=8 is the observer's colour"), "{error}");
+}
+
+/// An offline spectator itself takes priority 8; the rules' colour check
+/// must not reject the watcher's own seat.
+#[test]
+fn the_rules_colour_check_skips_an_offline_spectator() {
+    let request = SpawnRequest::parse(MO_SPECTATOR_SPAWN).unwrap();
+    assert!(request.check_color_limits(SkirmishColorMode::VANILLA).is_ok());
+    assert!(request.check_color_limits(SkirmishColorMode::MENTAL_OMEGA).is_ok());
 }
 
 /// One participant's multiplayer file (docs/en/spawn.md): every human `P{s}`

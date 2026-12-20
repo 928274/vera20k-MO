@@ -486,6 +486,19 @@ impl App {
         request.check_room_read()?;
         let mut request = request.admit_loaded_modes(state.maps.modes())?;
         request.check_country_limits(state.process_assets.reads_ares_way())?;
+        // The spawn reader admits the whole priority width before its game
+        // opens; ask the loaded rules whether priority 8 is MO's Magenta or
+        // the YR observer's colour (SkirmishColorMode::MENTAL_OMEGA).
+        request.check_color_limits(crate::app::shell_rules::lobby_colors(
+            crate::app::shell_rules::active_rules(
+                crate::app::shell_rules::RulesSource::of(
+                    state.frontend.chrome.shell_route(),
+                    state.frontend.chrome.screen(),
+                ),
+                &state.shell_rules,
+                state.match_state.sim_runtime.rules(),
+            ),
+        ))?;
         if let SpawnGame::Network(network) = &mut request.game {
             // VERA: a room's rules are its host's, which `[Relay] Room`
             // put in the session (docs/en/spawn.md "Online rooms"). A
