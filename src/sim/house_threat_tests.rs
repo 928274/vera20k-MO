@@ -122,8 +122,11 @@ fn off_grid_kernels_are_skipped_before_mutation() {
             assert_eq!(grid.values(), before);
         }
     }
-    assert!(grid.at_padded_index(-1).is_err());
-    assert!(grid.at_padded_index(LENGTH as i32).is_err());
+    // The retained-grid reader's crash guard mirrors adjust's: an off-grid
+    // index answers zero instead of ending the match (#5802's write-side
+    // counterpart). Only the missing-map error below stays an error.
+    assert_eq!(grid.at_padded_index(-1), Ok(0));
+    assert_eq!(grid.at_padded_index(LENGTH as i32), Ok(0));
     let (mut sim, rules, _) = fixture(7);
     actor(&mut sim, &rules, (13, 15));
     let map = sim.map.resolved_terrain.take();
@@ -139,6 +142,49 @@ fn off_grid_kernels_are_skipped_before_mutation() {
     );
     assert_eq!(sim.state_hash(), before);
     sim.map.resolved_terrain = map;
+}
+
+/// A real-machine Foehn campaign crash: A*'s finishing `56BCD0` lookup at an
+/// off-map coordinate resolves the shared Dummy, whose retained signed
+/// coordinate gives `spatial_threat_index_for_grid` = -777. Native reads
+/// `House+0x57E4 + 4*(-777)` unchecked and plays on; the reader's crash guard
+/// answers zero instead of failing a synchronous receiver and ending the match.
+#[test]
+fn off_map_finishing_threat_lookup_does_not_end_the_match() {
+    let (mut sim, rules, _) = fixture(7);
+    let _ = actor(&mut sim, &rules, (13, 15));
+    let russian = sim.interner.get("Russians").unwrap();
+    let coord = (10, -28);
+    assert_eq!(
+        HouseSpatialThreat::index_for_grid(crate::map::cell_index::CellGrid::Retail, coord),
+        -777
+    );
+    let before = sim.houses[&russian].spatial_threat_values().to_vec();
+    assert!(
+        before.iter().any(|value| *value != 0),
+        "the tank's Unlimbo wrote its kernel"
+    );
+    assert_eq!(
+        house_threat_at_cell(
+            &sim.houses,
+            sim.map.resolved_terrain.as_ref(),
+            russian,
+            coord,
+        ),
+        Ok(0)
+    );
+    assert_eq!(sim.houses[&russian].spatial_threat_values(), before);
+    assert!(
+        house_threat_at_cell(
+            &sim.houses,
+            sim.map.resolved_terrain.as_ref(),
+            russian,
+            (13, 15),
+        )
+        .unwrap()
+            > 0,
+        "in-grid reads still answer the retained threat"
+    );
 }
 
 #[test]

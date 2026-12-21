@@ -165,14 +165,20 @@ impl HouseSpatialThreat {
         self.at_padded_index(index)
     }
 
+    /// `0x0056BCD0` and `0x00585F40` read `House+0x57E4 + 4*index` unchecked.
+    /// An off-map Cell (the shared Dummy's retained signed coordinate, which
+    /// A*'s finishing `56BCD0` lookup can carry) or an off-grid hierarchy seed
+    /// therefore indexes past the grid into other House fields, and the game
+    /// keeps playing. Mirror `adjust`'s crash guard (#5802): an index outside
+    /// the retained grid answers zero instead of failing a synchronous
+    /// receiver and ending the match. A crash guard, not a rule change: every
+    /// in-grid read is unchanged, so no rules hash, save or RNG stream moves.
     pub(super) fn at_padded_index(&self, index: i32) -> Result<i32, String> {
-        usize::try_from(index)
+        Ok(usize::try_from(index)
             .ok()
             .and_then(|index| self.0.get(index))
             .copied()
-            .ok_or_else(|| {
-                format!("native House threat lookup outside retained grid at padded index {index}")
-            })
+            .unwrap_or(0))
     }
 
     pub(super) fn clear(&mut self) {
