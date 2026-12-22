@@ -161,6 +161,24 @@ pub(crate) fn ares_driver_kill_aftermath(
     let Some(target) = substrate.entities.get(event.target_id) else {
         return;
     };
+    // Installed Ares TechnoClass_ReceiveDamage_Abilities 1004A950 at 1004AA5F:
+    // CanTargetHouse 10051B70 short-circuits ReceiveDamage before the 1004AB50
+    // aftermath, including ignoreDefenses calls. A live attacker's owner wins
+    // over the event's source house. Without this gate an AffectsAllies=no aura
+    // warhead jams the firer's own ally with DisableWeapons.Duration.
+    let source_owner = substrate
+        .entities
+        .get(event.attacker_id)
+        .map(|attacker| attacker.owner())
+        .or(event.source_house);
+    if !settings.can_affect_house(
+        source_owner.is_some(),
+        source_owner == Some(target.owner()),
+        source_owner.is_some_and(|owner| alliances.is_allied(interner, owner, target.owner())),
+        warhead.affects_allies,
+    ) {
+        return;
+    }
     let Some(kind) = entity_object_type(interner, target, rules) else {
         return;
     };

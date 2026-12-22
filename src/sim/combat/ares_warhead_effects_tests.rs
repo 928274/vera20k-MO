@@ -162,3 +162,63 @@ fn sonar_duration_extends_the_sonar_timer() {
     hit(&mut sim);
     assert_eq!(left(&sim), 90, "a longer running timer is kept");
 }
+
+/// Ares `TechnoClass_ReceiveDamage_Abilities 1004A950` at `1004AA5F`
+/// (`CanTargetHouse 10051B70`) short-circuits an `AffectsAllies=no` hit on
+/// the firer's own ally before `ReceiveDamage_Aftermath 1004AB50` runs. A
+/// friendly aura warhead's `DisableWeapons.Duration` must not jam its own
+/// house, while the enemy in the same blast still takes the timer.
+#[test]
+fn affects_allies_no_keeps_disable_weapons_off_the_firers_ally() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let rules = rules(
+        "AffectsAllies=no\nEffectsRequireDamage=no\nDisableWeapons.Duration=25\n",
+        "",
+        "",
+    );
+    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x1C_AA);
+    crate::sim::world::intern_rule_type_ids(&mut sim.interner, &rules);
+    sim.resolve_type_handles(&rules);
+    let firer = sim
+        .spawn_object("FIRER", "Americans", 20, 20, 0, &rules)
+        .unwrap();
+    let ally = sim
+        .spawn_object("TARGET", "Americans", 23, 20, 0, &rules)
+        .unwrap();
+    let enemy = sim
+        .spawn_object("TARGET", "Russians", 24, 20, 0, &rules)
+        .unwrap();
+    let hit = |sim: &mut Simulation, target: u64| {
+        let event = EntityDamageEvent::direct_receiver(
+            target,
+            10,
+            0,
+            firer,
+            None,
+            sim.interner.intern("WH"),
+            ReceiverCallFlags {
+                ignore_defenses: false,
+                arg6: false,
+            },
+        );
+        let _ = sim.commit_direct_damage_receiver(&rules, None, event, &mut FrameEffects::default());
+    };
+    hit(&mut sim, ally);
+    hit(&mut sim, enemy);
+    let frame = sim.session.binary_frame() as i32;
+    let left = |sim: &Simulation, id: u64| {
+        sim.entities()
+            .get(id)
+            .unwrap()
+            .seldom
+            .ares
+            .ares_disable_weapons
+            .remaining(frame)
+    };
+    assert_eq!(
+        left(&sim, ally),
+        0,
+        "AffectsAllies=no skips the aftermath for the firer's ally"
+    );
+    assert_eq!(left(&sim, enemy), 25, "the enemy still gets jammed");
+}
