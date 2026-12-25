@@ -6,6 +6,7 @@
 //! F12 owner tree: the player's options (`options_profile`, which
 //! `AppState::settings` holds) load and save here beside the save repository.
 
+pub(crate) mod cnc_saved_game;
 pub(crate) mod commands;
 pub(crate) mod launcher_apply;
 mod resource_load;

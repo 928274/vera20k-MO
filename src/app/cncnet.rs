@@ -483,6 +483,22 @@ impl App {
                 .main_menu.shell_error()
                 .unwrap_or_default()
         );
+        // A client saved-game launch names no session to start: restore the
+        // VERA snapshot from the menu through the ordinary loading dialog.
+        if let SpawnGame::SavedGame(name) = &request.game {
+            let path = crate::app::persistence::cnc_saved_game::resolve(
+                state.persistence.repository.directory(),
+                name,
+            )
+            .with_context(|| format!("no VERA saved game for [Settings] SaveGameName={name}"))?;
+            state.external_launch.begin(ExternalLaunchProgress::default());
+            crate::app::persistence::commands::request_saved_game_load(
+                &state.platform,
+                &mut state.persistence,
+                path,
+            );
+            return Ok(());
+        }
         request.check_room_read()?;
         let mut request = request.admit_loaded_modes(state.maps.modes())?;
         request.check_country_limits(state.process_assets.reads_ares_way())?;
@@ -674,6 +690,7 @@ impl App {
                 )
                 .map_err(|error| Self::name_rules_parts(error, &state.process_assets, &mode))?;
             }
+            SpawnGame::SavedGame(_) => unreachable!("a saved game restores before a session starts"),
         }
         Ok(())
     }
@@ -689,7 +706,7 @@ impl App {
         let session = match &request.game {
             SpawnGame::Skirmish(session) => Some(&**session),
             SpawnGame::Network(network) => Some(&network.session),
-            SpawnGame::Campaign(_) => None,
+            SpawnGame::Campaign(_) | SpawnGame::SavedGame(_) => None,
         };
         let map = session.and_then(|session| session.selected_map_file.as_deref());
         // A room's digest covers its official rules, which are not in yet.

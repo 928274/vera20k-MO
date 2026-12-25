@@ -22,6 +22,7 @@ pub mod ares_launch;
 pub mod base64;
 pub mod bit_span;
 pub mod case_insensitive_path;
+pub mod cnc_save_stub;
 pub mod config;
 pub mod dense_id_map;
 pub mod device_identity;

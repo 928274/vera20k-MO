@@ -409,6 +409,7 @@ fn unit_render_slope_state(
             LocomotorKind::Jumpjet
                 | LocomotorKind::Teleport
                 | LocomotorKind::Walk
+                | LocomotorKind::Mech
                 | LocomotorKind::Tunnel
         )
     ) || band != EntityDrawBand::Ground

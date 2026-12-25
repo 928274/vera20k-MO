@@ -122,6 +122,7 @@ pub(crate) fn autosave_game(
     )
 }
 
+#[derive(Clone, Copy)]
 enum SaveDestination<'a> {
     Player(Option<&'a Path>),
     /// `autosave::FILE_NAME`, replacing the previous autosave.
@@ -467,6 +468,15 @@ impl PreparedSave<'_> {
             clock_save,
             crate::app::match_runtime::frame_pacer::wall_clock_ms(),
         );
+        // Publish the save to the MO CnCNet client's browser. The stub is an
+        // extra view of the snapshot, not part of the save transaction: a
+        // failed publish must not turn a successful save into a failure.
+        if let Ok(path) = &result
+            && !matches!(destination, SaveDestination::InitialCampaign(_))
+            && let Err(error) = super::cnc_saved_game::publish(path, &self.description)
+        {
+            log::warn!("Could not publish the saved game to the client: {error}");
+        }
         result
     }
 }

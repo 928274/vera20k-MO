@@ -332,3 +332,19 @@ fn retail_hover_types_are_the_four_amphibious_hovers() {
     assert_eq!(hovers, ["LCRF", "ROBO", "SAPC", "YHVR"]);
     assert!(battle.rules.object("ROBO").unwrap().has_turret);
 }
+
+/// A Mech shares Walk's `WalkRuntime` (`locomotion/piggyback.rs`), so its
+/// Draw_Matrix takes no cell slope: the Drive/Ship three-frame tilt cache
+/// (`SlopeTransitionState`) never belongs to it. Crossing a ramp's edge must
+/// not step the body's drawn slope (black Centurion / Longsword infantry
+/// armour bobbing on the ramp transition).
+#[test]
+fn a_mech_body_draws_level_across_a_ramp() {
+    let terrain = ramp_terrain();
+    let mut mech = hover_on_ramp(&terrain, "MECH", 0);
+    mech.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Mech));
+    assert_eq!(
+        body_slope(&terrain, &mech, [0.; 2]),
+        UnitRenderSlopeState::Stable(0)
+    );
+}

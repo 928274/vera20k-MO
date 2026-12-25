@@ -190,6 +190,9 @@ pub enum SpawnGame {
     Skirmish(Box<SkirmishLaunchSession>),
     Campaign(CampaignSpawn),
     Network(Box<NetworkSpawn>),
+    /// The client's saved-game browser names one `.SAV` file and starts no
+    /// session: VERA restores its own snapshot instead (`LoadSaveGame=Yes`).
+    SavedGame(String),
 }
 
 /// A multiplayer Battle launch. `session.humans` is in canonical SourceIndex
@@ -454,6 +457,8 @@ impl SpawnRequest {
                 // ordinary retail mission names still fall back to MIX assets.
                 campaign.scenario_directory = Some(directory.to_owned());
             }
+            // A saved game has no client map to resolve.
+            SpawnGame::SavedGame(_) => {}
         }
         Ok(request)
     }
@@ -551,6 +556,7 @@ impl SpawnRequest {
                 );
                 return Ok(());
             }
+            SpawnGame::SavedGame(_) => return Ok(()),
         };
         let max = max_spawn_country_index(ares);
         // VERA shared control: a shared House plays its leader's Country.
@@ -583,7 +589,7 @@ impl SpawnRequest {
         let session = match &self.game {
             SpawnGame::Skirmish(session) => &**session,
             SpawnGame::Network(network) => &network.session,
-            SpawnGame::Campaign(_) => return Ok(()),
+            SpawnGame::Campaign(_) | SpawnGame::SavedGame(_) => return Ok(()),
         };
         if colors.mo_color_order() || colors.unlimited() {
             return Ok(());
@@ -639,10 +645,51 @@ impl SpawnRequest {
         // own spawn.ini. The watching houses come from `[IsSpectator] MultiN`;
         // `skirmish` reads this flag too, so the spawner's contract is admitted
         // instead of refusing the launch (docs/en/spawn.md, "Spectators").
-        ensure!(
-            !boolean(settings, "LoadSaveGame", false)?,
-            "CnCNet/native saved games are unsupported"
-        );
+        // `GameLoadingWindow.BtnLaunch_LeftClick` writes a minimal launch
+        // file for a saved game: its bare .SAV name, LoadSaveGame=Yes and
+        // GameSpeed, with no lobby options. VERA restores its own snapshot
+        // from the menu instead of starting that empty spawnmap session.
+        let client_saved_game = boolean(settings, "LoadSaveGame", false)?
+            .then(|| {
+                ensure!(
+                    !multiplayer,
+                    "a saved game cannot load a multiplayer launch"
+                );
+                let name = self::text(settings, "SaveGameName")
+                    .context("[Settings] SaveGameName names the client's .SAV file")?;
+                let sav_name = name
+                    .rsplit_once('.')
+                    .is_some_and(|(stem, extension)| {
+                        !stem.is_empty() && extension.eq_ignore_ascii_case("sav")
+                    });
+                ensure!(
+                    sav_name
+                        && crate::map::source::is_logical_name(&name)
+                        && !name.contains(['/', '\\']),
+                    "[Settings] SaveGameName must name one .SAV file in Saved Games"
+                );
+                Ok(name)
+            })
+            .transpose()?;
+        if let Some(name) = client_saved_game {
+            // That minimal launch file has no Side, Color or lobby rows: there
+            // is no session to admit, only a snapshot to restore from the menu.
+            let game_speed = integer(settings, "GameSpeed", 0)?;
+            ensure!(
+                u8::try_from(game_speed).is_ok_and(is_selectable_game_speed),
+                "GameSpeed={game_speed} is not a selectable game speed"
+            );
+            return Ok(Self {
+                game: SpawnGame::SavedGame(name),
+                game_speed,
+                offline_cheats: None,
+                seed: None,
+                expected: SpawnExpectations::parse(settings)?,
+                ares_setting: None,
+                text: text.to_owned(),
+                room_file: None,
+            });
+        }
         ensure!(
             !boolean(settings, "ReadMissionSection", false)?,
             "custom [GameMissionConfig] metadata is unsupported"
