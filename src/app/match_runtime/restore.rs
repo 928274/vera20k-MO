@@ -13,6 +13,11 @@ pub(crate) fn commit_prepared_load(
     prepared: crate::app::persistence::PreparedSavedGame,
     from_menu: bool,
 ) {
+    // A restored save installs a world just as a map load does
+    // (`loading::transitions::apply_map_load_result`), and a CnCNet client
+    // launching a saved game sets the same one-processor affinity. Undo it
+    // here too, before the simulation, hand-off and worker threads start.
+    crate::app::process_affinity::undo_single_core_pin();
     // Complete the outgoing frame with its live transport and before the
     // radar FIFO publishes a service input between frames.
     crate::app::match_runtime::sim_tick_driver::finish_threaded_frame(state);

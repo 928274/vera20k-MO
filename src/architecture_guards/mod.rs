@@ -224,6 +224,33 @@ fn master_frame_adapters_have_pinned_production_callers() {
     );
 }
 
+/// A launcher pins the original game to one processor. Both owners that
+/// install a world -- a map load and a restored saved game -- take that pin
+/// off before the simulation, hand-off and worker threads start. Pin the
+/// production sites so a new world installer does not miss the call.
+#[test]
+fn world_installers_undo_a_launchers_single_core_pin() {
+    let expected = BTreeSet::from([
+        ("app/process_affinity.rs".to_owned(), 1), // the definition
+        ("app/loading/transitions.rs".to_owned(), 1),
+        ("app/match_runtime/restore.rs".to_owned(), 1),
+    ]);
+    let mut found = BTreeSet::new();
+    for file in source_files(src_root()) {
+        let Some(production) = &file.production else {
+            continue;
+        };
+        let count = count_identifier(production, "undo_single_core_pin");
+        if count > 0 {
+            found.insert((file.rel.clone(), count));
+        }
+    }
+    assert_eq!(
+        found, expected,
+        "the one-core pin must be undone by every owner that installs a world"
+    );
+}
+
 /// Stored INI text leaves `IniSection` through the `ini_value` readers and
 /// two walks: `raw_entries` (copying or showing entries) and `registry_ids`
 /// (registries `native_processing` rewrote). Their production call sites are
