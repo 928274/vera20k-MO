@@ -2243,9 +2243,16 @@ fn ground_pose_with_angles(
     } else {
         (angles, None)
     };
-    (tunnel_tilt.is_some()
-        || matches!(slope, UnitRenderSlopeState::Transition { .. })
-        || crate::map::voxel_pose::voxel_tilt_applies(angles))
+    // The native three-frame ramp blend (`Drive::Process 0x004B0500` and its
+    // `CDTimerClass::Start(push 3)`, read by `0x004AF9B0` for
+    // `Draw_Matrix 0x004AFF60`) still runs in `unit_render_slope_state` and
+    // picks the settled atlas body via `stable_slope_for_key`. VERA alone
+    // used this transition to swap the whole hull onto a second, live VXL
+    // path (`VxlPoseFrameCache`, `UnitTextureSource::Pose`); on retail play
+    // that swap made BCNTR's body jump entering/leaving a ramp, and keeping
+    // the atlas page for the whole run matched gamemd (2026-12-25 playtest).
+    // The rocking and Tunnel arms below still need a live pose.
+    (tunnel_tilt.is_some() || crate::map::voxel_pose::voxel_tilt_applies(angles))
     .then_some(crate::render::vxl_raster::GroundPose {
         angles,
         tunnel_tilt,
